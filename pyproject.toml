@@ -27,6 +27,9 @@ vjepa = ["timm>=1.0,<1.1"]
 # OCBench's GPU (MJWarp) envs. A V100 needs the CUDA 12 warp-lang build: docs/v100_setup.md
 ocbench = ["ocbench[mjwarp]"]
 serve = ["bachelor-thesis[wandb]", "opencv-python-headless"]
+# Genesis 1.5 needs torch>=2.8; uv.toml drops its opencv-python (clashes with lerobot's
+# headless cv2) and gs-madrona (needs CUDA 12.8 libs, cu126 torch pins 12.6)
+sim = ["bachelor-thesis[lerobot]", "genesis-world>=1.5", "torch>=2.8"]
 all = ["bachelor-thesis[lerobot,dev,wandb,b601,serve,vjepa,baselines]"]
 
 [tool.uv.sources]

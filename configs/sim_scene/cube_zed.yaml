@@ -1,0 +1,13 @@
+# A cube on the floor in front of the arm, seen by a ZED Mini on the far side of the
+# workspace. Camera placements are guesses at the real rig: match them to it before
+# comparing sim and real rollouts. Genesis' fov is vertical, in degrees: 54.2 is the ZED
+# Mini's rectified 672x376 mode (typical fx=fy=367 px: 2*atan(376/2/367)), from Stereolabs'
+# focal-length table. A unit's own SDK calibration (SN*.conf) differs slightly. The pinhole
+# is ideal: no distortion, centred principal point. Baseline 63 mm.
+cube_x: [0.22, 0.34]
+cube_y: [-0.10, 0.10]
+seed: null
+viewer: false
+views:
+  zed_left:  {width: 672, height: 376, fov: 54.2, pos: [0.8, -0.0315, 0.5], lookat: [0.2, -0.0315, 0.15]}
+  zed_right: {width: 672, height: 376, fov: 54.2, pos: [0.8, 0.0315, 0.5], lookat: [0.2, 0.0315, 0.15]}

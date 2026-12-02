@@ -65,12 +65,16 @@ def _decode_robot_config(raw):
     raw = dict(raw)
     cameras = build_cameras(raw.pop("cameras", None))
     kind = raw["type"]
-    raw["port"] = resolve_arm_port(kind, raw.get("port"))
-    if not registered(kind):
-        try:
-            importlib.import_module(f"lerobot.robots.{kind}")
-        except ModuleNotFoundError:
-            pass
+    if "port" in raw:
+        raw["port"] = resolve_arm_port(kind, raw["port"])
+    # simulated robots (thesis.sim) register the same way as lerobot's own
+    for module in (f"lerobot.robots.{kind}", f"thesis.sim.{kind}"):
+        if not registered(kind):
+            try:
+                importlib.import_module(module)
+            except ModuleNotFoundError as err:
+                if err.name != module:
+                    raise
     if not registered(kind):
         import pkgutil
 

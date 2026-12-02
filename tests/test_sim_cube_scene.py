@@ -1,0 +1,55 @@
+import pathlib
+
+import numpy as np
+import pytest
+
+pytest.importorskip("genesis")
+torch = pytest.importorskip("torch")
+if not torch.cuda.is_available():
+    pytest.skip("Genesis scene tests need a GPU", allow_module_level=True)
+
+
+def test_b601_picks_and_lifts_cube():
+    from thesis.sim.cube_scene import build, pick_and_lift
+
+    scene, arm, cube, _ = build()
+    assert pick_and_lift(scene, arm, cube)
+    assert abs(arm.get_observation()["gripper.pos"]) > 50
+
+
+def test_sim_robot_is_a_drop_in_for_eval():
+    """The embodiment config decodes through the eval's path into a lerobot Robot that
+    takes actions, renders every view, and re-places the cube on go_home."""
+    from hydra import compose, initialize_config_dir
+    from lerobot.robots.utils import make_robot_from_config
+    from omegaconf import OmegaConf
+
+    from thesis.experiments.eval.lerobot import _decode_robot_config
+    from thesis.sim.b601 import HOME, OPEN_DEG
+
+    config_dir = pathlib.Path(__file__).resolve().parents[1] / "configs"
+    with initialize_config_dir(str(config_dir), version_base=None):
+        cfg = compose("eval/b601_genesis_wrist").eval.robot
+    robot = make_robot_from_config(_decode_robot_config(OmegaConf.to_container(cfg, resolve=True)))
+    robot.connect()
+
+    obs = robot.get_observation()
+    assert set(robot.observation_features) == set(obs)
+    for name, shape in robot.observation_features.items():
+        if isinstance(shape, tuple):
+            assert obs[name].shape == shape and obs[name].std() > 0
+    cube_before = robot.cube.get_pos().cpu().numpy()
+
+    target = HOME | {"shoulder_lift.pos": -60.0, "elbow_flex.pos": -60.0, "gripper.pos": OPEN_DEG}
+    for _ in range(60):
+        robot.get_observation()
+        robot.send_action(target)
+    obs = robot.get_observation()
+    assert abs(obs["shoulder_lift.pos"] + 60) < 3 and abs(obs["gripper.pos"] - OPEN_DEG) < 15
+    assert abs(obs["shoulder_lift.torq"]) > 0.1
+
+    robot.go_home()
+    obs = robot.get_observation()
+    assert abs(obs["shoulder_lift.pos"]) < 1e-3
+    assert not np.allclose(robot.cube.get_pos().cpu().numpy(), cube_before)
+    robot.disconnect()

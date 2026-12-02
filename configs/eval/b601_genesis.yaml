@@ -1,0 +1,5 @@
+defaults:
+  - b601
+  - /embodiment@robot: b601_genesis
+  - /sim_scene@robot.scene: cube_zed
+  - _self_

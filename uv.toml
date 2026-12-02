@@ -1,2 +1,7 @@
+override-dependencies = [
+    "opencv-python; sys_platform == 'never'",
+    "gs-madrona; sys_platform == 'never'",
+]
+
 [pip]
 index-strategy = "unsafe-best-match"
