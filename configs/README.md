@@ -24,7 +24,7 @@ New variants are new yaml files, not code branches.
 | `eval/` | how a trained model is scored |
 | `experiment/` | training-loop knobs (batch size, steps, checkpoint cadence) |
 | `embodiment/` | the physical rig an on-robot eval drives |
-| `sim_scene/` | the Genesis world around a simulated arm: cube ranges, fixed cameras |
+| `sim_scene/` | the Genesis world around a simulated arm: floor or room (`world`), cube ranges, fixed cameras |
 
 `algorithm/vision/` is a group nested inside `algorithm/`: it holds the camera head,
 chosen with `- override vision: <option>` at the END of an algorithm's defaults list.

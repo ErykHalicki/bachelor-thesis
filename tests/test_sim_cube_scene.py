@@ -53,3 +53,16 @@ def test_sim_robot_is_a_drop_in_for_eval():
     assert abs(obs["shoulder_lift.pos"]) < 1e-3
     assert not np.allclose(robot.cube.get_pos().cpu().numpy(), cube_before)
     robot.disconnect()
+
+
+def test_room_scene_rests_cube_on_table_top():
+    """The room's table top is z=0, as the floor is in the cube scene."""
+    from thesis.sim.cube_scene import CUBE, place_cube
+    from thesis.sim.room_scene import build, grab
+
+    scene, arm, cube, cams = build()
+    place_cube(cube, 0.28, 0.03, 0.4)
+    for _ in range(30):
+        scene.step()
+    assert abs(float(cube.get_pos()[2]) - CUBE / 2) < 1e-3
+    assert grab(cams["demo"]).std() > 0

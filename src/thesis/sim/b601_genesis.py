@@ -24,7 +24,7 @@ from lerobot.robots.rebot_b601_follower.config_rebot_b601_follower import RebotB
 from lerobot.robots.robot import Robot
 
 from thesis.sim.b601 import HOME, MOTORS
-from thesis.sim.cube_scene import build, place_cube
+from thesis.sim.cube_scene import place_cube
 
 JOINT_LIMITS = RebotB601FollowerConfig.__dataclass_fields__["joint_limits"].default_factory()
 
@@ -48,6 +48,8 @@ class SimSceneConfig:
     cameras that look at it from fixed places (configs/sim_scene/)."""
 
     views: dict[str, SimCameraConfig] = field(default_factory=dict)
+    # cube: the arm on a bare floor (cube_scene); room: on a table in a furnished room (room_scene)
+    world: str = "cube"
     cube_x: tuple[float, float] = (0.22, 0.34)
     cube_y: tuple[float, float] = (-0.10, 0.10)
     seed: int | None = None
@@ -147,6 +149,12 @@ class B601Genesis(Robot):
             for name, v in c.all_views.items()
         }
         dt = 1.0 / (c.fps * c.steps_per_action)
+        if c.scene.world == "cube":
+            from thesis.sim.cube_scene import build
+        elif c.scene.world == "room":
+            from thesis.sim.room_scene import build
+        else:
+            raise ValueError(f"unknown sim world {c.scene.world!r}: cube or room")
         self.scene, self.arm, self.cube, cams = build(viewer=c.scene.viewer, dt=dt, cameras=cameras)
         for name, v in c.views.items():
             cams[name].attach(self.arm.entity.get_link(v.link), _look_at(v.pos, v.lookat, v.up))

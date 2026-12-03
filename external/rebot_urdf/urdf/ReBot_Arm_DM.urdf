@@ -1,10 +1,10 @@
 <?xml version='1.0' encoding='utf-8'?>
 <robot name="ReBot_Arm_DM">
   <material name="gripper_finger_black">
-    <color rgba="0.066667 0.074510 0.070588 1" />
+    <color rgba="0.110 0.118 0.114 1" />
   </material>
-  <material name="gripper_carriage_grey">
-    <color rgba="0.239 0.278 0.271 1" />
+  <material name="gripper_carriage_yellow">
+    <color rgba="0.725 0.835 0.118 1" />
   </material>
   <material name="gripper_rack_metal">
     <color rgba="0.831373 0.847059 0.831373 1" />
@@ -13,10 +13,10 @@
     <color rgba="0.725 0.835 0.118 1" />
   </material>
   <material name="gripper_hardware_black">
-    <color rgba="0.019608 0.027451 0.023529 1" />
+    <color rgba="0.047 0.055 0.051 1" />
   </material>
-  <material name="gripper_base_metal">
-    <color rgba="0.831373 0.847059 0.831373 1" />
+  <material name="gripper_rail_accent_yellow">
+    <color rgba="0.725 0.835 0.118 1" />
   </material>
   <material name="anodized_grey">
     <color rgba="0.831373 0.847059 0.831373 1" />
@@ -28,10 +28,10 @@
     <color rgba="0.73 0.84 0.12 1" />
   </material>
   <material name="matte_black">
-    <color rgba="0.066667 0.074510 0.070588 1" />
+    <color rgba="0.110 0.118 0.114 1" />
   </material>
   <material name="hardware_black">
-    <color rgba="0.019608 0.027451 0.023529 1" />
+    <color rgba="0.047 0.055 0.051 1" />
   </material>
   <link name="base_link">
     <inertial>
@@ -268,14 +268,28 @@
     <visual name="link5_hardware_black">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="../meshes/visual/colored_link5_hardware_black.stl" />
+        <mesh filename="../meshes/visual/colored_link5_bolts_hardware_black.stl" />
       </geometry>
       <material name="hardware_black" />
     </visual>
-    <visual name="link5_anodized_grey">
+    <visual name="link5_rest_stop_seeed_yellow">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="../meshes/visual/colored_link5_anodized_grey.stl" />
+        <mesh filename="../meshes/visual/colored_link5_rest_stop_seeed_yellow.stl" />
+      </geometry>
+      <material name="seeed_yellow" />
+    </visual>
+    <visual name="link5_plates_matte_black">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/visual/colored_link5_plates_matte_black.stl" />
+      </geometry>
+      <material name="matte_black" />
+    </visual>
+    <visual name="link5_roll_ring_anodized_grey">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/visual/colored_link5_roll_ring_anodized_grey.stl" />
       </geometry>
       <material name="anodized_grey" />
     </visual>
@@ -302,16 +316,30 @@
     <visual name="link6_matte_black">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="../meshes/visual/colored_link6_matte_black.stl" />
+        <mesh filename="../meshes/visual/colored_link6_body_matte_black.stl" />
       </geometry>
       <material name="matte_black" />
+    </visual>
+    <visual name="link6_roll_disc_anodized_grey">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/visual/colored_link6_roll_disc_anodized_grey.stl" />
+      </geometry>
+      <material name="anodized_grey" />
     </visual>
     <visual name="link6_hardware_black">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="../meshes/visual/colored_link6_hardware_black.stl" />
+        <mesh filename="../meshes/visual/colored_link6_bolts_hardware_black.stl" />
       </geometry>
       <material name="hardware_black" />
+    </visual>
+    <visual name="link6_clamp_anodized_grey">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/visual/colored_link6_clamp_anodized_grey.stl" />
+      </geometry>
+      <material name="anodized_grey" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -349,12 +377,19 @@
       </geometry>
       <material name="gripper_hardware_black" />
     </visual>
-    <visual name="gripper_base_metal">
+    <visual name="gripper_base_rail_accent">
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="../meshes/visual/colored_gripper_base_metal.stl" />
+        <mesh filename="../meshes/visual/colored_gripper_base_rail_accent_seeed_yellow.stl" />
       </geometry>
-      <material name="gripper_base_metal" />
+      <material name="gripper_rail_accent_yellow" />
+    </visual>
+    <visual name="gripper_base_plate_metal">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="../meshes/visual/colored_gripper_base_plate_metal.stl" />
+      </geometry>
+      <material name="anodized_grey" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -379,7 +414,7 @@
       <geometry>
         <mesh filename="../meshes/visual/c270_b601_mount.stl" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="camera_mount_blue"><color rgba="0.16 0.5 1 1" /></material>
+      <material name="camera_mount_black"><color rgba="0.110 0.118 0.114 1" /></material>
     </visual>
   </link>
   <joint name="camera_mount_joint" type="fixed">
@@ -406,7 +441,7 @@
       <geometry>
         <mesh filename="../meshes/shared/colored_left_finger_carriage_grey.stl" />
       </geometry>
-      <material name="gripper_carriage_grey" />
+      <material name="anodized_grey" />
     </visual>
     <visual name="finger_left_travel_stop">
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -479,7 +514,7 @@
       <geometry>
         <mesh filename="../meshes/shared/colored_right_finger_carriage_grey.stl" />
       </geometry>
-      <material name="gripper_carriage_grey" />
+      <material name="gripper_carriage_yellow" />
     </visual>
     <visual name="finger_right_travel_stop">
       <origin xyz="0 0 0" rpy="0 0 0" />

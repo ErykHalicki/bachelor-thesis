@@ -9,6 +9,9 @@ linearly onto 0-5 cm of travel per finger.
 The arm carries its own weight through Genesis' gravity compensation, as the
 real one does through its feedforward, so `.torq` adds back the follower's own
 gravity model to report what the motors would.
+
+Colours come from the URDF. URDF cannot say how rough or metallic a part is, so
+SURFACES does, and every scene that adds a B601 gets the same finish.
 """
 
 from pathlib import Path
@@ -31,6 +34,26 @@ KV = (12.0, 12.0, 12.0, 1.0, 1.0, 1.0, 20.0, 20.0)
 # end_link x pointing down is a top-down grasp. Genesis quats are wxyz.
 TOP_DOWN = np.array([np.sqrt(0.5), 0.0, np.sqrt(0.5), 0.0])
 HOME = {f"{m}.pos": 0.0 for m in MOTORS}
+# (roughness, metallic) per material, matched on the end of each visual mesh's file name
+# (colored_<link>_<part>_<material>.stl); the longest match wins
+SURFACES = {
+    "silver_trim": (0.3, 1.0),
+    "anodized_grey": (0.4, 0.9),
+    "plate_metal": (0.4, 0.9),
+    "rack_metal": (0.3, 1.0),
+    "hardware_black": (0.5, 0.6),
+    "matte_black": (0.8, 0.0),
+    "finger_black": (0.8, 0.0),
+    "c270_b601_mount": (0.8, 0.0),
+    "seeed_yellow": (0.4, 0.0),
+    "travel_stop_yellow": (0.4, 0.0),
+    "carriage_grey": (0.45, 0.0),
+}
+
+
+def surface_of(mesh_path) -> tuple[float, float]:
+    stem = Path(mesh_path).stem
+    return SURFACES[max((name for name in SURFACES if stem.endswith(name)), key=len)]
 
 
 class B601:
@@ -39,6 +62,8 @@ class B601:
             gs.morphs.URDF(file=str(URDF), pos=pos, fixed=True, links_to_keep=("end_link",)),
             material=gs.materials.Rigid(gravity_compensation=1.0, friction=1.5),
         )
+        for vgeom in self.entity.vgeoms:
+            vgeom.vmesh.surface.roughness, vgeom.vmesh.surface.metallic = surface_of(vgeom.metadata["mesh_path"])
 
     def configure(self):
         """Call after scene.build()."""

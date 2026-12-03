@@ -50,7 +50,8 @@ def place_cube(cube, x, y, yaw=0.0):
     cube.set_qpos(np.array([x, y, CUBE / 2, np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]), zero_velocity=True)
 
 
-def pick_and_lift(scene, arm, cube):
+def pick_and_lift(scene, arm, cube, on_step=None):
+    """Scripted top-down grasp of the cube and a 15 cm lift; True if it came up. `on_step` is called after every step."""
     x, y, z = cube.get_pos().cpu().numpy()
     waypoints = [
         (HOME | {"gripper.pos": OPEN_DEG}, 0.5),
@@ -66,9 +67,13 @@ def pick_and_lift(scene, arm, cube):
             w = 0.5 - 0.5 * np.cos(np.pi * i / n)
             arm.send_action({k: (1 - w) * start[k] + w * goal[k] for k in start})
             scene.step()
+            if on_step:
+                on_step()
         start = goal
     for _ in range(50):
         scene.step()
+        if on_step:
+            on_step()
     return cube.get_pos().cpu().numpy()[2] > z + 0.075
 
 

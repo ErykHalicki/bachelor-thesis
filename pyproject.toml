@@ -28,8 +28,12 @@ vjepa = ["timm>=1.0,<1.1"]
 ocbench = ["ocbench[mjwarp]"]
 serve = ["bachelor-thesis[wandb]", "opencv-python-headless"]
 # Genesis 1.5 needs torch>=2.8; uv.toml drops its opencv-python (clashes with lerobot's
-# headless cv2) and gs-madrona (needs CUDA 12.8 libs, cu126 torch pins 12.6)
-sim = ["bachelor-thesis[lerobot]", "genesis-world>=1.5", "torch>=2.8"]
+# headless cv2) and gs-madrona (needs CUDA 12.8 libs, cu126 torch pins 12.6). Pinned exactly:
+# the Nyx renderer patch for 1.5 reaches into Genesis internals that patch releases move.
+sim = ["bachelor-thesis[lerobot]", "genesis-world==1.5.0", "torch>=2.8"]
+# Nyx path-traced cameras (needs an RTX GPU). The fork patches gs-nyx-plugin 0.1.10 for Genesis
+# 1.5.0 and draws every URDF visual; gs-nyx 0.1.10+ breaks the plugin's imports.
+nyx = ["bachelor-thesis[sim]", "gs-nyx==0.1.9", "gs-nyx-plugin @ git+https://github.com/ErykHalicki/gs-nyx-plugin@f86c066b19909637c8412546f8e52136cdf6bd88"]
 # stable-envs Push-T for scripts/gcsearch/record_policy.py, h5py to build the states file
 # (thesis.sim.states); install with -c pinning torch to the cu126 build
 gcsearch = ["stable-envs[pusht] @ git+https://github.com/galilai-group/stable-envs@e2715139fd5e581f57f20cd0d2393b539351d37d", "h5py", "hdf5plugin"]
