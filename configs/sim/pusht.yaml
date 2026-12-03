@@ -1,0 +1,30 @@
+# stable-envs PushT bound to LeWM's Push-T data (quentinll/lewm-pusht).
+# A dataset state row is: agent x, y, block x, y, block angle, agent vx, vy.
+env: PushT
+kwargs: {}
+frameskip: 5
+action_dim: 2
+observation_leaf: current/observation
+proprio_columns: [0, 1, 5, 6]
+
+# state field <- [start, stop) columns of a dataset state row
+leaves:
+  current/body/agent/position: [0, 2]
+  current/body/block/position: [2, 4]
+  current/body/block/angle: [4, 5]
+# fields the rows do not hold but that change the frame
+zero: [current/render_segments, current/render_segment_count]
+
+# how a dataset task becomes reset options: option name <- "start" or "goal" state row
+reset_options: {state: start, goal_state: goal}
+
+# AdaJEPA's visual shifts. `variation` goes into the reset options, `corrupt` is applied
+# to every frame (observations and goals alike).
+shifts:
+  default: {}
+  blur: {corrupt: {kind: blur, sigma: 1.0}}
+  snp: {corrupt: {kind: salt_pepper, amount: 0.05}}
+  dark: {corrupt: {kind: dark, gain: 0.4}}
+  red_agent: {variation: {agent.color: [255, 0, 0]}}
+  red_block: {variation: {block.color: [255, 0, 0]}}
+  red_anchor: {variation: {goal.color: [255, 0, 0]}}

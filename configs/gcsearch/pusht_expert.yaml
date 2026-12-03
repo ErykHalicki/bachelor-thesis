@@ -1,0 +1,110 @@
+# State Push-T from a fair base dataset: 1000 successful demonstrations of a privileged CEM
+# expert planning in the true physics (thesis.algorithms.gcsearch.expert) on uniformly random
+# tasks, pretraining on those alone, then serial practice that starts with them in its buffer.
+#
+#   python -m thesis.algorithms.gcsearch.collect_expert configs/gcsearch/pusht_expert.yaml
+#   python -m thesis.algorithms.gcsearch.pretrain configs/gcsearch/pusht_expert.yaml
+#   python -m thesis.algorithms.gcsearch.practice configs/gcsearch/pusht_expert.yaml
+#   scripts/local/gcsearch_expert_pipeline.sh       # all three as dependent Slurm jobs
+seed: 0
+
+env:
+  name: pusht
+  chunk: 10
+  control_hz: 10.0
+
+encoder:
+  type: state
+
+nets:
+  width: 512
+  depth: 4
+  gamma: 0.95
+  kappa: 0.7
+  lam: 0.5
+  ema: 0.005
+  lr: 3.0e-4
+  pi_loss: ht
+  sample_sigma: 0.5
+  wm_k: 4
+  q: true
+
+planner: search
+
+search:
+  sims: 24
+  c: 0.7
+  k: 1.0
+  alpha: 0.5
+  gamma: 0.95
+  max_depth: null
+  mean_first: true
+  stop_value: 0.95
+  terminal: value
+  hit_value: 0.95
+
+q_rerank:
+  samples: 24
+
+collect:
+  path: /mnt/hdd/gcsearch/pusht_expert/expert_1000.npz
+  episodes: 1000
+  batch: 128
+  budget: 40
+  expert:
+    horizon: 30
+    knot: 5
+    samples: 256
+    elites: 24
+    iters: 4
+    sigma: 0.6
+
+pretrain:
+  source: pusht_npz
+  path: /mnt/hdd/gcsearch/pusht_expert/expert_1000.npz
+  episodes: null
+  steps: 20000
+  batch: 256
+  log_every: 500
+  ckpt_every: 2000
+  eval_every: 5000
+  out_dir: /mnt/hdd/gcsearch/pusht_expert/pretrain
+  cache: null
+
+practice:
+  init: /mnt/hdd/gcsearch/pusht_expert/pretrain/pretrained.pt
+  demos: true
+  decisions: 50000
+  budget: 25
+  steps_between_episodes: 10
+  batch: 256
+  distill_steps: 1
+  distill_buffer: 5000
+  distill_batch: 256
+  success: value
+  success_threshold: 0.95
+  goals:
+    type: uniform
+  buffer_cap: 0
+  lr_warmup: 1000
+  reset_every: 0
+  eval_every: 2500
+  ckpt_every: 5000
+  log_every: 10
+  window: 50
+  out_dir: /mnt/hdd/gcsearch/pusht_expert/practice
+
+eval:
+  tasks: 200
+  budget: 25
+  seed: 42
+  planners: [search, q_rerank, policy]
+  suites: [random, demo]
+  demo_offset: 5
+  demo_budget: 10
+  demo_tasks: 200
+
+wandb:
+  enabled: true
+  project: thesis-gcsearch
+  name: pusht_expert

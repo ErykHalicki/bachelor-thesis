@@ -24,3 +24,12 @@ LeWorldModel. It predicts no actions (`action_stream = None`), so eval drives it
 `PlanDriver` toward `eval.goal_image`; the planning itself lives in `thesis/planning/`
 and is chosen by the `plan:` section. The data windows it needs are documented at the
 top of `hjepa/world_model.py` and checked at build.
+
+
+## Goal-conditioned search (`gcsearch/`)
+
+`gcsearch/` runs outside the Hydra registry, from its own YAML configs
+(`python -m thesis.algorithms.gcsearch.<entry> configs/gcsearch/<file>.yaml key=value ...`),
+because it drives simulators directly: a goal value, policy, Q and world model with
+progressive-widening MCTS, serial practice on Push-T and OCBench from state or pixels, and
+the offline/online baselines it is compared against. See the README inside.

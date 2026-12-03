@@ -30,6 +30,9 @@ serve = ["bachelor-thesis[wandb]", "opencv-python-headless"]
 # Genesis 1.5 needs torch>=2.8; uv.toml drops its opencv-python (clashes with lerobot's
 # headless cv2) and gs-madrona (needs CUDA 12.8 libs, cu126 torch pins 12.6)
 sim = ["bachelor-thesis[lerobot]", "genesis-world>=1.5", "torch>=2.8"]
+# stable-envs Push-T for scripts/gcsearch/record_policy.py, h5py to build the states file
+# (thesis.sim.states); install with -c pinning torch to the cu126 build
+gcsearch = ["stable-envs[pusht] @ git+https://github.com/galilai-group/stable-envs@e2715139fd5e581f57f20cd0d2393b539351d37d", "h5py", "hdf5plugin"]
 all = ["bachelor-thesis[lerobot,dev,wandb,b601,serve,vjepa,baselines]"]
 
 [tool.uv.sources]
