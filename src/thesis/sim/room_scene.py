@@ -45,8 +45,10 @@ PROPS = {
     "potted_plant_01": ((1.30, 0.75, -TABLE_HEIGHT), False),
 }
 SUN = {"type": "directional", "dir": (-0.6, 0.5, -0.6), "color": (1.0, 0.96, 0.9), "intensity": 1.5}
-# A presentation camera from the side of the table, not part of the rig: ACES tone mapped
-BEAUTY = {"res": (1920, 1080), "fov": 38.0, "pos": (0.30, -1.15, 0.321), "lookat": (0.23, 0.0, 0.131), "tonemap": "aces"}
+# A key light from the front three-quarters opposite the beauty camera (its direction mirrored in y)
+KEY = {"type": "directional", "dir": (-0.88, -0.83, -0.49), "color": (1.0, 0.97, 0.93), "intensity": 5.0}
+# A presentation camera, not part of the rig: three-quarters from the front, looking down. ACES tone mapped
+BEAUTY = {"res": (1920, 1080), "fov": 38.0, "pos": (1.05, -0.85, 0.62), "lookat": (0.17, 0.02, 0.13), "tonemap": "aces"}
 DEMO_CAMERA = {"res": (640, 480), "pos": (1.05, -0.95, 0.6), "lookat": (0.25, 0.0, 0.1), "fov": 40}
 
 
@@ -160,7 +162,7 @@ def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, nyx=False, s
             if i == 0:
                 env = nps.EnvironmentMapAsset()
                 env.texture, env.layout, env.multiplier = str(hdri), nps.EEnvMapLayout.LongLat, hdri_gain
-                shared = {"env_maps": (env,), "lights": [SUN]}
+                shared = {"env_maps": (env,), "lights": [SUN, KEY]}
             cams[name] = _nyx_camera(scene, arm, kw, shared, spp, out_dir)
         else:
             kw = dict(kw)
