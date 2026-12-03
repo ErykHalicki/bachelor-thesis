@@ -12,12 +12,9 @@ ACTION_DIM = 2
 
 
 def _write(path, episodes, visual=False):
-    """An OCBench-format .npz: one action row per step, one observation row per step plus
-    each episode's final one. Step t of episode e carries action[0] = 100*e + t and state
-    observation[0] = 100*e + t (the final observation is 100*e + L), so a window can be
-    read back off its values. A visual file stores two cameras whose pixels are that same
-    number, plus 50 on the second camera.
-    """
+    """OCBench .npz: one observation per step plus each episode's final one. Step t of
+    episode e has action[0] = observation[0] = 100*e + t (final observation 100*e + L);
+    visual files store two cameras with pixels (that % 50), +50 on the second."""
     actions, observations, rewards, terminals, masks = [], [], [], [], []
     for e, (length, success) in enumerate(episodes):
         steps = 100 * e + np.arange(length + 1, dtype=np.float32)
@@ -74,11 +71,7 @@ def test_success_only_drops_failed_episodes(data_dir):
     assert dataset.episodes.tolist() == [0, 2]
     # drop_boundary: an action window reaching one step ahead loses each episode's last step
     assert len(dataset) == (5 - 1) + (6 - 1)
-
-
-def test_success_only_off_keeps_every_episode(data_dir):
-    dataset = build_dataset(_cfg(data_dir, success_only=False))
-    assert dataset.episodes.tolist() == [0, 1, 2]
+    assert build_dataset(_cfg(data_dir, success_only=False)).episodes.tolist() == [0, 1, 2]
 
 
 def test_windows_read_the_right_rows(data_dir):
@@ -152,10 +145,15 @@ def test_visual_cameras_are_separate_columns(tmp_path):
     assert dataset.stats_columns(["observation.images.front"]) is None
 
 
-def test_slices_keep_named_dimensions_of_a_step_column(tmp_path):
+@pytest.fixture
+def sparse_dir(tmp_path):
     _write_sparse(tmp_path / "shard-000.npz", [(12, True)], interval=5)
+    return tmp_path
+
+
+def test_slices_keep_named_dimensions_of_a_step_column(sparse_dir):
     dataset = build_dataset(_sparse_cfg(
-        tmp_path, slices={"qpos": "qpos.0, qpos.[2-3]"},
+        sparse_dir, slices={"qpos": "qpos.0, qpos.[2-3]"},
         normalize={"keys": ["qpos"], "method": "mean_std"},
     ))
     assert dataset[1]["qpos"].shape == (2, 3)
@@ -170,10 +168,9 @@ def test_slices_keep_named_dimensions_of_a_step_column(tmp_path):
         ({"observation.images.front": "x"}, "no per-dimension names"),
     ],
 )
-def test_bad_slices_fail_at_build_time(tmp_path, slices, message):
-    _write_sparse(tmp_path / "shard-000.npz", [(12, True)], interval=5)
+def test_bad_slices_fail_at_build_time(sparse_dir, slices, message):
     with pytest.raises(ValueError, match=message):
-        build_dataset(_sparse_cfg(tmp_path, slices=slices))
+        build_dataset(_sparse_cfg(sparse_dir, slices=slices))
 
 
 def test_a_field_no_column_serves_fails_at_build_time(data_dir):
@@ -195,12 +192,9 @@ def test_sparse_datasets_are_refused(tmp_path):
 
 
 def _write_sparse(path, episodes, interval):
-    """The layout scripts/collect_ocbench_visual.py writes: dense per-step columns in the
-    .npz, and frames every `interval` steps (plus each episode's final one) in a memory-
-    mapped `-pixels.npy`. Step t of episode e has qpos[0] = 100*e + t, and the frame of
-    step s has every pixel 10*e + s // interval on camera 0, +100 on camera 1 (the final
-    frame uses 10*e + 9).
-    """
+    """scripts/collect_ocbench_visual.py layout: dense per-step columns in the .npz, frames
+    every `interval` steps (plus the final one) in a memmapped `-pixels.npy`. qpos[0] =
+    100*e + t; frame pixels 10*e + s // interval (final 10*e + 9), +100 on camera 1."""
     actions, qpos, rewards, terminals, frames = [], [], [], [], []
     for e, (length, success) in enumerate(episodes):
         steps = 100 * e + np.arange(length, dtype=np.float32)
@@ -270,21 +264,18 @@ def test_a_future_frame_past_the_end_is_the_final_observation(tmp_path):
         predict={"action": {"index": "0"}, "observation.images.wrist": {"index": "10"}},
         drop_boundary=False,
     ))
-    first = dataset[0]
-    assert first["observation.images.wrist"][:, 0, 0, 0].tolist() == [109]
+    assert dataset[0]["observation.images.wrist"][:, 0, 0, 0].tolist() == [109]
 
 
-def test_camera_offsets_must_be_multiples_of_the_frame_interval(tmp_path):
-    _write_sparse(tmp_path / "shard-000.npz", [(12, True)], interval=5)
+def test_camera_offsets_must_be_multiples_of_the_frame_interval(sparse_dir):
     with pytest.raises(ValueError, match="multiple"):
         build_dataset(_sparse_cfg(
-            tmp_path, conditioning={"observation.images.front": {"index": "-1..0"}},
+            sparse_dir, conditioning={"observation.images.front": {"index": "-1..0"}},
         ))
 
 
-def test_sparse_frames_are_memory_mapped(tmp_path):
-    _write_sparse(tmp_path / "shard-000.npz", [(12, True)], interval=5)
-    dataset = build_dataset(_sparse_cfg(tmp_path))
+def test_sparse_frames_are_memory_mapped(sparse_dir):
+    dataset = build_dataset(_sparse_cfg(sparse_dir))
     assert isinstance(dataset._frames[0], np.memmap)
     assert dataset.stats_columns(["qpos"])["qpos"].shape == (12, 4)
 

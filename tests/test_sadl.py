@@ -75,7 +75,7 @@ def _assert_sadl_logs_and_grads(algo):
     term.aux_loss.backward()
     grads = [p.grad for p in algo.encoders["vit"].parameters()]
     assert any(g is not None and g.abs().sum() > 0 for g in grads) or term.aux_loss.item() == 0
-    return out, term
+    return term
 
 
 def test_sigreg_term_without_sadl_is_unchanged():
@@ -87,21 +87,18 @@ def test_sigreg_term_without_sadl_is_unchanged():
 
 def test_sadl_head_layout_supplies_from_the_term_input():
     algo = _with_sadl({"head": "mlp", "proj_hidden": 64, "sadl": 0.01})
-    out, term = _assert_sadl_logs_and_grads(algo)
-    assert term.sadl_supply is None
+    assert _assert_sadl_logs_and_grads(algo).sadl_supply is None
 
 
 def test_sadl_chain_layout_taps_the_bn_projector():
     algo = _with_sadl({"sadl": {"weight": 0.01, "supply": "vit_proj"}})
-    out, term = _assert_sadl_logs_and_grads(algo)
-    assert term.sadl_supply == "vit_proj" and algo._stage_io is None
+    assert _assert_sadl_logs_and_grads(algo).sadl_supply == "vit_proj" and algo._stage_io is None
 
 
-def test_sadl_supply_must_name_an_encoder():
-    with pytest.raises(ValueError, match="not `encoders:` entries"):
-        _with_sadl({"sadl": {"weight": 0.01, "supply": "nope"}})
-
-
-def test_sadl_options_need_a_weight():
-    with pytest.raises(ValueError, match="positive `weight`"):
-        _with_sadl({"sadl": {"supply": "vit_proj"}})
+@pytest.mark.parametrize("sadl, match", [
+    ({"weight": 0.01, "supply": "nope"}, "not `encoders:` entries"),
+    ({"supply": "vit_proj"}, "positive `weight`"),
+], ids=["unknown-supply", "no-weight"])
+def test_sadl_option_validation(sadl, match):
+    with pytest.raises(ValueError, match=match):
+        _with_sadl({"sadl": sadl})

@@ -15,9 +15,6 @@ def build_eval(cfg):
     if backend == "reconstruction":
         from .reconstruction import ReconstructionEval
         return ReconstructionEval(cfg)
-    if backend == "robocasa":
-        from .robocasa import RoboCasaEval
-        return RoboCasaEval(cfg)
     if backend == "lerobot":
         from .lerobot import LeRobotEval
         return LeRobotEval(cfg)

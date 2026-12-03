@@ -1,9 +1,6 @@
-"""The encoding cache must reproduce the live encoder path: same windows, same clamping,
-same augmentation coherence -- else training silently optimizes against embeddings the
-validation/rollout path never produces. These tests pin that equivalence with a stub
-frozen encoder and a synthetic source, plus the identity machinery (fingerprints,
-storage placement, stride resolution) around it.
-"""
+"""The encoding cache must reproduce the live encoder path (windows, clamping,
+augmentation coherence), else training optimizes against embeddings the
+validation/rollout path never produces."""
 
 import os
 
@@ -19,9 +16,7 @@ from thesis.utils.enc_cache import (EncodingCache, StreamStore, augment_like_dra
 
 
 class StubEncoder(nn.Module):
-    """Deterministic stand-in for a frozen backbone: (B, T, C, H, W) uint8 ->
-    (B, T*tokens, dim). Linear in the pixels, so quantization error stays interpretable.
-    """
+    """(B, T, C, H, W) uint8 -> (B, T*tokens, dim), linear in the pixels."""
 
     frozen = True
     raw_steps_per_index = 1
@@ -38,8 +33,7 @@ class StubEncoder(nn.Module):
 
 
 class FakeSource:
-    """Two tiny episodes of random frames, stride-2 anchors -- read_frame/anchor-space
-    shaped exactly like LeRobotSource's cache-build surface."""
+    """Mirrors LeRobotSource's cache-build surface: two episodes, stride-2 anchors."""
 
     _anchor_stride = 2
     _episodes = [0, 1]
@@ -79,19 +73,25 @@ def build(tmp_path, draws=1, augment=None):
     )
 
 
+def _window(stream, ep, anchor):
+    # an offset before the episode start clamps onto its first frame, like lerobot
+    frames = FakeSource().frames
+    return torch.stack(
+        [frames[(ep, max(0, anchor + o))]["cam"] for o in STREAMS[stream]["offsets"]]
+    )
+
+
+def _rel_err(cache, stream, key, frames):
+    with torch.no_grad():
+        live = StubEncoder()(frames.unsqueeze(0))
+    got = cache.lookup(stream, torch.tensor([key]), "cpu")
+    return (got - live).norm() / live.norm()
+
+
 def test_lookup_matches_live_encode(tmp_path):
     cache = build(tmp_path)
-    src, enc = FakeSource(), StubEncoder()
     for stream, (ep, anchor) in (("ctx", (0, 4)), ("fut", (1, 8)), ("ctx", (1, 0))):
-        offsets = STREAMS[stream]["offsets"]
-        # anchor 0 with offset -4 clamps onto the episode's first frame, like lerobot
-        frames = torch.stack(
-            [src.frames[(ep, max(0, anchor + o))]["cam"] for o in offsets]
-        )
-        with torch.no_grad():
-            live = enc(frames.unsqueeze(0))
-        got = cache.lookup(stream, torch.tensor([[ep, anchor, 0]]), "cpu")
-        rel = (got - live).norm() / live.norm()
+        rel = _rel_err(cache, stream, [ep, anchor, 0], _window(stream, ep, anchor))
         assert rel < 0.02, f"{stream} ({ep},{anchor}): rel err {rel:.4f}"
 
 
@@ -102,24 +102,15 @@ def test_missing_window_is_a_hard_error(tmp_path):
 
 
 def test_pixels_can_ride_along_coherently(tmp_path):
-    """A pixel window augmented via augment_like_draw must match the augmentation baked
-    into the cached draw it rides next to -- the property that keeps a pixel-decoder's
-    targets geometrically coherent with its cached conditioning latents.
-    """
+    """A pixel window augmented via augment_like_draw must match the cached draw it rides
+    next to, keeping a pixel-decoder's targets coherent with its cached latents."""
     augment = {"streams": {"cam": {"random_crop": {"scale": [0.5, 0.8]}}}}
     cache = build(tmp_path, draws=2, augment=augment)
-    src, enc = FakeSource(), StubEncoder()
     ep, anchor, k = 0, 4, 1
-    frames = torch.stack(
-        [src.frames[(ep, max(0, anchor + o))]["cam"] for o in STREAMS["ctx"]["offsets"]]
-    )
     pixel_side = augment_like_draw(
-        Augmenter(augment["streams"]), "cam", frames, ep, anchor, k
+        Augmenter(augment["streams"]), "cam", _window("ctx", ep, anchor), ep, anchor, k
     )
-    with torch.no_grad():
-        live = enc(pixel_side.unsqueeze(0))
-    got = cache.lookup("ctx", torch.tensor([[ep, anchor, k]]), "cpu")
-    rel = (got - live).norm() / live.norm()
+    rel = _rel_err(cache, "ctx", [ep, anchor, k], pixel_side)
     assert rel < 0.02, f"cached draw and re-derived pixel draw disagree: {rel:.4f}"
 
 
@@ -177,9 +168,8 @@ def test_fingerprint_tracks_every_input():
 
 
 def test_fingerprint_ignores_encoders_the_cache_never_runs():
-    """The arms of a sweep declare extra encoders -- an action codec, a pixel decoder --
-    that touch no cached byte. Hashing the whole map would split one shared cache into one
-    per arm, which is the whole cost the cache exists to avoid."""
+    """Sweep arms declare extra encoders that touch no cached byte; hashing them would
+    split one shared cache into one per arm."""
     base = dict(streams_info=STREAMS, augment_cfg=None, stride=6, draws=2,
                 dataset_id={"repo_id": "x"})
     used_only = cache_fingerprint(encoder_specs={"enc": {"type": "vit"}}, **base)
@@ -194,10 +184,6 @@ def test_fingerprint_ignores_encoders_the_cache_never_runs():
 
 
 def test_cache_dir_is_named_by_contents_alone():
-    """Two runs whose cached bytes match must resolve to one directory, so the first to
-    build it serves the rest."""
-    assert (EncodingCache.cache_dir("/tmp/x", "abc123")
-            == EncodingCache.cache_dir("/tmp/x", "abc123"))
     assert (EncodingCache.cache_dir("/tmp/x", "abc123")
             != EncodingCache.cache_dir("/tmp/x", "def456"))
 
@@ -223,8 +209,7 @@ def test_sorted_keys_invariant(tmp_path):
 
 @pytest.mark.skipif(not os.path.exists("/proc/meminfo"), reason="reads /proc/meminfo (Linux only)")
 def test_available_ram_respects_cgroup_limit(monkeypatch, tmp_path):
-    """Inside a pod, /proc/meminfo describes the HOST; the cgroup limit is the number
-    that decides whether a cache fits in RAM (the run39 OOM, 2026-08-12)."""
+    """Inside a pod /proc/meminfo describes the host (the run39 OOM, 2026-08-12)."""
     from thesis.utils import enc_cache
 
     limit = tmp_path / "memory.max"
@@ -232,8 +217,7 @@ def test_available_ram_respects_cgroup_limit(monkeypatch, tmp_path):
     limit.write_text("1000000\n")
     usage.write_text("250000\n")
     monkeypatch.setattr(enc_cache, "_CGROUP_MEM", ((str(limit), str(usage)),))
-    host = enc_cache._available_ram_bytes()
-    assert host == 750000
+    assert enc_cache._available_ram_bytes() == 750000
 
     limit.write_text("max\n")
     assert enc_cache._available_ram_bytes() > 1 << 30

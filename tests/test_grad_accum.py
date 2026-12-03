@@ -1,7 +1,10 @@
-"""experiment.effective_batch (micro-batch accumulation) and experiment.gradient_checkpointing."""
+"""experiment.effective_batch (micro-batch accumulation and fitting) and
+experiment.gradient_checkpointing."""
 
+import math
 import os
 
+import pytest
 import torch
 from omegaconf import OmegaConf
 
@@ -10,7 +13,7 @@ from thesis.algorithms.dummy import DummyAlgorithm
 from thesis.experiments.smoke import SmokeExperiment
 from thesis.experiments.training.base import TrainingMixin
 
-from test_generic_vit_predictor import lewm_cfg
+from test_generic_vit_predictor import lewm_cfg, make_batch
 from test_smoke import _cfg
 
 
@@ -27,20 +30,13 @@ def accum(batch_size, effective_batch, num_processes=1):
     return TrainingMixin._accumulation_steps(FakeAcc(num_processes), batch_size, effective_batch)
 
 
-def test_unset_effective_batch_steps_every_micro_batch():
-    assert accum(64, None) == 1
-    assert accum(64, 0) == 1
-
-
-def test_steps_round_up_to_reach_the_target():
-    assert accum(64, 256) == 4
-    assert accum(48, 256) == 6
-    assert accum(256, 256) == 1
-
-
-def test_ranks_count_towards_the_effective_batch():
-    assert accum(64, 256, num_processes=4) == 1
-    assert accum(64, 256, num_processes=2) == 2
+@pytest.mark.parametrize("batch_size, effective_batch, num_processes, steps", [
+    (64, None, 1, 1), (64, 0, 1, 1),
+    (64, 256, 1, 4), (48, 256, 1, 6), (256, 256, 1, 1),
+    (64, 256, 4, 1), (64, 256, 2, 2),
+])
+def test_accumulation_steps(batch_size, effective_batch, num_processes, steps):
+    assert accum(batch_size, effective_batch, num_processes) == steps
 
 
 def test_micro_batch_larger_than_target_warns_and_does_not_accumulate():
@@ -49,8 +45,28 @@ def test_micro_batch_larger_than_target_warns_and_does_not_accumulate():
     assert any("warning" in line for line in acc.printed)
 
 
+fit = TrainingMixin._fit_micro_batch
+
+
+def test_fit_shrinks_micro_batch_onto_the_target():
+    assert fit(120, 256) == 86
+
+
+def test_fit_never_adds_a_window():
+    for safe in range(1, 600, 7):
+        for target in (1, 64, 256, 512):
+            fitted = fit(safe, target)
+            assert fitted <= safe
+            assert math.ceil(target / fitted) == math.ceil(target / max(1, min(safe, target)))
+            assert fitted * math.ceil(target / fitted) >= target
+
+
+def test_fit_large_safe_batch_caps_at_target():
+    assert fit(539, 512) == 512
+    assert fit(256, 256) == 256
+
+
 def _run(tmp_path, monkeypatch, **experiment):
-    """Train the smoke experiment, counting optimizer steps and micro-batches."""
     os.environ["WANDB_MODE"] = "disabled"
     cfg = _cfg()
     cfg.experiment.update(experiment)
@@ -69,15 +85,10 @@ def _run(tmp_path, monkeypatch, **experiment):
     return steps
 
 
-def test_max_steps_counts_optimizer_steps_not_micro_batches(tmp_path, monkeypatch):
-    steps = _run(tmp_path, monkeypatch, batch_size=8, max_steps=6, effective_batch=32)
-    assert steps["opt"] == 6
-    assert steps["micro"] == 24
-
-
-def test_no_accumulation_without_effective_batch(tmp_path, monkeypatch):
-    steps = _run(tmp_path, monkeypatch, batch_size=8, max_steps=6)
-    assert steps["opt"] == steps["micro"] == 6
+@pytest.mark.parametrize("extra, micro", [({"effective_batch": 32}, 24), ({}, 6)])
+def test_max_steps_counts_optimizer_steps_not_micro_batches(tmp_path, monkeypatch, extra, micro):
+    steps = _run(tmp_path, monkeypatch, batch_size=8, max_steps=6, **extra)
+    assert steps == {"opt": 6, "micro": micro}
 
 
 def test_accumulated_gradient_matches_the_full_batch():
@@ -114,10 +125,7 @@ def test_gradient_checkpointing_reaches_trunk_and_encoders():
 def test_checkpointed_forward_matches_the_plain_one():
     torch.manual_seed(0)
     algo = build_algorithm(lewm_cfg())
-    batch = {
-        "observation.images.pixels": (torch.rand(2, 4, 3, 96, 96) * 255).to(torch.uint8),
-        "action": torch.randn(2, 3, 2),
-    }
+    batch = make_batch(action_rows=3, b=2)
     algo.train()
 
     torch.manual_seed(1)

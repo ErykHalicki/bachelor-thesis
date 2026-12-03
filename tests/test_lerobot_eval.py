@@ -1,8 +1,5 @@
-"""LeRobotEval exercised without hardware: a fake robot supplies lerobot's Robot surface
-(observation/action features, get_observation, send_action) and success tags come from a
-scripted input(). Covers the obs->field mapping (state vector order, slices, image
-permute/resize), chunked execution, human tagging, and the EvalResult shape.
-"""
+"""LeRobotEval without hardware: a fake robot supplies lerobot's Robot surface and
+success tags come from a scripted prompt."""
 
 import json
 from pathlib import Path
@@ -45,11 +42,6 @@ class FakeRobot:
 
 
 class FakePolicy(nn.Module):
-    """Chunk policy surface the driver relies on: conditioning spec, obs_len,
-    chunk_len/execute_len, which predicted stream holds the actions, and
-    predict -> {"action": (B, chunk, dim)}.
-    """
-
     obs_len = 2
     chunk_len = 4
     execute_len = 3
@@ -72,9 +64,16 @@ class FakePolicy(nn.Module):
         return {"action": torch.arange(self.chunk_len * 2, dtype=torch.float32).reshape(1, self.chunk_len, 2)}
 
 
+class BigCamRobot(FakeRobot):
+    # SVT-AV1, the recorder's default codec, refuses frames smaller than 64x64
+    observation_features = {"j1": float, "j2": float, "cam": (64, 64, 3)}
+
+    def get_observation(self):
+        return {"j1": 1.0, "j2": 2.0, "cam": np.zeros((64, 64, 3), dtype=np.uint8)}
+
+
 def _cfg(**over):
-    # recording is off by default: these tests exercise the driver, and the recorder
-    # brings real video encoding with it (covered by its own test below)
+    # recording is off by default: the recorder brings real video encoding with it
     return OmegaConf.create({
         "backend": "lerobot",
         "robot": {"type": "fake"},
@@ -89,16 +88,24 @@ def _cfg(**over):
 
 
 def panel_named(panels, name):
-    """Panels are selected by name rather than position, so a test doesn't break every
-    time the rollout grows another one."""
     return next(p for p in panels if p.name == name)
+
+
+def capture_stream(monkeypatch, stream=None):
+    started = {}
+
+    def fake_start(panels, port=None):
+        started.update(panels=panels, port=port)
+        return stream
+
+    monkeypatch.setattr("thesis.utils.stream.start_stream", fake_start)
+    return started
 
 
 def run_eval(cfg, robot, model, monkeypatch, tags):
     ev = build_eval(cfg)
     monkeypatch.setattr(ev, "_make_robot", lambda: robot)
     answers = iter(tags)
-    # under pytest stdin is not a tty, so the keyboard listener is absent by design
     monkeypatch.setattr("thesis.experiments.eval.lerobot.prompt", lambda *a: next(answers))
     return ev.run(model)
 
@@ -121,15 +128,7 @@ def test_rollout_maps_obs_and_tags_success(monkeypatch):
 
 
 def test_rollouts_recorded_as_lerobot_dataset(tmp_path, monkeypatch):
-    """Kept episodes land on disk as a real LeRobotDataset and the per-camera mp4 comes
-    back as a path in result.videos -- the contract log_eval relies on."""
-    class BigCamRobot(FakeRobot):
-        # SVT-AV1, the recorder's default codec, refuses frames smaller than 64x64
-        observation_features = {"j1": float, "j2": float, "cam": (64, 64, 3)}
-
-        def get_observation(self):
-            return {"j1": 1.0, "j2": 2.0, "cam": np.zeros((64, 64, 3), dtype=np.uint8)}
-
+    """result.videos carries the per-camera mp4 path log_eval relies on."""
     root = tmp_path / "rollouts"
     # fps stays under SVT-AV1's 240 fps ceiling (real control rates are ~30)
     cfg = _cfg(record_dataset=True, record_root=str(root), fps=200)
@@ -142,14 +141,6 @@ def test_rollouts_recorded_as_lerobot_dataset(tmp_path, monkeypatch):
 
 
 def test_resume_continues_an_interrupted_session(tmp_path, monkeypatch):
-    """A session stopped part-way is picked up in the same rollout dir: its scored episodes
-    count toward `episodes`, and the new ones append to the same dataset."""
-    class BigCamRobot(FakeRobot):
-        observation_features = {"j1": float, "j2": float, "cam": (64, 64, 3)}
-
-        def get_observation(self):
-            return {"j1": 1.0, "j2": 2.0, "cam": np.zeros((64, 64, 3), dtype=np.uint8)}
-
     root = tmp_path / "rollouts"
     common = dict(record_dataset=True, fps=200, episodes=3,
                   record_vcodec="h264", record_streaming_encoding=True)
@@ -176,14 +167,13 @@ def test_resume_without_a_dataset_is_a_clear_error(tmp_path, monkeypatch):
 
 
 def test_q_tag_stops_early(monkeypatch):
-    robot, model = FakeRobot(), FakePolicy()
-    result = run_eval(_cfg(episodes=5), robot, model, monkeypatch, ["", "q"])
+    result = run_eval(_cfg(episodes=5), FakeRobot(), FakePolicy(), monkeypatch, ["", "q"])
     assert result.metrics["episodes"] == 1 and result.metrics["success_rate"] == 0.0
 
 
 def test_r_tag_discards_and_redoes_the_episode(monkeypatch):
-    robot, model = FakeRobot(), FakePolicy()
-    result = run_eval(_cfg(episodes=1), robot, model, monkeypatch, ["", "r", "", "y"])
+    robot = FakeRobot()
+    result = run_eval(_cfg(episodes=1), robot, FakePolicy(), monkeypatch, ["", "r", "", "y"])
     assert result.metrics["episodes"] == 1
     assert result.metrics["success_rate"] == 100.0
     assert len(robot.sent) == 12
@@ -213,30 +203,21 @@ class DroppingRobot(FakeRobot):
         self.connected = self.recoverable
 
 
-def test_a_dropped_robot_is_reconnected_and_the_episode_redone(monkeypatch):
-    robot, model = DroppingRobot(), FakePolicy()
-    cfg = _cfg(episodes=1, robot_recovery_delay_s=0)
-    result = run_eval(cfg, robot, model, monkeypatch, ["", "", "y"])
-
-    assert robot.restarts == 1
-    # the partial episode is not scored: only the one run on the robot that came back
-    assert result.metrics["episodes"] == 1
-    assert result.metrics["success_rate"] == 100.0
-
-
-def test_a_robot_that_stays_down_ends_the_session_with_what_it_scored(monkeypatch):
-    robot, model = DroppingRobot(drop_at=8, recoverable=False), FakePolicy()
-    cfg = _cfg(episodes=2, robot_recovery_attempts=2, robot_recovery_delay_s=0)
-    result = run_eval(cfg, robot, model, monkeypatch, ["", "y", ""])
-
-    assert robot.restarts == 2
+@pytest.mark.parametrize("robot,over,tags,restarts", [
+    (lambda: DroppingRobot(), {"episodes": 1}, ["", "", "y"], 1),
+    (lambda: DroppingRobot(drop_at=8, recoverable=False),
+     {"episodes": 2, "robot_recovery_attempts": 2}, ["", "y", ""], 2),
+], ids=["reconnected_and_redone", "stays_down_ends_session"])
+def test_a_dropped_robot_scores_only_complete_episodes(monkeypatch, robot, over, tags, restarts):
+    robot = robot()
+    result = run_eval(_cfg(robot_recovery_delay_s=0, **over), robot, FakePolicy(),
+                      monkeypatch, tags)
+    assert robot.restarts == restarts
     assert result.metrics["episodes"] == 1
     assert result.metrics["success_rate"] == 100.0
 
 
 def test_sparse_field_offsets_pick_matching_history_rows(monkeypatch):
-    # a sparse conditioning window must receive the frames at those offsets, not
-    # the oldest rows of the dense history buffer
     class CountingRobot(FakeRobot):
         def __init__(self):
             super().__init__()
@@ -260,8 +241,8 @@ def test_sparse_field_offsets_pick_matching_history_rows(monkeypatch):
             self.vals.append({k: v.clone() for k, v in obs.items()})
             return super().predict(obs)
 
-    robot, model = CountingRobot(), RecordingPolicy()
-    run_eval(_cfg(episodes=1), robot, model, monkeypatch, ["", ""])
+    model = RecordingPolicy()
+    run_eval(_cfg(episodes=1), CountingRobot(), model, monkeypatch, ["", ""])
 
     assert model.vals[0]["observation.state"].shape == (1, 2, 2)
     # first replan at t=1 pads history by repetition; the second at t=4 has a full
@@ -271,26 +252,25 @@ def test_sparse_field_offsets_pick_matching_history_rows(monkeypatch):
 
 
 def test_slices_and_columns_remap(monkeypatch):
-    robot, cfg = FakeRobot(), _cfg()
+    cfg = _cfg()
     cfg.columns = {"joints": "observation.state"}
     cfg.slices = {"joints": ["j2"]}
     model = FakePolicy()
     model.conditioning = {"state": {"from": "joints"}}
-    result = run_eval(cfg, robot, model, monkeypatch, ["", "", "", ""])
+    result = run_eval(cfg, FakeRobot(), model, monkeypatch, ["", "", "", ""])
     assert model.seen[0]["joints"] == (1, 2, 1)
     assert result.metrics["success_rate"] == 0.0
 
 
 def test_unknown_column_is_a_clear_error(monkeypatch):
-    robot, model = FakeRobot(), FakePolicy()
+    model = FakePolicy()
     model.conditioning = {"state": {"from": "observation.ghost"}}
     with pytest.raises(ValueError, match="observation.ghost"):
-        run_eval(_cfg(), robot, model, monkeypatch, [""])
+        run_eval(_cfg(), FakeRobot(), model, monkeypatch, [""])
 
 
 def test_camera_stream_starts_on_the_live_cameras_and_closes_before_disconnect(monkeypatch):
-    """read_latest() raises once the cameras are disconnected, so the preview has to be
-    down first."""
+    """read_latest() raises once the cameras are disconnected."""
     order = []
 
     class StreamingRobot(FakeRobot):
@@ -306,16 +286,8 @@ def test_camera_stream_starts_on_the_live_cameras_and_closes_before_disconnect(m
         def close(self):
             order.append("close")
 
-    started = {}
-
-    def fake_start(panels, port=None):
-        started["panels"] = panels
-        started["port"] = port
-        return FakeStream()
-
-    monkeypatch.setattr("thesis.utils.stream.start_stream", fake_start)
-    robot = StreamingRobot()
-    run_eval(_cfg(episodes=1), robot, FakePolicy(), monkeypatch, ["", "y"])
+    started = capture_stream(monkeypatch, FakeStream())
+    run_eval(_cfg(episodes=1), StreamingRobot(), FakePolicy(), monkeypatch, ["", "y"])
 
     camera = panel_named(started["panels"], "cameras")
     assert (camera.kind, camera.cameras) == ("video", StreamingRobot.cameras)
@@ -325,8 +297,7 @@ def test_camera_stream_starts_on_the_live_cameras_and_closes_before_disconnect(m
 
 
 def test_metrics_are_grouped_by_motor_field_and_subsampled(monkeypatch):
-    """The plots follow the robot's own feature names -- `<motor>.<field>` becomes one
-    plot per field with a line per motor -- so no series list has to be maintained."""
+    """`<motor>.<field>` becomes one plot per field with a line per motor."""
     class JointRobot(FakeRobot):
         observation_features = {"j1.pos": float, "j2.pos": float,
                                 "j1.torq": float, "j2.torq": float}
@@ -336,19 +307,13 @@ def test_metrics_are_grouped_by_motor_field_and_subsampled(monkeypatch):
         def get_observation(self):
             return {"j1.pos": 1.0, "j2.pos": 2.0, "j1.torq": 0.5, "j2.torq": 0.25}
 
-    captured = {}
-
-    def fake_start(panels, port=None):
-        captured["metrics"] = panel_named(panels, "observation")
-        return None
-
-    monkeypatch.setattr("thesis.utils.stream.start_stream", fake_start)
+    started = capture_stream(monkeypatch)
     model = FakePolicy()
     model.conditioning = {"state": {"from": "observation.state"}}
     cfg = _cfg(episodes=1, stream_metrics_fps=250)
     run_eval(cfg, JointRobot(), model, monkeypatch, ["", "y"])
 
-    snap = captured["metrics"].snapshot()
+    snap = panel_named(started["panels"], "observation").snapshot()
     assert set(snap["series"]) == {
         "state.pos/j1", "state.pos/j2", "state.torq/j1", "state.torq/j2",
         "action.pos/j1", "action.pos/j2",
@@ -358,26 +323,18 @@ def test_metrics_are_grouped_by_motor_field_and_subsampled(monkeypatch):
 
 
 def test_latency_panel_charts_each_replan(monkeypatch):
-    """Replans happen every execute_len steps, so the latency panel samples on its own
-    cadence rather than the observation panel's."""
-    seen = {}
-
-    def fake_start(panels, port=None):
-        seen["latency"] = next(p for p in panels if p.name == "latency")
-        return None
-
-    monkeypatch.setattr("thesis.utils.stream.start_stream", fake_start)
+    """Samples once per replan, not on the observation panel's cadence."""
+    started = capture_stream(monkeypatch)
     run_eval(_cfg(episodes=1), FakeRobot(), FakePolicy(), monkeypatch, ["", "y"])
 
-    snap = seen["latency"].snapshot()
+    snap = panel_named(started["panels"], "latency").snapshot()
     assert list(snap["series"]) == ["replan.ms/compute"]
     assert len(snap["t"]) == 2
     assert all(v > 0 for v in snap["series"]["replan.ms/compute"])
 
 
 def test_remote_driver_splits_the_round_trip_by_the_servers_own_timing(monkeypatch):
-    """The server reports its compute, so the rest of the round trip is the wire. Both
-    are durations on their own machine's clock, so no clock agreement is needed."""
+    """The server reports its compute; the rest of the round trip is the wire."""
     from thesis.experiments.eval.chunking import RemoteDriver
 
     driver = RemoteDriver.__new__(RemoteDriver)
@@ -397,46 +354,30 @@ def test_remote_driver_splits_the_round_trip_by_the_servers_own_timing(monkeypat
     assert driver.take_latency() is None
 
 
-def test_panels_are_opt_out_individually(monkeypatch):
-    """Each panel is independent: turning one off must not take the others with it."""
-    seen = {}
-
-    def fake_start(panels, port=None):
-        seen["names"] = [p.name for p in panels]
-        return None
-
-    monkeypatch.setattr("thesis.utils.stream.start_stream", fake_start)
-    run_eval(_cfg(episodes=1), FakeRobot(), FakePolicy(), monkeypatch, ["", "y"])
-    assert seen["names"] == ["observation", "latency"]
-
-    run_eval(_cfg(episodes=1, stream_metrics=False), FakeRobot(), FakePolicy(),
-             monkeypatch, ["", "y"])
-    assert seen["names"] == ["latency"]
-
-    run_eval(_cfg(episodes=1, stream_latency=False), FakeRobot(), FakePolicy(),
-             monkeypatch, ["", "y"])
-    assert seen["names"] == ["observation"]
+@pytest.mark.parametrize("over,names", [
+    ({}, ["observation", "latency"]),
+    ({"stream_metrics": False}, ["latency"]),
+    ({"stream_latency": False}, ["observation"]),
+])
+def test_panels_are_opt_out_individually(monkeypatch, over, names):
+    started = capture_stream(monkeypatch)
+    run_eval(_cfg(episodes=1, **over), FakeRobot(), FakePolicy(), monkeypatch, ["", "y"])
+    assert [p.name for p in started["panels"]] == names
 
 
-def test_sampling_overrides_reach_the_model(monkeypatch):
-    """A post-hoc eval rebuilds the model from the config its run stored, so the eval
-    config is the only place left to change how it samples."""
-    robot, model = FakeRobot(), FakePolicy()
+@pytest.mark.parametrize("over,expected", [
+    ({"num_flow_steps": 2, "cfg_scale": 1.5}, (2, 1.5)),
+    ({}, (10, 1.0)),
+])
+def test_sampling_overrides_reach_the_model(monkeypatch, over, expected):
+    model = FakePolicy()
     model.num_flow_steps, model.cfg_scale = 10, 1.0
-    cfg = _cfg(num_flow_steps=2, cfg_scale=1.5)
-    run_eval(cfg, robot, model, monkeypatch, ["", "", "", ""])
-    assert (model.num_flow_steps, model.cfg_scale) == (2, 1.5)
-
-
-def test_omitted_sampling_keeps_the_trained_value(monkeypatch):
-    robot, model = FakeRobot(), FakePolicy()
-    model.num_flow_steps = 10
-    run_eval(_cfg(), robot, model, monkeypatch, ["", "", "", ""])
-    assert model.num_flow_steps == 10
+    run_eval(_cfg(**over), FakeRobot(), model, monkeypatch, ["", "", "", ""])
+    assert (model.num_flow_steps, model.cfg_scale) == expected
 
 
 def test_zero_flow_steps_is_a_clear_error(monkeypatch):
-    robot, model = FakeRobot(), FakePolicy()
+    model = FakePolicy()
     model.num_flow_steps = 10
     with pytest.raises(ValueError, match="num_flow_steps"):
-        run_eval(_cfg(num_flow_steps=0), robot, model, monkeypatch, [""])
+        run_eval(_cfg(num_flow_steps=0), FakeRobot(), model, monkeypatch, [""])

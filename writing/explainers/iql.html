@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Actor-Critic and IQL</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+<style>
+:root {
+  --bg: #fbfaf7; --fg: #1d1d1f; --muted: #6b6b70; --card: #ffffff; --line: #e4e2dc;
+  --accent: #2f6fd0; --good: #2e8b57; --bad: #c0392b; --warm: #d9822b; --purple: #6b46c1;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17171a; --fg: #e9e9ec; --muted: #9a9aa2; --card: #212126; --line: #33333a;
+    --accent: #6ea2f0; --good: #5cc28a; --bad: #ef6b5e; --warm: #f0a35a; --purple: #a78bfa;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 17px/1.6 -apple-system, "Segoe UI", Inter, system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 16px 80px; }
+h1 { font-size: 1.9rem; margin: 0 0 4px; }
+h2 { font-size: 1.35rem; margin: 44px 0 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+h3 { font-size: 1.05rem; margin: 22px 0 6px; }
+.sub { color: var(--muted); margin: 0 0 20px; }
+nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 8px; }
+nav a { color: var(--accent); text-decoration: none; font-size: .9rem; padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin: 14px 0; }
+.key { border-left: 4px solid var(--accent); }
+.warn { border-left: 4px solid var(--warm); }
+table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: .95rem; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: .85rem; text-transform: uppercase; letter-spacing: .03em; }
+.tag { display: inline-block; font-size: .75rem; font-weight: 700; padding: 1px 8px; border-radius: 999px; color: #fff; }
+.t-q { background: var(--warm); } .t-v { background: var(--purple); } .t-p { background: var(--accent); }
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+.demo-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 8px 0; }
+.demo-row label { font-size: .9rem; color: var(--muted); }
+input[type=text] { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); width: 220px; }
+input[type=range] { width: 220px; }
+svg text { fill: var(--fg); font-size: 12px; }
+.readout { font-variant-numeric: tabular-nums; font-size: .95rem; }
+.readout b { font-weight: 700; }
+.quiz .opt { display: block; width: 100%; text-align: left; font: inherit; margin: 6px 0; padding: 8px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); cursor: pointer; }
+.quiz .opt:hover { border-color: var(--accent); }
+.quiz .opt.right { border-color: var(--good); background: color-mix(in srgb, var(--good) 15%, transparent); }
+.quiz .opt.wrong { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 15%, transparent); }
+.quiz .why { display: none; margin-top: 8px; color: var(--muted); font-size: .95rem; }
+.quiz.done .why { display: block; }
+</style>
+</head>
+<body>
+<main>
+<h1>Actor-Critic, Expectiles and IQL</h1>
+<p class="sub">From Q-learning's max to the goal value in the proposal. Push-T running example: the value is negative steps to the goal.</p>
+<nav>
+  <a href="#ac">Actor-critic</a><a href="#offline">Why offline breaks it</a><a href="#expectile">Expectile</a>
+  <a href="#iql">IQL</a><a href="#continuous">Continuous states</a><a href="#ours">Our proposal</a><a href="#quiz">Quiz</a>
+</nav>
+
+<h2 id="ac">1. Actor-critic</h2>
+<p>Q-learning's target needs the best next action:</p>
+$$Q(s,a) \leftarrow r + \gamma \max_{a'} Q(s', a').$$
+<p>With continuous actions there are infinitely many actions to compare, so you can't compute that max. Actor-critic splits the job:</p>
+<table>
+<tr><th>Network</th><th>Role</th><th>Training</th></tr>
+<tr><td><b>Critic</b> $Q(s,a)$</td><td>"if I take $a$ here, how good is it?"</td>
+<td>TD with the actor's next action: $\;Q(s,a) \leftarrow r + \gamma\, \bar Q\big(s', \pi(s')\big)$</td></tr>
+<tr><td><b>Actor</b> $\pi(s)$</td><td>outputs an action</td>
+<td>climb the critic: $\;\max_\pi \; Q\big(s, \pi(s)\big)$, via $\nabla_a Q$ (DDPG, SAC, TD-MPC2)</td></tr>
+</table>
+<div class="card key">The actor is a <b>learned argmax</b>: instead of searching for $\arg\max_a Q(s,a)$ at every step, you train a network to output it.</div>
+<p>The loop: the actor proposes, the critic rates, the actor moves toward higher-rated actions, and the robot executes them. <b>The real outcome then corrects the critic.</b> Coach and swimmer: the swimmer adjusts their stroke toward whatever the coach predicts will be faster, and the coach updates from actual race times.</p>
+<p><b>TD-MPC2</b> is actor-critic: the target is $r + \gamma \min_{2\text{ of }5} \bar Q_i(z', \pi(z'))$, there is <b>no expectile</b>, and Q is fit by classification over value bins. It can trust $\pi(z')$ because it learns <i>online</i>.</p>
+
+<h2 id="offline">2. Why actor-critic breaks offline</h2>
+<p>Offline there is no last step: nobody ever executes the actor's new actions.</p>
+<div class="card warn">
+<b>Push-T:</b> the block is near the goal. The data has only two actions here: <b>push left</b> (goal in 3 steps) and <b>push right</b> (wandered for 12).
+The critic extrapolates <b>"push up" = −1</b>, an action nobody tried. The actor climbs to "push up", and offline nothing ever reveals that the −1 was made up.
+</div>
+<p>The two obvious fixes both fail:</p>
+<table>
+<tr><th>Target</th><th>Problem</th></tr>
+<tr><td>$\max_{a'} Q(s',a')$ over all actions</td><td>picks unseen actions whose Q is noise: overestimation that nothing corrects</td></tr>
+<tr><td>$Q(s', a'_{\text{data}})$ (SARSA)</td><td>safe, but learns the value of <i>whoever collected the data</i>, not of acting well</td></tr>
+</table>
+<div class="card key">We want something in between: <b>only use actions that appear in the data, but lean toward the good ones.</b> That's the expectile.</div>
+
+<h2 id="expectile">3. The expectile: an optimistic average</h2>
+<p>Fit one number $v$ to a set of targets $q_i$ with an <b>asymmetric</b> squared loss:</p>
+$$L_2^\tau(u) = \big|\tau - \mathbb{1}[u < 0]\big|\, u^2, \qquad u = q_i - v.$$
+<ul>
+<li>Target <b>above</b> $v$ ($u&gt;0$): error weighted $\tau$ (e.g. 0.9). Undershooting hurts a lot.</li>
+<li>Target <b>below</b> $v$ ($u&lt;0$): error weighted $1-\tau$ (e.g. 0.1). Overshooting barely hurts.</li>
+</ul>
+<p>The minimizer satisfies $\;\tau \sum_{q_i &gt; v} (q_i - v) = (1-\tau) \sum_{q_i &lt; v} (v - q_i)$. At $\tau = 0.5$ it's the mean, and as $\tau \to 1$ it approaches the max.</p>
+
+<div class="card">
+<h3 style="margin-top:0">Try it</h3>
+<div class="demo-row">
+  <label>targets <input type="text" id="pts" value="-10, -6, -5, -3"></label>
+  <label>τ = <span id="tauv">0.90</span> <input type="range" id="tau" min="0.5" max="0.99" step="0.01" value="0.9"></label>
+</div>
+<svg id="line" viewBox="0 0 800 120" width="100%" role="img" aria-label="Targets on a number line with mean, expectile and max"></svg>
+<div class="readout" id="read"></div>
+<svg id="loss" viewBox="0 0 800 200" width="100%" role="img" aria-label="Asymmetric expectile loss"></svg>
+<p style="color:var(--muted);font-size:.9rem;margin:4px 0 0">Bottom: the loss as a function of $u = q - v$. With high τ the right side (target above the prediction) is steep.</p>
+</div>
+<p>Swimming: your season of 100 free times. The <b>mean</b> is your typical race. The <b>max</b> is your best ever, which could be a touchpad glitch, the way noise inflates a Q-value. The <b>0.9 expectile</b> is "what you swim on a good day".</p>
+
+<h2 id="iql">4. IQL: never ask about an action that isn't in the data</h2>
+<p>Implicit Q-learning has three networks, and each one exists to avoid querying an unseen action.</p>
+
+<h3><span class="tag t-v">V</span> how good is this state if you act well?</h3>
+$$\mathcal{L}_V = \mathbb{E}_{(s,a)\sim\mathcal{D}}\Big[L_2^\tau\big(\bar Q(s,a) - V(s)\big)\Big]$$
+<p>The expectile of Q over the data's actions. <b>This replaces the max.</b> Push-T: Q(left) = −3, Q(right) = −12, so $V(s) \approx -4$ ("a good action gets about 4 steps").</p>
+
+<h3><span class="tag t-q">Q</span> how good was the action actually taken?</h3>
+$$\mathcal{L}_Q = \mathbb{E}_{(s,a,s')\sim\mathcal{D}}\Big[\big(r + \gamma V(s') - Q(s,a)\big)^2\Big]$$
+<p>Plain MSE. The next state's value comes from $V(s')$, so <b>no next action is needed</b>: no $\max_{a'}$, no $\pi(s')$.</p>
+
+<h3><span class="tag t-p">π</span> which action to take?</h3>
+$$\mathcal{L}_\pi = -\,\mathbb{E}_{(s,a)\sim\mathcal{D}}\Big[\exp\!\big(\beta\,(Q(s,a) - V(s))\big)\,\log \pi(a \mid s)\Big]$$
+<p>Copy the <b>data actions</b>, weighted by their advantage $A = Q - V$. Push-T: left has $A = +1$, high weight; right has $A = -8$, weight ≈ 0. The policy never climbs the critic, and every action it learns from was actually executed.</p>
+
+<div class="card key">
+<b>Why both Q and V?</b> V alone, trained as the expectile of $r + \gamma V(s')$, would confuse <i>a good action</i> with <i>a lucky outcome</i> in a stochastic environment. Q separates the action from the next-state noise, and the policy needs $Q - V$ to rank the data actions.
+</div>
+
+<table>
+<tr><th></th><th>Value of the next state</th><th>How the policy improves</th></tr>
+<tr><td>Q-learning</td><td>$\max_{a'} Q(s',a')$</td><td>argmax (discrete actions only)</td></tr>
+<tr><td>Actor-critic (TD-MPC2)</td><td>$Q(s', \pi(s'))$</td><td>climb the critic $\nabla_a Q$</td></tr>
+<tr><td>IQL</td><td>$V(s')$, an expectile over data actions</td><td>copy data actions, weighted by $e^{\beta A}$</td></tr>
+</table>
+
+<h2 id="continuous">5. "But no state is ever seen twice"</h2>
+<p>True in high-dimensional continuous spaces. The fix is the same as in ordinary regression: no input $x$ ever repeats there either, yet MSE learns $\mathbb{E}[y \mid x]$. It works because <b>the network is smooth</b>: nearby inputs share a prediction, and that prediction settles at their average.</p>
+<p>Expectile regression is the same with a lopsided loss. It learns the <b>conditional expectile</b>, the optimistic average over states the network treats as equivalent.</p>
+<div class="card">
+<b>Push-T:</b> two training states differ by the agent being 1 mm apart. One came from play that went toward the goal (target −4); the other wandered (target −10). A smooth $V$ gives both about the same value: MSE puts it at −7, and $\tau = 0.9$ puts it near −4.6. The bootstrap target $\bar V(s')$ is itself an expectile over <i>its</i> neighborhood, so the optimism propagates back along the chain. That's also how stitching works.
+</div>
+<table>
+<tr><th>What follows</th><th>Why it matters</th></tr>
+<tr><td>If V memorizes, the expectile does nothing</td><td>each state gets exactly its own target, so you're back to SARSA (the value of the behavior policy). V's capacity and regularization, and the data size, matter.</td></tr>
+<tr><td>The latent space decides what counts as "nearby"</td><td>V's neighborhoods are distances in $z$, not pixels. SIGReg/SADL geometry matters beyond preventing collapse.</td></tr>
+<tr><td>τ near 1 is unstable</td><td>V becomes optimistic about whichever neighbor's target is highest, which might just be noise.</td></tr>
+</table>
+
+<h2 id="ours">6. Where this sits in the proposal</h2>
+<p>We keep only the <span class="tag t-v">V</span> piece, goal-conditioned and action-free as in HIQL, with reward −1 per chunk:</p>
+$$\mathcal{L}_V = \mathbb{E}\Big[L_2^\tau\big(-\mathbb{1}[z_t \neq z_g] + \gamma\, \bar V(z_{t+1}, z_g) - V(z_t, z_g)\big)\Big]$$
+<p>Hindsight-relabeled goals make the data actions suboptimal by construction: they weren't chosen to reach that goal. With $\tau = 0.5$, "steps to goal" would measure how long the play data wandered. The expectile pulls it toward the <b>best paths in the data</b>.</p>
+<p>V scores MCTS leaves. <b>Search does the policy improvement</b>: the HT policy regresses onto actions that search picked and the robot actually executed. Those were tried for real, so we don't need IQL's advantage weighting or an actor that climbs a critic.</p>
+<table>
+<tr><th></th><th>Value of the next state</th><th>How the policy improves</th></tr>
+<tr><td>Ours</td><td>expectile $V(z', z_g)$</td><td>copy actions search picked and the robot executed</td></tr>
+<tr><td>Ablation (TD-MPC2-style, valid online)</td><td>$\bar V\big(f(z, \mu), z_g\big)$, bootstrapping through the world model</td><td>same</td></tr>
+<tr><td>Ablation</td><td>CRL / QRL (no equality test)</td><td>same</td></tr>
+</table>
+
+<h2 id="quiz">7. Quick check</h2>
+<div id="quizzes"></div>
+</main>
+
+<script>
+const QUIZ = [
+  { q: "The data from state s has targets −8, −8, −2. Where does the τ = 0.9 expectile sit?",
+    opts: ["−6", "between −6 and −2, close to −2", "exactly −2", "below −6"], a: 1,
+    why: "Solve 0.9·(−2 − v) = 0.1·2·(v + 8): v ≈ −3.1. Pulled toward the good target, but the two bad ones still drag it a little." },
+  { q: "Why can TD-MPC2 bootstrap with π(z′) while offline IQL can't safely use max over a′?",
+    opts: ["TD-MPC2 has discrete actions", "online data corrects actions π overrates; offline nothing does", "the ensemble removes all overestimation", "IQL has no policy"], a: 1,
+    why: "Online, an overrated action gets executed and its true outcome fixes Q. The min-of-2 ensemble helps but doesn't remove overestimation." },
+  { q: "An offline actor-critic agent learns a policy that fails badly on the real robot, though the critic rated it highly. Most likely cause?",
+    opts: ["the critic's τ was too low", "the actor found actions outside the data where the critic's values were extrapolated", "the critic overfit to the data actions", "the discount was too high"], a: 1,
+    why: "The actor climbs the critic into unseen actions, and offline nobody tests them." },
+  { q: "In IQL, a data action has Q(s, a) = −9 and V(s) = −4. What happens to it during policy training?",
+    opts: ["copied with high weight", "copied with near-zero weight", "the policy is pushed away from it", "used to update V upward"], a: 1,
+    why: "A = −5, so the weight exp(β·A) is tiny. Advantage-weighted regression never pushes away; it only copies less." },
+  { q: "V is a huge network that perfectly memorizes every (z, z_g) target in a small dataset of play. What has the τ = 0.9 expectile learned?",
+    opts: ["the shortest path in the data", "roughly the behavior policy's steps-to-goal, as with τ = 0.5", "an overestimate of every value", "the true optimal value"], a: 1,
+    why: "With no shared neighborhoods, every state fits exactly its own target, so the asymmetry has nothing to lean on and you're back to SARSA." },
+  { q: "In our proposal, what plays the role of IQL's advantage-weighted policy extraction?",
+    opts: ["the expectile on V", "MCTS picking actions that the robot then executes, which the HT policy regresses onto", "the world model's SIGReg term", "hindsight relabeling"], a: 1,
+    why: "Search is the improvement operator. The policy imitates the actions search picked, which were tried for real." },
+];
+
+function renderQuiz() {
+  const root = document.getElementById("quizzes");
+  QUIZ.forEach((item, i) => {
+    const div = document.createElement("div");
+    div.className = "card quiz";
+    div.innerHTML = `<b>${i + 1}.</b> ${item.q}`;
+    item.opts.forEach((o, j) => {
+      const b = document.createElement("button");
+      b.className = "opt";
+      b.textContent = `${"abcd"[j]}) ${o}`;
+      b.onclick = () => {
+        if (div.classList.contains("done")) return;
+        div.classList.add("done");
+        b.classList.add(j === item.a ? "right" : "wrong");
+        div.querySelectorAll(".opt")[item.a].classList.add("right");
+      };
+      div.appendChild(b);
+    });
+    const why = document.createElement("div");
+    why.className = "why";
+    why.textContent = item.why;
+    div.appendChild(why);
+    root.appendChild(div);
+  });
+}
+
+function expectile(qs, tau) {
+  let lo = Math.min(...qs), hi = Math.max(...qs);
+  for (let k = 0; k < 80; k++) {
+    const v = (lo + hi) / 2;
+    const g = qs.reduce((s, q) => s + (q > v ? tau : 1 - tau) * (q - v), 0);
+    if (g > 0) lo = v; else hi = v;
+  }
+  return (lo + hi) / 2;
+}
+
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function drawLine(qs, tau) {
+  const svg = document.getElementById("line");
+  const mn = Math.min(...qs), mx = Math.max(...qs), pad = Math.max(1, (mx - mn) * 0.1);
+  const x = v => 40 + (v - (mn - pad)) / ((mx + pad) - (mn - pad)) * 720;
+  const mean = qs.reduce((a, b) => a + b, 0) / qs.length, e = expectile(qs, tau);
+  let s = `<line x1="40" x2="760" y1="60" y2="60" stroke="${css("--line")}" stroke-width="2"/>`;
+  qs.forEach(q => s += `<circle cx="${x(q)}" cy="60" r="7" fill="${css("--muted")}" stroke="${css("--card")}" stroke-width="2"/><text x="${x(q)}" y="88" text-anchor="middle">${q}</text>`);
+  const mark = (v, col, lab, y) => s += `<line x1="${x(v)}" x2="${x(v)}" y1="${y + 6}" y2="52" stroke="${col}" stroke-width="2"/><text x="${x(v)}" y="${y}" text-anchor="middle" style="fill:${col};font-weight:700">${lab}</text>`;
+  mark(mean, css("--accent"), "mean", 20);
+  mark(e, css("--purple"), `expectile τ=${tau.toFixed(2)}`, 38);
+  mark(mx, css("--good"), "max", 20);
+  svg.innerHTML = s;
+  document.getElementById("read").innerHTML =
+    `mean <b style="color:${css("--accent")}">${mean.toFixed(2)}</b> &nbsp;·&nbsp; expectile <b style="color:${css("--purple")}">${e.toFixed(2)}</b> &nbsp;·&nbsp; max <b style="color:${css("--good")}">${mx.toFixed(2)}</b>`;
+}
+
+function drawLoss(tau) {
+  const svg = document.getElementById("loss");
+  const x = u => 400 + u * 70, y = l => 180 - l * 9;
+  let p = "", q = "";
+  for (let u = -5; u <= 5.001; u += 0.1) {
+    p += `${p ? "L" : "M"}${x(u).toFixed(1)},${y(Math.abs(tau - (u < 0 ? 1 : 0)) * u * u).toFixed(1)}`;
+    q += `${q ? "L" : "M"}${x(u).toFixed(1)},${y(0.5 * u * u).toFixed(1)}`;
+  }
+  svg.innerHTML =
+    `<line x1="40" x2="760" y1="180" y2="180" stroke="${css("--line")}"/><line x1="400" x2="400" y1="10" y2="180" stroke="${css("--line")}"/>` +
+    `<path d="${q}" fill="none" stroke="${css("--muted")}" stroke-width="2" stroke-dasharray="5 4"/>` +
+    `<path d="${p}" fill="none" stroke="${css("--purple")}" stroke-width="2.5"/>` +
+    `<text x="60" y="30">target below v: weight ${(1 - tau).toFixed(2)}</text>` +
+    `<text x="740" y="30" text-anchor="end">target above v: weight ${tau.toFixed(2)}</text>` +
+    `<text x="408" y="196">u = q − v</text><text x="700" y="${y(0.5 * 25) + 16}" style="fill:${css("--muted")}">τ = 0.5 (MSE / 2)</text>`;
+}
+
+function update() {
+  const tau = parseFloat(document.getElementById("tau").value);
+  document.getElementById("tauv").textContent = tau.toFixed(2);
+  const qs = document.getElementById("pts").value.split(/[,\s]+/).map(Number).filter(v => !isNaN(v) && isFinite(v));
+  if (qs.length >= 1) drawLine(qs, tau);
+  drawLoss(tau);
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  renderMathInElement(document.body, { delimiters: [{ left: "$$", right: "$$", display: true }, { left: "$", right: "$", display: false }] });
+  renderQuiz();
+  document.getElementById("tau").addEventListener("input", update);
+  document.getElementById("pts").addEventListener("input", update);
+  update();
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", update);
+});
+</script>
+</body>
+</html>

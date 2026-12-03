@@ -1,0 +1,27 @@
+\begin{tikzpicture}
+\begin{groupplot}[eryk lines, scale only axis, group style={group name=group, group size=2 by 2, horizontal sep=1.4cm, vertical sep=1.3cm},
+                  width=0.36\linewidth, height=0.24\linewidth, eryk percent, xmin=0, xmax=14,
+                  legend columns=5, every axis plot/.append style={mark repeat=2}]
+\nextgroupplot[title={UTD 10}, ylabel={Random goals}, ymin=-2, ymax=12, legend to name=pushtleg]
+  \erykcurve[eryk line=eryklavender, mark=square*]{data/curve_random_gcsl.csv}{GCSL}
+  \erykcurve[eryk line=eryklavender!50, mark=triangle*]{data/curve_random_gciql.csv}{GC-IQL}
+  \erykcurve[eryk line=erykpink, mark=diamond*]{data/curve_random_sac.csv}{SAC}
+  \erykcurve[eryk line=erykpink!50, mark=pentagon*]{data/curve_random_dreamer.csv}{Dreamer}
+  \erykcurve[eryk line=erykgreen]{data/curve_random_gcsearch.csv}{GC-Search}
+\nextgroupplot[title={UTD 250}, ymin=-5, ymax=80]
+  \erykcurve[eryk line=erykpink, mark=diamond*]{data/curve_random_sac_utd250.csv}{}
+  \erykcurve[eryk line=erykpink!50, mark=pentagon*]{data/curve_random_dreamer_utd250.csv}{}
+  \erykcurve[eryk line=erykgreen]{data/curve_random_gcsearch_utd250.csv}{}
+\nextgroupplot[ylabel={Demo goals}, xlabel={Robot hours}, ymin=-4, ymax=55]
+  \erykcurve[eryk line=eryklavender, mark=square*]{data/curve_demo_gcsl.csv}{}
+  \erykcurve[eryk line=eryklavender!50, mark=triangle*]{data/curve_demo_gciql.csv}{}
+  \erykcurve[eryk line=erykpink, mark=diamond*]{data/curve_demo_sac.csv}{}
+  \erykcurve[eryk line=erykpink!50, mark=pentagon*]{data/curve_demo_dreamer.csv}{}
+  \erykcurve[eryk line=erykgreen]{data/curve_demo_gcsearch.csv}{}
+\nextgroupplot[xlabel={Robot hours}, ymin=-4, ymax=55]
+  \erykcurve[eryk line=erykpink, mark=diamond*]{data/curve_demo_sac_utd250.csv}{}
+  \erykcurve[eryk line=erykpink!50, mark=pentagon*]{data/curve_demo_dreamer_utd250.csv}{}
+  \erykcurve[eryk line=erykgreen]{data/curve_demo_gcsearch_utd250.csv}{}
+\end{groupplot}
+\node[anchor=south] at ($(group c1r1.north)!0.5!(group c2r1.north)+(0,20pt)$) {\pgfplotslegendfromname{pushtleg}};
+\end{tikzpicture}

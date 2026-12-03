@@ -21,15 +21,10 @@ POSES = RNG.uniform(-np.pi, np.pi, size=(64, 6))
 def numeric_gradient(q, **kwargs):
     """dU/dq by central differences."""
     eps = 1e-6
-    grad = np.zeros(gm.NUM_JOINTS)
-    for i in range(gm.NUM_JOINTS):
-        step = np.zeros(gm.NUM_JOINTS)
-        step[i] = eps
-        grad[i] = (
-            gm.potential_energy(q + step, **kwargs)
-            - gm.potential_energy(q - step, **kwargs)
-        ) / (2 * eps)
-    return grad
+    U = gm.potential_energy
+    return np.array(
+        [(U(q + d, **kwargs) - U(q - d, **kwargs)) / (2 * eps) for d in np.eye(gm.NUM_JOINTS) * eps]
+    )
 
 
 @pytest.mark.parametrize("q", POSES)
@@ -46,20 +41,11 @@ def test_payload_also_matches_the_gradient(q):
 
 
 @pytest.mark.parametrize("q", POSES[:8])
-def test_zero_gravity_means_zero_torque(q):
-    torque = gm.gravity_torque(q, gravity=np.zeros(3))
-    np.testing.assert_allclose(torque, np.zeros(gm.NUM_JOINTS), atol=1e-12)
-
-
-@pytest.mark.parametrize("q", POSES[:8])
-def test_flipping_gravity_flips_the_torque(q):
+def test_gravity_direction_conventions(q):
+    np.testing.assert_allclose(gm.gravity_torque(q, gravity=np.zeros(3)), 0.0, atol=1e-12)
     np.testing.assert_allclose(
         gm.gravity_torque(q, gravity=-gm.GRAVITY), -gm.gravity_torque(q), atol=1e-12
     )
-
-
-@pytest.mark.parametrize("q", POSES[:8])
-def test_first_joint_is_vertical_so_gravity_never_loads_it(q):
     # joint1 spins about world z at any pose, so no mass distribution can produce a
     # moment about it; a nonzero value means the base transform or axis convention drifted
     assert abs(gm.gravity_torque(q)[0]) < 1e-12

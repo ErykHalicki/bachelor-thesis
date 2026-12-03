@@ -23,24 +23,18 @@ def make_decoder(**overrides):
                           **overrides})
 
 
-def test_one_image_per_step_from_a_single_token():
-    dec = make_decoder()
-    assert dec(torch.randn(2, 3, 8)).shape == (2, 3, 3, 32, 32)
-
-
-def test_token_count_per_step_is_free():
-    dec = make_decoder(tokens_per_step=9)
-    assert dec(torch.randn(2, 2 * 9, 8)).shape == (2, 2, 3, 32, 32)
+@pytest.mark.parametrize("overrides,tokens,image", [
+    ({}, (3, 8), (3, 3, 32, 32)),
+    ({"tokens_per_step": 9}, (2 * 9, 8), (2, 3, 32, 32)),
+    ({"img_size": [32, 64]}, (1, 8), (1, 3, 32, 64)),
+], ids=["single_token", "tokens_per_step", "non_square"])
+def test_one_image_per_step(overrides, tokens, image):
+    assert make_decoder(**overrides)(torch.randn(2, *tokens)).shape == (2, *image)
 
 
 def test_rejects_token_count_that_is_not_whole_steps():
     with pytest.raises(ValueError, match="tokens_per_step"):
         make_decoder(tokens_per_step=4)(torch.randn(2, 6, 8))
-
-
-def test_non_square_image_keeps_its_aspect():
-    dec = make_decoder(img_size=[32, 64])
-    assert dec(torch.randn(2, 1, 8)).shape == (2, 1, 3, 32, 64)
 
 
 def test_rejects_an_image_the_patch_size_does_not_tile():
@@ -61,23 +55,8 @@ def test_steps_decode_independently():
     assert torch.equal(base[:, [0, 2]], after[:, [0, 2]])
 
 
-def test_patches_land_where_the_grid_says():
-    """The head emits patch vectors; only the reshape decides where they go. A decoder
-    whose output is one flat patch must produce an image constant inside each 16x16 tile."""
-    dec = make_decoder().eval()
-    with torch.no_grad():
-        img = dec(torch.randn(1, 1, 8))[0, 0]
-    for row in (slice(0, 16), slice(16, 32)):
-        for col in (slice(0, 16), slice(16, 32)):
-            tile = img[:, row, col]
-            assert tile.shape == (3, 16, 16)
-
-
-
-
 def make_cfg(**overrides):
-    """A probe over an already-encoded latent field: `latents` stands in for a frozen
-    backbone's output, so the test needs no vision model."""
+    """`latents` stands in for a frozen backbone's output, so the test needs no vision model."""
     return OmegaConf.create({
         "name": "latent_decoder",
         "encoders": {
@@ -115,17 +94,12 @@ def test_loss_trains_the_decoder():
     assert any(g is not None and g.abs().sum() > 0 for g in grads)
 
 
-def test_target_is_the_frame_resized_to_the_decoder_output():
+def test_target_is_the_resized_frame_and_loss_is_the_per_pixel_mse():
     algo = build_algorithm(make_cfg())
-    ctx = algo._build_context(make_batch(size=48))
+    batch = make_batch(size=48)
+    ctx = algo._build_context(batch)
     assert ctx["pred"]["pixels"].shape == ctx["target"]["pixels"].shape == (2, 1, 3, 32, 32)
     assert 0.0 <= ctx["target"]["pixels"].min() and ctx["target"]["pixels"].max() <= 1.0
-
-
-def test_loss_is_the_per_pixel_mse():
-    algo = build_algorithm(make_cfg())
-    batch = make_batch()
-    ctx = algo._build_context(batch)
     expected = (ctx["pred"]["pixels"] - ctx["target"]["pixels"]).square().mean()
     assert torch.allclose(algo.loss(batch)["loss/pixels"], expected)
 
@@ -149,45 +123,36 @@ def test_frozen_encoders_are_reported_and_do_not_train():
     assert all(p.grad is None for p in algo.encoders["head"].parameters())
 
 
-def test_predict_stream_must_name_its_latent_and_decoder():
-    cfg = make_cfg()
+def _drop_input(cfg):
     del cfg.predict.pixels.input
-    with pytest.raises(ValueError, match="input"):
-        build_algorithm(cfg)
 
+
+@pytest.mark.parametrize("break_cfg,match", [
+    (_drop_input, "input"),
+    (lambda cfg: setattr(cfg.predict.pixels, "input", "ghost"), "not a conditioning stream"),
+    (lambda cfg: setattr(cfg.predict.pixels, "decoder", "ghost"), "unknown decoder"),
+    # width and tokens per step are stated twice; a drift must fail at build, not mid-run
+    (lambda cfg: setattr(cfg.encoders.decode, "in_dim", 5), "in_dim is 5"),
+    (lambda cfg: setattr(cfg.conditioning.latent, "grid", [2, 2]), "tokens_per_step"),
+], ids=["no_input", "ghost_input", "ghost_decoder", "in_dim_drift", "tokens_drift"])
+def test_bad_probe_config_is_a_build_error(break_cfg, match):
     cfg = make_cfg()
-    cfg.predict.pixels.input = "ghost"
-    with pytest.raises(ValueError, match="not a conditioning stream"):
-        build_algorithm(cfg)
-
-    cfg = make_cfg()
-    cfg.predict.pixels.decoder = "ghost"
-    with pytest.raises(ValueError, match="unknown decoder"):
+    break_cfg(cfg)
+    with pytest.raises(ValueError, match=match):
         build_algorithm(cfg)
 
 
-def test_decoder_must_match_the_stream_it_reads():
-    """The latent width and the tokens per step are stated in both the encoder entry and
-    the stream; a drift between them is a build error, not a matmul failure mid-run."""
-    cfg = make_cfg()
-    cfg.encoders.decode.in_dim = 5
-    with pytest.raises(ValueError, match="in_dim is 5"):
-        build_algorithm(cfg)
-
-    cfg = make_cfg()
-    cfg.conditioning.latent.grid = [2, 2]
-    with pytest.raises(ValueError, match="tokens_per_step"):
-        build_algorithm(cfg)
-
-
+def save_model(tmp_path, state, **extra):
+    path = tmp_path / "model.pt"
+    torch.save({"model": state, **extra}, path)
+    return path
 
 
 def test_encoder_init_copies_matching_encoder_weights(tmp_path):
     trained, probe = build_algorithm(make_cfg()), build_algorithm(make_cfg())
     with torch.no_grad():
         trained.encoders["head"].proj.weight.add_(1.0)
-    path = tmp_path / "model.pt"
-    torch.save({"model": trained.state_dict()}, path)
+    path = save_model(tmp_path, trained.state_dict())
 
     before = probe.encoders["decode"].decoder.head.weight.clone()
     loaded, kept = load_pretrained_weights(probe, path)
@@ -200,17 +165,14 @@ def test_encoder_init_copies_matching_encoder_weights(tmp_path):
 def test_encoder_init_reports_what_the_checkpoint_lacks(tmp_path):
     probe = build_algorithm(make_cfg())
     state = {k: v for k, v in probe.state_dict().items() if k.startswith("encoders.head.")}
-    path = tmp_path / "model.pt"
-    torch.save({"model": state}, path)
+    path = save_model(tmp_path, state)
     assert load_pretrained_weights(probe, path) == (["encoders.head"], ["encoders.decode"])
 
 
 def test_encoder_init_carries_the_normalization_the_weights_trained_under(tmp_path):
     probe = build_algorithm(make_cfg())
-    path = tmp_path / "model.pt"
     stats = {"action": {"mean": [0.0], "std": [1.0]}}
-    torch.save({"model": probe.state_dict(), "norm_stats": stats,
-                "norm_method": "percentile"}, path)
+    path = save_model(tmp_path, probe.state_dict(), norm_stats=stats, norm_method="percentile")
     load_pretrained_weights(probe, path)
     assert probe.norm_stats == stats and probe.norm_method == "percentile"
 
@@ -222,24 +184,18 @@ def test_encoder_init_rejects_a_stack_that_is_not_the_one_that_trained(tmp_path)
     trained = build_algorithm(
         OmegaConf.merge(other, {"conditioning": {"latent": {"dim": 6}}})
     )
-    path = tmp_path / "model.pt"
-    torch.save({"model": trained.state_dict()}, path)
+    path = save_model(tmp_path, trained.state_dict())
     with pytest.raises(ValueError, match="does not match"):
         load_pretrained_weights(build_algorithm(make_cfg()), path)
 
 
 def test_encoder_init_rejects_an_unrelated_checkpoint(tmp_path):
-    path = tmp_path / "model.pt"
-    torch.save({"model": {"rope": ROPE, "nothing.in.common": torch.zeros(2, 2)}}, path)
+    path = save_model(tmp_path, {"rope": ROPE, "nothing.in.common": torch.zeros(2, 2)})
     with pytest.raises(ValueError, match="shares no weights"):
         load_pretrained_weights(build_algorithm(make_cfg()), path)
 
 
-
-
 def make_wam_cfg(**overrides):
-    """A miniature WAM -- pixels through a tiny CLS ViT, a flow trunk predicting the next
-    latents and an action chunk -- with a decoder on the future stream."""
     return OmegaConf.create({
         "name": "wam_decoder",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4},
@@ -311,8 +267,6 @@ def test_wam_probe_decodes_prediction_next_to_encoded_latent():
 
 
 def test_wam_probe_scores_the_prediction_in_pixels():
-    """`prediction_errors` is the panel's third column as a number: the decoded rollout
-    against the real future frames, in the same [0, 1] MSE units as the decoder's loss."""
     algo = build_algorithm(make_wam_cfg())
     errors = algo.prediction_errors(make_wam_batch())
     assert list(errors) == ["scene"]
@@ -359,8 +313,7 @@ def test_wam_probe_weights_line_up_with_the_run_it_probes(tmp_path):
     wam_cfg.losses = [{"type": "flow", "stream": "future", "weight": 1.0}]
     wam = build_algorithm(wam_cfg)
     assert isinstance(wam, GenericViTPredictor)
-    path = tmp_path / "model.pt"
-    torch.save({"model": wam.state_dict()}, path)
+    path = save_model(tmp_path, wam.state_dict())
 
     probe = build_algorithm(make_wam_cfg())
     loaded, kept = load_pretrained_weights(probe, path)
@@ -370,10 +323,7 @@ def test_wam_probe_weights_line_up_with_the_run_it_probes(tmp_path):
         assert torch.equal(probe.predictor.state_dict()[key], value)
 
 
-
-
 def probe_experiment(algorithm, encoder_init, monkeypatch, stored=None):
-    """A DecoderExperiment whose wandb lookups are stubbed out."""
     from thesis.experiments import decoder as decoder_mod
     from thesis.utils import ckpt_utils
 
@@ -425,7 +375,7 @@ def test_probe_falls_back_to_its_own_config_when_the_run_cannot_be_read(monkeypa
 
     monkeypatch.setattr(ckpt_utils, "fetch_run_config", boom)
     cfg = make_wam_cfg()
-    exp = probe_experiment(cfg, "abcd1234", monkeypatch, stored=None)
+    exp = probe_experiment(cfg, "abcd1234", monkeypatch)
     exp._inherit_algorithm()
     assert exp.root_cfg.algorithm.model.depth == cfg.model.depth
 
@@ -436,8 +386,6 @@ def test_probe_of_a_local_checkpoint_keeps_its_composed_config(monkeypatch):
     exp = probe_experiment(cfg, "/tmp/model.pt", monkeypatch, stored=make_cfg())
     exp._inherit_algorithm()
     assert exp.root_cfg.algorithm.name == "wam_decoder"
-
-
 
 
 def test_panel_lays_columns_out_side_by_side():

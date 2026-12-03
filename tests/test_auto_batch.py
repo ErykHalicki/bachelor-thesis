@@ -45,14 +45,17 @@ def test_oom_at_batch_one_is_fatal(fake_cuda):
         find_max_batch_size(step, log=lambda *_: None)
 
 
-def test_regression_jump_beats_bisection_probe_count(fake_cuda):
-    # 0.1% VRAM per sample -> optimum 849; doubling+bisection needs ~20 probes
-    calls = []
-
+def _tenth_percent_per_sample(fake_cuda, calls):
     def step(bs):
         calls.append(bs)
         fake_cuda["peak"] = bs * 0.1
+    return step
 
+
+def test_regression_jump_beats_bisection_probe_count(fake_cuda):
+    # 0.1% VRAM per sample -> optimum 849; doubling+bisection needs ~20 probes
+    calls = []
+    step = _tenth_percent_per_sample(fake_cuda, calls)
     got = find_max_batch_size(step, target_fraction=0.85, log=lambda *_: None)
     assert 0.83 <= got * 0.001 < 0.85
     assert len(calls) <= 14
@@ -60,13 +63,7 @@ def test_regression_jump_beats_bisection_probe_count(fake_cuda):
 
 def test_target_cap_short_circuits(fake_cuda):
     calls = []
-
-    def step(bs):
-        calls.append(bs)
-        fake_cuda["peak"] = bs * 0.1
-
-    got = find_max_batch_size(
-        step, target_fraction=0.85, target_cap=64, log=lambda *_: None
-    )
+    step = _tenth_percent_per_sample(fake_cuda, calls)
+    got = find_max_batch_size(step, target_fraction=0.85, target_cap=64, log=lambda *_: None)
     assert got == 64
     assert max(calls) <= 64

@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from thesis.algorithms.generic_vit_predictor import GenericViTTrunk
@@ -53,16 +54,11 @@ def test_token_layout_from_spec():
     assert model.num_tokens == 30
 
 
-def test_single_stream_specs():
-    action_only = make_model(predict={"action": PREDICT["action"]})
-    tokens, sources = make_inputs(action_only)
-    v = action_only(tokens, torch.rand(2), sources)
-    assert set(v) == {"action"}
-
-    video_only = make_model(predict={"future_video": PREDICT["future_video"]})
-    tokens, sources = make_inputs(video_only)
-    v = video_only(tokens, torch.rand(2), sources)
-    assert set(v) == {"future_video"}
+@pytest.mark.parametrize("stream", ["action", "future_video"])
+def test_single_stream_specs(stream):
+    model = make_model(predict={stream: PREDICT[stream]})
+    tokens, sources = make_inputs(model)
+    assert set(model(tokens, torch.rand(2), sources)) == {stream}
 
 
 def test_language_conditioning_and_kv_cache_isolation():
@@ -81,12 +77,16 @@ def test_language_conditioning_and_kv_cache_isolation():
     assert torch.allclose(v_cond["action"], v_again["action"])
 
 
-def test_ode_solve_shapes_and_determinism():
+def language_setup(batch):
     model = make_model(language=True)
     randomize(model)
-    tokens, sources = make_inputs(model)
-    sources["language"] = [torch.randn(2, 3, 12) for _ in range(2)]
-    clean = {"video_context": tokens["video_context"]}
+    tokens, sources = make_inputs(model, batch=batch)
+    sources["language"] = [torch.randn(batch, 3, 12) for _ in range(2)]
+    return model, {"video_context": tokens["video_context"]}, sources
+
+
+def test_ode_solve_shapes_and_determinism():
+    model, clean, sources = language_setup(2)
 
     torch.manual_seed(7)
     out = model.ode_solve(clean, sources, num_steps=3)
@@ -99,12 +99,7 @@ def test_ode_solve_shapes_and_determinism():
 
 
 def test_ode_solve_cfg_differs():
-    model = make_model(language=True)
-    randomize(model)
-    tokens, sources = make_inputs(model, batch=1)
-    sources["language"] = [torch.randn(1, 3, 12) for _ in range(2)]
-    clean = {"video_context": tokens["video_context"]}
-
+    model, clean, sources = language_setup(1)
     torch.manual_seed(7)
     plain = model.ode_solve(clean, sources, num_steps=2)
     torch.manual_seed(7)

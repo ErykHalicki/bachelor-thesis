@@ -1,11 +1,6 @@
-"""Remote inference (eval `server:`) exercised end to end over a real loopback socket.
-
-A background thread runs scripts/serve.py's connection handler with checkpoint loading
-stubbed out, so the wire protocol, the JPEG round trip, and the client/server split of the
-observation pipeline are all real. The bar throughout is that a remote rollout drives the
-robot with exactly the actions a local one would, and that nothing the robot box lacks
-(model, norm stats, column layout) is ever needed on its side.
-"""
+"""Remote inference (eval `server:`) end to end over a loopback socket, with only
+checkpoint loading stubbed: a remote rollout must drive the robot exactly as a local one,
+and nothing the robot box lacks (model, norm stats, column layout) is needed there."""
 
 import socket
 import threading
@@ -13,18 +8,18 @@ import threading
 import numpy as np
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from thesis.experiments.eval import build_eval
+from thesis.experiments.eval.chunking import RemoteDriver
 from thesis.scripts import serve
 from thesis.utils.smoothing import smooth_actions
-from thesis.utils.wire import decode_jpeg, encode_jpeg
+from thesis.utils.wire import decode_jpeg, encode_jpeg, listen, recv_msg, send_msg
 
 from test_lerobot_eval import FakePolicy, FakeRobot, _cfg
 
 
 class RecordingPolicy(FakePolicy):
-    """FakePolicy that keeps the tensors it was handed, not just their shapes."""
-
     def __init__(self):
         super().__init__()
         self.values = []
@@ -35,8 +30,6 @@ class RecordingPolicy(FakePolicy):
 
 
 class Server:
-    """A serve.py server on an ephemeral port, serving one model without touching wandb."""
-
     def __init__(self, model):
         self.model = model
         self.step = 4200
@@ -73,10 +66,8 @@ class Server:
 def server(monkeypatch):
     inst = Server(RecordingPolicy())
     monkeypatch.setattr(serve, "load_model", inst.load_model)
-    try:
-        yield inst
-    finally:
-        inst.close()
+    yield inst
+    inst.close()
 
 
 def remote_cfg(server, **over):
@@ -92,7 +83,6 @@ def run_eval(cfg, robot, model, monkeypatch, tags):
 
 
 def test_remote_rollout_matches_local(server, monkeypatch):
-    """Same robot, same policy, same tags: the remote path must send the same actions."""
     local_robot = FakeRobot()
     _, local = run_eval(_cfg(), local_robot, FakePolicy(), monkeypatch, ["", "y", "", ""])
 
@@ -105,22 +95,15 @@ def test_remote_rollout_matches_local(server, monkeypatch):
     assert server.runs == ["me/proj/abcd1234"]
 
 
-def test_server_reports_the_checkpoint_step(server, monkeypatch):
+def test_images_survive_the_wire_as_uint8_tensors(server, monkeypatch):
     ev, _ = run_eval(remote_cfg(server, episodes=1), FakeRobot(), None, monkeypatch, ["", "y"])
     assert ev.checkpoint_step == 4200
-
-
-def test_images_survive_the_wire_as_uint8_tensors(server, monkeypatch):
-    """The server hands the model the same (1, T, C, H, W) uint8 batch the local driver
-    would, decoded and resized on its side."""
-    run_eval(remote_cfg(server, episodes=1), FakeRobot(), None, monkeypatch, ["", "y"])
     assert server.model.seen[0]["observation.images.cam"] == (1, 2, 3, 32, 32)
     assert server.model.seen[0]["observation.state"] == (1, 2, 2)
 
 
 def test_jpeg_round_trip_preserves_rgb_channel_order():
-    """Channels must not come back swapped: the encoder converts RGB->BGR for cv2 and the
-    decoder has to undo it, or every remote rollout runs on colour-flipped frames."""
+    """The encoder converts RGB->BGR for cv2 and the decoder has to undo it."""
     rgb = np.zeros((16, 24, 3), dtype=np.uint8)
     rgb[:, :, 0] = 200
     out = decode_jpeg(encode_jpeg(rgb, quality=100))
@@ -129,8 +112,7 @@ def test_jpeg_round_trip_preserves_rgb_channel_order():
 
 
 def test_only_the_conditioned_offsets_cross_the_wire(server, monkeypatch):
-    """A sparse conditioning window over a long history costs one frame per offset, not
-    one per buffered tick -- the reason the server dictates the offsets."""
+    """One frame per offset crosses, not one per buffered tick."""
     server.model.obs_len = 8
     server.model.conditioning = {"pixels": {"from": "observation.images.cam"}}
     server.model.field_offsets = {"observation.images.cam": [-7, 0]}
@@ -150,8 +132,6 @@ def test_only_the_conditioned_offsets_cross_the_wire(server, monkeypatch):
 
 
 def test_slices_are_applied_server_side(server, monkeypatch):
-    """The client ships whole columns and the server slices, so a `slices:` change needs
-    no agreement about vector layout across the link."""
     cfg = remote_cfg(server)
     cfg.columns = {"joints": "observation.state"}
     cfg.slices = {"joints": ["j2"]}
@@ -161,8 +141,6 @@ def test_slices_are_applied_server_side(server, monkeypatch):
 
 
 def test_execute_len_override_crosses_the_wire(server, monkeypatch):
-    """The server decides the horizon (it owns the model), so an eval-side override has to
-    reach it -- and the client must buffer exactly that many actions between replans."""
     robot = FakeRobot()
     cfg = remote_cfg(server, episodes=1, max_episode_steps=FakePolicy.chunk_len)
     cfg.execute_len = FakePolicy.chunk_len
@@ -172,49 +150,21 @@ def test_execute_len_override_crosses_the_wire(server, monkeypatch):
     assert len(server.model.values) == 1
 
 
-class SamplingPolicy(RecordingPolicy):
-    """A policy carrying the inference-time sampling knobs, as a flow model does."""
+def test_sampling_overrides_cross_the_wire(server, monkeypatch):
+    """The server caches one model across sessions, so a knob the next client leaves
+    unset must fall back to the trained value, not inherit the previous client's."""
+    server.model.num_flow_steps, server.model.cfg_scale = 10, 1.0
+    cfg = remote_cfg(server, episodes=1, num_flow_steps=2, cfg_scale=1.5)
+    ev, _ = run_eval(cfg, FakeRobot(), None, monkeypatch, ["", "y"])
+    assert server.model.num_flow_steps == 2
+    assert server.model.cfg_scale == 1.5
+    assert ev.sampling == {"num_flow_steps": 2, "cfg_scale": 1.5}
 
-    def __init__(self):
-        super().__init__()
-        self.num_flow_steps = 10
-        self.cfg_scale = 1.0
-
-
-def test_sampling_overrides_cross_the_wire(monkeypatch):
-    """The model is rebuilt server-side from the config its run stored, so an eval-side
-    sampling override only exists if it reaches the server's model."""
-    inst = Server(SamplingPolicy())
-    monkeypatch.setattr(serve, "load_model", inst.load_model)
-    try:
-        cfg = remote_cfg(inst, episodes=1, num_flow_steps=2, cfg_scale=1.5)
-        ev, _ = run_eval(cfg, FakeRobot(), None, monkeypatch, ["", "y"])
-        assert inst.model.num_flow_steps == 2
-        assert inst.model.cfg_scale == 1.5
-        assert ev.sampling == {"num_flow_steps": 2, "cfg_scale": 1.5}
-    finally:
-        inst.close()
-
-
-def test_omitted_sampling_restores_the_trained_value(monkeypatch):
-    """The server caches one model across sessions, so a knob the next client leaves unset
-    must fall back to what the run trained with, not inherit the previous client's."""
-    inst = Server(SamplingPolicy())
-    monkeypatch.setattr(serve, "load_model", inst.load_model)
-    try:
-        run_eval(remote_cfg(inst, episodes=1, num_flow_steps=2), FakeRobot(), None,
-                 monkeypatch, ["", "y"])
-        assert inst.model.num_flow_steps == 2
-
-        run_eval(remote_cfg(inst, episodes=1), FakeRobot(), None, monkeypatch, ["", "y"])
-        assert inst.model.num_flow_steps == 10
-    finally:
-        inst.close()
+    run_eval(remote_cfg(server, episodes=1), FakeRobot(), None, monkeypatch, ["", "y"])
+    assert server.model.num_flow_steps == 10
 
 
 def test_action_filter_is_applied_server_side(server, monkeypatch):
-    """`action_filter:` is a client knob but the chunk only exists on the server, so it
-    has to cross the wire -- an unplumbed knob would silently roll out unfiltered."""
     zigzag = torch.tensor([[0.0, 0.0], [3.0, -3.0], [0.0, 0.0], [3.0, -3.0]]).unsqueeze(0)
     server.model.predict = lambda obs: {"action": zigzag.clone()}
 
@@ -232,8 +182,6 @@ def test_action_filter_is_applied_server_side(server, monkeypatch):
 
 
 def test_normalization_happens_on_the_server(server, monkeypatch):
-    """Norm stats live in the checkpoint, so they are never needed on the robot box:
-    observations go out raw and actions come back in raw units."""
     server.model.norm_stats = {
         "observation.state": {"mean": [1.0, 1.0], "std": [2.0, 2.0]},
         "action": {"mean": [10.0, 10.0], "std": [2.0, 2.0]},
@@ -247,18 +195,10 @@ def test_normalization_happens_on_the_server(server, monkeypatch):
     assert robot.sent[0] == {"j1": 10.0, "j2": 12.0}
 
 
-def test_server_error_reaches_the_client_with_its_message(server, monkeypatch):
-    server.model.conditioning = {"state": {"from": "observation.ghost"}}
-    with pytest.raises(RuntimeError, match="observation.ghost"):
-        run_eval(remote_cfg(server), FakeRobot(), None, monkeypatch, [""])
-
-
 def test_server_survives_a_failed_client_and_serves_the_next(server, monkeypatch):
-    """A bad request costs that client an error, not the loaded model: an operator should
-    be able to fix their config and reconnect."""
     broken = dict(server.model.conditioning)
     server.model.conditioning = {"state": {"from": "observation.ghost"}}
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="observation.ghost"):
         run_eval(remote_cfg(server), FakeRobot(), None, monkeypatch, [""])
 
     server.model.conditioning = broken
@@ -271,16 +211,67 @@ def test_missing_run_is_a_clear_error(server, monkeypatch):
         run_eval(_cfg(server=server.address, run=None), FakeRobot(), None, monkeypatch, [""])
 
 
-def test_model_overrides_cross_the_wire(monkeypatch):
-    """`eval.model_overrides` (and the client's own algorithm.* hydra overrides) reach
-    the server's load_model, which builds the model with them -- the server stays
-    config-free while the client picks e.g. policy-only inference."""
-    inst = Server(FakePolicy())
-    monkeypatch.setattr(serve, "load_model", inst.load_model)
-    try:
-        cfg = remote_cfg(inst, episodes=1,
-                         model_overrides=["algorithm.inference_streams=[action]"])
-        run_eval(cfg, FakeRobot(), None, monkeypatch, ["", "y"])
-        assert inst.overrides == ["algorithm.inference_streams=[action]"]
-    finally:
-        inst.close()
+def test_model_overrides_cross_the_wire(server, monkeypatch):
+    cfg = remote_cfg(server, episodes=1, model_overrides=["algorithm.inference_streams=[action]"])
+    run_eval(cfg, FakeRobot(), None, monkeypatch, ["", "y"])
+    assert server.overrides == ["algorithm.inference_streams=[action]"]
+
+
+OBS_FEATURES = {"observation.state": {"dtype": "float32", "shape": (3,),
+                                      "names": ["a", "b", "c"]}}
+ACK = {"ok": True, "step": 7, "columns": ["observation.state"], "offsets": [-1, 0],
+       "execute_len": 2, "action_offsets": [-3, -2, -1]}
+
+
+def _canned_session(ack, chunks):
+    """Stand-in for scripts/serve.py: record what arrives, reply with canned chunks."""
+    sock = listen("127.0.0.1", 0)
+    requests = []
+
+    def handle():
+        conn, _ = sock.accept()
+        with conn:
+            for reply in [ack] + [{"actions": c} for c in chunks]:
+                requests.append(recv_msg(conn))
+                send_msg(conn, reply)
+
+    thread = threading.Thread(target=handle, daemon=True)
+    thread.start()
+    driver = RemoteDriver(
+        OmegaConf.create({"server": f"127.0.0.1:{sock.getsockname()[1]}",
+                          "server_timeout": 10, "image_size": None, "columns": {},
+                          "slices": {}, "action_filter": {}, "execute_len": None}),
+        OBS_FEATURES,
+        run="e/p/abc",
+    )
+    return driver, thread, requests
+
+
+def test_the_client_sends_the_action_history_it_actually_executed():
+    chunks = [np.array([[1.0, 1.0], [2.0, 2.0]]), np.array([[3.0, 3.0], [4.0, 4.0]])]
+    driver, thread, requests = _canned_session(ACK, chunks)
+    assert driver.action_offsets == [-3, -2, -1]
+    assert driver.action_len == 3
+    assert driver.checkpoint_step == 7
+
+    emitted = [driver.step({"observation.state": np.full(3, t, np.float32)})
+               for t in range(4)]
+    driver.close()
+    thread.join(timeout=5)
+
+    predicts = [r for r in requests if r.get("type") == "predict"]
+    assert len(predicts) == 2
+    assert predicts[0]["actions"] == [None, None, None]
+    sent = predicts[1]["actions"]
+    assert sent[0] is None
+    assert [list(a) for a in sent[1:]] == [list(emitted[0]), list(emitted[1])]
+
+
+def test_a_server_that_declares_no_action_offsets_buffers_nothing():
+    ack = {k: v for k, v in ACK.items() if k != "action_offsets"}
+    driver, thread, requests = _canned_session(ack, [np.array([[1.0, 1.0], [2.0, 2.0]])])
+    assert driver.action_offsets == [] and driver.action_len == 0
+    driver.step({"observation.state": np.zeros(3, np.float32)})
+    driver.close()
+    thread.join(timeout=5)
+    assert [r for r in requests if r.get("type") == "predict"][0]["actions"] == []

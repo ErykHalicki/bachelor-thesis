@@ -11,7 +11,6 @@ ROPE = {"time": {"share": 0.6, "period": "auto"}, "seq": {"share": 0.2, "period"
 
 
 def uwm_cfg(**flow_time):
-    """State context, an action chunk and two future 'frame latents' as flow streams."""
     return OmegaConf.create({
         "name": "generic_vit_predictor",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4, "mlp_ratio": 2.0},
@@ -45,6 +44,11 @@ def wake(model):
     return model
 
 
+def flow(n):
+    return {"action": torch.zeros(n, 4, 3), "future": torch.zeros(n, 1, 6),
+            "wrist": torch.zeros(n, 1, 6)}
+
+
 def batch(n=8):
     g = torch.Generator().manual_seed(0)
     return {
@@ -74,9 +78,7 @@ def test_loss_trains_both_streams():
 
 def test_endpoint_probabilities_pin_the_draw():
     model = build_algorithm(uwm_cfg(noise_prob={"future": 1.0}, clean_prob={"action": 1.0}))
-    t = model._sample_independent_time({"action": torch.zeros(64, 4, 3),
-                                        "future": torch.zeros(64, 1, 6),
-                                        "wrist": torch.zeros(64, 1, 6)})
+    t = model._sample_independent_time(flow(64))
     assert torch.all(t["future"] == 0.0)
     assert torch.all(t["action"] == 1.0)
 
@@ -139,9 +141,7 @@ def grouped_cfg(**flow_time):
 
 def test_a_time_group_shares_every_draw():
     model = build_algorithm(grouped_cfg(noise_prob=0.3, clean_prob=0.3))
-    flow = {"action": torch.zeros(512, 4, 3), "future": torch.zeros(512, 1, 6),
-            "wrist": torch.zeros(512, 1, 6)}
-    t = model._sample_independent_time(flow)
+    t = model._sample_independent_time(flow(512))
     assert torch.equal(t["future"], t["wrist"])
     assert not torch.equal(t["future"], t["action"])
     # policy mode -- the whole group at noise -- now comes up at the pin rate itself
@@ -150,9 +150,7 @@ def test_a_time_group_shares_every_draw():
 
 def test_ungrouped_streams_draw_apart():
     model = build_algorithm(uwm_cfg())
-    flow = {"action": torch.zeros(64, 4, 3), "future": torch.zeros(64, 1, 6),
-            "wrist": torch.zeros(64, 1, 6)}
-    t = model._sample_independent_time(flow)
+    t = model._sample_independent_time(flow(64))
     assert not torch.equal(t["future"], t["wrist"])
 
 

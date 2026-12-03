@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import torch
 from omegaconf import OmegaConf
 
@@ -13,8 +11,6 @@ ROPE = {"time": {"share": 0.4, "period": "auto"},
 GRID_ROPE = {"time": {"share": 0.5, "min_period": 4.0, "max_period": 256.0},
              "height": {"share": 0.25, "period": "auto"},
              "width": {"share": 0.25, "period": "auto"}}
-
-CONFIGS = Path(__file__).parent.parent / "configs"
 
 
 def make_cfg():
@@ -186,8 +182,7 @@ def test_goal_last_slices_final_rows_in_training_and_eval_layouts():
     pred = algo.predict(obs)
     assert pred["action"].shape == (2, 3, 4)
 
-    # the output heads are zero-initialized (velocity 0 at init), so give them
-    # weights before asserting the goal changes the prediction
+    # the output heads are zero-initialized, so give them weights first
     for p in algo.predictor.heads.parameters():
         torch.nn.init.normal_(p, std=0.02)
     torch.manual_seed(3)

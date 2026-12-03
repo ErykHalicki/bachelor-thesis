@@ -3,6 +3,9 @@ import torch
 from thesis.utils.normalize import Normalizer, NormalizedSource, compute_stats
 
 
+PCT = {"q_lo": [-2.0, 0.0], "q_hi": [2.0, 10.0]}
+
+
 class _ToyDataset:
     def __init__(self, values):
         self.values = values
@@ -23,16 +26,12 @@ def test_compute_stats_matches_manual_mean_std():
     assert torch.allclose(torch.tensor(stats["x"]["std"]), stacked.std(0, unbiased=False), atol=1e-4)
 
 
-def test_normalize_unnormalize_roundtrip_mean_std():
+def test_normalize_unnormalize_roundtrip_mean_std_and_min_max():
     stats = {"x": {"mean": [1.0, 2.0], "std": [2.0, 4.0], "min": [-1.0, -2.0], "max": [3.0, 6.0]}}
     norm = Normalizer(stats, method="mean_std")
     raw = torch.tensor([5.0, 10.0])
-    normalized = norm.normalize("x", raw)
-    assert torch.allclose(norm.unnormalize("x", normalized), raw)
+    assert torch.allclose(norm.unnormalize("x", norm.normalize("x", raw)), raw)
 
-
-def test_normalize_unnormalize_roundtrip_min_max():
-    stats = {"x": {"mean": [1.0, 2.0], "std": [2.0, 4.0], "min": [-1.0, -2.0], "max": [3.0, 6.0]}}
     norm = Normalizer(stats, method="min_max")
     raw = torch.tensor([0.0, 1.0])
     normalized = norm.normalize("x", raw)
@@ -41,8 +40,7 @@ def test_normalize_unnormalize_roundtrip_min_max():
 
 
 def test_normalize_unnormalize_roundtrip_percentile():
-    stats = {"x": {"q_lo": [-2.0, 0.0], "q_hi": [2.0, 10.0]}}
-    norm = Normalizer(stats, method="percentile")
+    norm = Normalizer({"x": PCT}, method="percentile")
     raw = torch.tensor([0.0, 5.0])
     normalized = norm.normalize("x", raw)
     assert torch.allclose(normalized, torch.tensor([0.0, 0.0]), atol=1e-5)
@@ -50,9 +48,7 @@ def test_normalize_unnormalize_roundtrip_percentile():
 
 
 def test_percentile_does_not_clamp_outliers():
-    """The tails outside q_lo/q_hi must survive normalization, and round-trip."""
-    stats = {"x": {"q_lo": [-2.0, 0.0], "q_hi": [2.0, 10.0]}}
-    norm = Normalizer(stats, method="percentile")
+    norm = Normalizer({"x": PCT}, method="percentile")
     outlier = torch.tensor([100.0, -100.0])
     normalized = norm.normalize("x", outlier)
     assert torch.equal(normalized, torch.tensor([50.0, -21.0]))
@@ -60,9 +56,7 @@ def test_percentile_does_not_clamp_outliers():
 
 
 def test_percentile_clip_clamps_both_ways():
-    """A `clip` in the stats caps normalized values, and what `unnormalize` will emit."""
-    stats = {"x": {"q_lo": [-2.0, 0.0], "q_hi": [2.0, 10.0], "clip": 5.0}}
-    norm = Normalizer(stats, method="percentile")
+    norm = Normalizer({"x": {**PCT, "clip": 5.0}}, method="percentile")
     assert torch.equal(norm.normalize("x", torch.tensor([100.0, -100.0])), torch.tensor([5.0, -5.0]))
     assert torch.allclose(norm.unnormalize("x", torch.tensor([9.0, -9.0])), torch.tensor([10.0, -20.0]))
 

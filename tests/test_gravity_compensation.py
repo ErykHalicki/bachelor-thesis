@@ -1,14 +1,10 @@
 """The gravity compensation session, driven against a stand-in follower.
 
-The follower carries the arm's weight itself now, on every session including
-teleoperation, so this script only decides how stiff the joints are. What is
-left to get wrong is ordering: the position gains have to be back before
-anything ramps the arm home, because a kp=0 joint ignores its goal entirely.
-The fake follower asserts that from the inside.
-
-Whether the torque itself is right belongs to the follower -- see
-test_b601_follower.py for the compensator, and test_gravity_model.py for the
-model under it.
+The follower carries the arm's weight itself, so this script only decides how stiff the
+joints are. What is left to get wrong is ordering: the position gains have to be back
+before anything ramps the arm home, because a kp=0 joint ignores its goal entirely. The
+fake follower asserts that from the inside. The torque itself is tested in
+test_b601_follower.py and test_gravity_model.py.
 """
 
 import math
@@ -50,12 +46,8 @@ class FakeFollower:
         self.is_connected = True
 
     def get_observation(self):
-        obs = {}
-        for name in MOTOR_NAMES:
-            obs[f"{name}.pos"] = self.pos_deg[name]
-            obs[f"{name}.vel"] = 0.0
-            obs[f"{name}.torq"] = 0.0
-        return obs
+        obs = {f"{name}.{field}": 0.0 for name in MOTOR_NAMES for field in ("vel", "torq")}
+        return obs | {f"{name}.pos": self.pos_deg[name] for name in MOTOR_NAMES}
 
     def gravity_torques(self):
         q = np.radians([self.pos_deg[name] for name in gm.JOINT_NAMES])
@@ -67,12 +59,7 @@ class FakeFollower:
         return action
 
     def set_mit_gains(self, kp=None, kd=None):
-        self.gain_calls.append(
-            (
-                dict(kp) if isinstance(kp, dict) else kp,
-                dict(kd) if isinstance(kd, dict) else kd,
-            )
-        )
+        self.gain_calls.append(tuple(dict(g) if isinstance(g, dict) else g for g in (kp, kd)))
         if kp is None:
             self.kp = dict.fromkeys(MOTOR_NAMES, CONFIGURED_KP)
         elif isinstance(kp, dict):
@@ -82,26 +69,19 @@ class FakeFollower:
         return dict(self.kp), dict.fromkeys(MOTOR_NAMES, CONFIGURED_KD)
 
     def go_home(self):
-        assert all(self.kp[n] > 0 for n in gm.JOINT_NAMES), (
-            "homing a kp=0 joint does nothing"
-        )
+        assert all(self.kp[n] > 0 for n in gm.JOINT_NAMES), "homing a kp=0 joint does nothing"
         self.homed += 1
 
     def disconnect(self):
-        assert all(self.kp[n] > 0 for n in gm.JOINT_NAMES), (
-            "disconnect homes; stiffen back first"
-        )
+        assert all(self.kp[n] > 0 for n in gm.JOINT_NAMES), "disconnect homes; stiffen back first"
         self.disconnects += 1
         self.is_connected = False
 
 
 @pytest.fixture
 def session(monkeypatch):
-    """Run gc.main()'s body against a FakeFollower, returning it for inspection.
-
-    Calls the undecorated function so the config is built here instead of
-    through Hydra's CLI; the config schema is the real one either way.
-    """
+    """Run the undecorated gc.main() against a FakeFollower and return it, so the
+    config is built here instead of through Hydra's CLI."""
     built: list[FakeFollower] = []
 
     def make(config):
@@ -121,14 +101,11 @@ def session(monkeypatch):
         timers = []
 
         def fake_listener(events):
-            if lock_at is not None:
-                timers.append(threading.Timer(lock_at, lambda: events.update(locked=True)))
-            if unlock_at is not None:
-                timers.append(threading.Timer(unlock_at, lambda: events.update(locked=False)))
-            if stop_after:
-                timers.append(
-                    threading.Timer(stop_after, lambda: events.update(stop_recording=True))
-                )
+            presses = [(lock_at, {"locked": True}), (unlock_at, {"locked": False}),
+                       (stop_after or None, {"stop_recording": True})]
+            for at, update in presses:
+                if at is not None:
+                    timers.append(threading.Timer(at, events.update, kwargs=update))
             for timer in timers:
                 timer.start()
             return None
@@ -154,28 +131,22 @@ def gain_dicts(follower: FakeFollower) -> list[tuple[dict, dict]]:
 
 
 def floated_gains(follower: FakeFollower) -> tuple[dict, dict]:
-    """The softest gains reached, i.e. the floating end of the crossfade."""
     return min(gain_dicts(follower), key=lambda call: sum(call[0].values()))
 
 
 def final_gains(follower: FakeFollower) -> tuple[dict, dict]:
-    """The gains the arm was left on, after stiffening back on the way out."""
     return gain_dicts(follower)[-1]
 
 
-def test_the_follower_is_told_to_compensate(session):
-    follower = session(stop_after=0, dry_run=True)
-    assert follower.config.gravity_compensation is True
-    assert follower.config.control_mode == "mit", "feedforward exists only in MIT mode"
-
-
-def test_trim_is_left_to_the_follower_unless_overridden(session):
+def test_the_follower_compensates_with_its_own_trim_unless_overridden(session):
     """Unset knobs must not shadow the follower's own defaults, or the arm would
     behave differently here than it does under record.py."""
     from lerobot.robots.rebot_b601_follower import RebotB601FollowerRobotConfig
 
     stock = RebotB601FollowerRobotConfig(port="/dev/null", id="x")
     follower = session(stop_after=0, dry_run=True)
+    assert follower.config.gravity_compensation is True
+    assert follower.config.control_mode == "mit", "feedforward exists only in MIT mode"
     for field in ("gravity_gain", "gravity_scale", "gravity_payload_kg", "gravity_max_torque"):
         assert getattr(follower.config, field) == getattr(stock, field)
 
@@ -209,22 +180,18 @@ def test_arm_goes_soft_but_the_gripper_keeps_its_grip(session):
     assert "gripper" not in kp, "the gripper is never softened, so it keeps holding"
 
 
-def test_gains_are_restored_on_the_way_out(session):
-    follower = session()
-    assert final_gains(follower)[0] == pytest.approx(
-        dict.fromkeys(gm.JOINT_NAMES, CONFIGURED_KP)
-    )
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"stop_after": 0.6, "lock_at": 0.3}], ids=["on_stop", "on_lock"]
+)
+def test_gains_are_restored_on_the_way_out(session, kwargs):
+    follower = session(**kwargs)
+    assert final_gains(follower)[0] == pytest.approx(dict.fromkeys(gm.JOINT_NAMES, CONFIGURED_KP))
     assert follower.disconnects == 1
 
 
-def test_it_homes_before_softening_the_arm(session):
-    follower = session()
-    assert follower.homed == 1
-
-
-def test_home_on_start_can_be_skipped(session):
-    follower = session(home_on_start=False)
-    assert follower.homed == 0
+@pytest.mark.parametrize("kwargs, homed", [({}, 1), ({"home_on_start": False}, 0)])
+def test_it_homes_before_softening_unless_told_not_to(session, kwargs, homed):
+    assert session(**kwargs).homed == homed
 
 
 def test_only_the_listed_joints_are_floated(session):
@@ -250,13 +217,6 @@ def test_goal_keeps_tracking_the_arm_so_homing_has_no_gap(session):
     assert follower.actions > 1
 
 
-def test_locking_restores_the_gains(session):
-    follower = session(stop_after=0.6, lock_at=0.3)
-    assert final_gains(follower)[0] == pytest.approx(
-        dict.fromkeys(gm.JOINT_NAMES, CONFIGURED_KP)
-    )
-
-
 def test_gains_switch_outright_on_each_transition(session):
     """Nothing is faded: the follower carries the weight at every gain setting,
     so there is no partway state to pass through -- and one write per transition
@@ -268,16 +228,17 @@ def test_gains_switch_outright_on_each_transition(session):
     assert len(kps) == 2, f"expected one write per transition, got {len(kps)}"
 
 
-def test_unlocking_returns_to_floating(session):
-    follower = session(stop_after=0.9, lock_at=0.3, unlock_at=0.6)
-    assert floated_gains(follower)[0] == pytest.approx(dict.fromkeys(gm.JOINT_NAMES, 0.0))
-
-
-def test_start_locked_never_softens(session):
-    follower = session(stop_after=0.4, start_locked=True)
-    assert floated_gains(follower)[0] == pytest.approx(
-        dict.fromkeys(gm.JOINT_NAMES, CONFIGURED_KP)
-    )
+@pytest.mark.parametrize(
+    "kwargs, softest_kp",
+    [
+        ({"stop_after": 0.9, "lock_at": 0.3, "unlock_at": 0.6}, 0.0),
+        ({"stop_after": 0.4, "start_locked": True}, CONFIGURED_KP),
+    ],
+    ids=["unlocking_returns_to_floating", "start_locked_never_softens"],
+)
+def test_lock_state_decides_the_softest_gains(session, kwargs, softest_kp):
+    follower = session(**kwargs)
+    assert floated_gains(follower)[0] == pytest.approx(dict.fromkeys(gm.JOINT_NAMES, softest_kp))
 
 
 def test_unknown_joint_names_are_rejected(session):
@@ -317,9 +278,10 @@ def test_the_zero_pose_is_flagged_as_resting_on_its_stops():
     assert resting == ["shoulder_lift", "elbow_flex"]
 
 
-def test_a_mid_range_pose_is_not_flagged():
+def test_a_mid_range_pose_is_not_flagged_even_with_gravity_reversed():
     q = np.radians([0.0, -45.0, -60.0, 0.0, 0.0, 0.0])
     assert gc.resting_on_stops(SOFT_LIMITS, q, gm.gravity_torque(q)) == []
+    assert "elbow_flex" not in gc.resting_on_stops(SOFT_LIMITS, q, -gm.gravity_torque(q))
 
 
 def test_unloaded_joints_are_never_called_stopped():
@@ -327,15 +289,8 @@ def test_unloaded_joints_are_never_called_stopped():
     assert "wrist_roll" not in gc.resting_on_stops(SOFT_LIMITS, q, gm.gravity_torque(q))
 
 
-def test_a_joint_held_off_its_stop_by_gravity_is_not_flagged():
-    q = np.radians([0.0, -45.0, -60.0, 0.0, 0.0, 0.0])
-    away = -gm.gravity_torque(q)
-    assert "elbow_flex" not in gc.resting_on_stops(SOFT_LIMITS, q, away)
-
-
 def test_read_arm_state_converts_degrees_to_radians():
-    follower = FakeFollower(config=None)
-    pos, vel, torq = gc.read_arm_state(follower)
+    pos, vel, torq = gc.read_arm_state(FakeFollower(config=None))
     expected = [math.radians(POSE_DEG.get(name, 0.0)) for name in gm.JOINT_NAMES]
     np.testing.assert_allclose(pos, expected)
     assert pos.shape == vel.shape == torq.shape == (gm.NUM_JOINTS,)

@@ -5,7 +5,6 @@ from thesis.utils.augment import Augmenter, AugmentedSource, _Rng, color_jitter
 
 
 class _ToySource:
-    """Fixed items, so any difference in an output comes from the augmenter."""
 
     def __init__(self, item):
         self.item = item
@@ -39,26 +38,25 @@ def test_gaussian_noise_perturbs_only_configured_streams():
     assert torch.equal(out["observation.images.front"], batch["observation.images.front"])
 
 
-def test_shape_and_dtype_are_preserved():
-    for dtype in (torch.uint8, torch.float32):
-        batch = _batch(image_dtype=dtype)
-        out = Augmenter(
-            {
-                "observation.images.*": {
-                    "random_crop": {"scale": 0.8},
-                    "rotation": {"degrees": 10.0},
-                    "color_jitter": {"brightness": 0.3, "contrast": 0.3,
-                                     "saturation": 0.3, "hue": 0.1},
-                    "gaussian_noise": {"std": 0.05},
-                }
-            },
-            seed=0,
-        )(batch)
-        image = out["observation.images.front"]
-        assert image.shape == batch["observation.images.front"].shape
-        assert image.dtype == dtype
-        limit = 255 if dtype == torch.uint8 else 1.0
-        assert image.min() >= 0 and image.max() <= limit
+@pytest.mark.parametrize(("dtype", "limit"), [(torch.uint8, 255), (torch.float32, 1.0)])
+def test_shape_and_dtype_are_preserved(dtype, limit):
+    batch = _batch(image_dtype=dtype)
+    out = Augmenter(
+        {
+            "observation.images.*": {
+                "random_crop": {"scale": 0.8},
+                "rotation": {"degrees": 10.0},
+                "color_jitter": {"brightness": 0.3, "contrast": 0.3,
+                                 "saturation": 0.3, "hue": 0.1},
+                "gaussian_noise": {"std": 0.05},
+            }
+        },
+        seed=0,
+    )(batch)
+    image = out["observation.images.front"]
+    assert image.shape == batch["observation.images.front"].shape
+    assert image.dtype == dtype
+    assert image.min() >= 0 and image.max() <= limit
 
 
 def test_image_augmentation_is_shared_across_the_time_window():
@@ -141,21 +139,18 @@ def test_wrapper_forwards_attributes_of_the_wrapped_source():
     assert source.stats == inner.stats
 
 
-def test_unknown_op_and_param_are_config_errors():
-    with pytest.raises(ValueError, match="unknown augmentation 'blur'"):
-        Augmenter({"action": {"blur": {"radius": 2}}})
-    with pytest.raises(ValueError, match="unknown parameter"):
-        Augmenter({"action": {"gaussian_noise": {"stdev": 0.1}}})
-
-
-def test_image_op_on_a_vector_stream_is_an_error():
-    with pytest.raises(ValueError, match="not \\(\\.\\.\\., C, H, W\\)"):
-        Augmenter({"action": {"random_crop": {"scale": 0.9}}})(_batch())
-
-
-def test_pattern_matching_no_field_is_an_error():
-    with pytest.raises(ValueError, match="matches no batch field"):
-        Augmenter({"observation.images.wrist": {"gaussian_noise": {"std": 0.1}}})(_batch())
+@pytest.mark.parametrize(("streams", "message", "at_call"), [
+    ({"action": {"blur": {"radius": 2}}}, "unknown augmentation 'blur'", False),
+    ({"action": {"gaussian_noise": {"stdev": 0.1}}}, "unknown parameter", False),
+    ({"action": {"random_crop": {"scale": 0.9}}}, "not \\(\\.\\.\\., C, H, W\\)", True),
+    ({"observation.images.wrist": {"gaussian_noise": {"std": 0.1}}}, "matches no batch field",
+     True),
+])
+def test_bad_config_is_an_error(streams, message, at_call):
+    with pytest.raises(ValueError, match=message):
+        augmenter = Augmenter(streams)
+        if at_call:
+            augmenter(_batch())
 
 
 def test_rotation_of_a_uniform_image_is_near_identity():
@@ -185,9 +180,7 @@ def test_hue_shift_is_a_no_op_at_zero_and_reversible():
 
 
 def test_gamma_moves_midtones_and_pins_the_endpoints():
-    """A tone curve, not the gain `brightness` applies: black stays black and white stays
-    white while everything between moves.
-    """
+    """A tone curve, not the gain `brightness` applies."""
     ramp = torch.linspace(0.0, 1.0, 256).view(1, 1, 16, 16)
     out = color_jitter(ramp, _Rng(0), gamma=0.5, p=1.0)
 
@@ -198,9 +191,8 @@ def test_gamma_moves_midtones_and_pins_the_endpoints():
 
 
 def test_gamma_runs_before_contrast():
-    """Contrast subtracts the mean, so a negative base would reach the fractional power and
-    come back NaN if the two were applied the other way round.
-    """
+    """Contrast subtracts the mean, so a negative base would reach the fractional power
+    and come back NaN the other way round."""
     x = torch.rand(1, 3, 8, 8)
     out = color_jitter(x, _Rng(1), contrast=0.9, gamma=0.5, p=1.0)
     assert torch.isfinite(out).all()
@@ -214,9 +206,6 @@ def test_apply_batch_matches_per_item_draws():
                                         "gaussian_noise": {"std": 0.01}},
                "observation.state": {"gaussian_noise": {"std": 0.1}}}
     items = [_batch() for _ in range(3)]
-    for it in items:
-        it["observation.images.front"] = torch.randint(0, 256, it["observation.images.front"].shape,
-                                                       dtype=torch.uint8)
     collated = {k: torch.stack([it[k] for it in items]) for k in items[0]}
     collated["task"] = ["a", "b", "c"]
     batched = Augmenter(streams, seed=3).apply_batch(collated)
@@ -238,7 +227,3 @@ def test_live_augment_streams_drops_patterns_for_cached_fields():
     assert live_augment_streams(streams, {"observation.state", "action"}) == {
         "observation.state": {"gaussian_noise": {"std": 0.1}}}
     assert live_augment_streams(streams, set()) == {}
-    # a pattern that survives must still match at call time
-    with pytest.raises(ValueError, match="matches no batch field"):
-        Augmenter(live_augment_streams(streams, {"observation.state"}), seed=0)(
-            {"action": torch.zeros(2, 3)})

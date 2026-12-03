@@ -1,0 +1,180 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\newcommand{\pending}{\textit{pending}}
+
+\title{World-Model Action Refinement and Online Adaptation on Push-T}
+\author{Working report}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\section{Question}
+Given a policy proposal $\hat a$, its imagined outcome $\hat z = f(z_t, \hat a)$ under a world
+model $f$, and a goal $z_g$, can a learned refiner $a = R(\hat a, z_t, \hat z, z_g)$ move
+$\hat a$ toward the goal, and does it improve as $\hat z$ approaches the true outcome?
+Second, does test-time adaptation of $f$ (AdaJEPA~\cite{adajepa}) transfer to our stack, and
+does carrying the adapted weights across episodes help?
+
+\section{Setup}
+\begin{itemize}
+  \item \textbf{Environment.} stable-envs Push-T, frames drawn from state rows at $64^2$,
+    so the 18.7k-episode LeWM dataset is stored as 120\,MB of states. Visual shifts
+    (blur, salt-and-pepper, dark, red agent/block/anchor) are stable-envs variations or
+    pixel corruptions applied to observations and goals alike.
+  \item \textbf{Protocol.} LeWM tasks: 50 dataset start rows (seed 42), goal 25 env steps
+    later, frameskip 5, success by the environment's own check.
+  \item \textbf{World model} (8.5M). ViT encoder ($64^2$, patch 8, 6$\times$192) with a
+    BatchNorm projector to a 192-d latent; causal AdaLN-zero predictor (6 layers, history 3);
+    prediction MSE $+\,0.09\,$SIGReg, end to end as LeWM. 40k steps, batch 256, 14k frames/s
+    on one V100 (48 min). Intermediate checkpoints form a quality ladder.
+  \item \textbf{Policy} (1.8M). $\pi(a_{t:t+5} \mid z_{t-2:t}, z_g)$ on cached latents, hindsight
+    goals 3--10 model steps ahead, MSE.
+  \item \textbf{Refiner} (1.9M). Transformer over the 5 plan tokens
+    $[\hat a_h,\ \hat z_h,\ \hat z_h - z_g]$ plus context tokens $z_{t-2:t}, z_g$; outputs a
+    zero-initialized residual on $\hat a$. Trained on noised demonstrations and policy plans,
+    $\hat z$ from the frozen world model; the ablation drops $\hat z$.
+  \item \textbf{Adaptation.} Per-episode copies of the last encoder and predictor blocks,
+    vectorized over the 50 parallel episodes with \texttt{torch.func}; one Adam step per MPC step
+    on the 5 latest transitions (lr $10^{-5}$ / $5\cdot10^{-4}$, stop-gradient targets).
+    Continual variant: weights persist across a stream of episodes, with extra steps on all past
+    transitions between episodes.
+\end{itemize}
+
+\section{Refinement}
+\begin{table}[H]
+\centering
+\caption{Push-T success (\%) on 200 LeWM tasks (s.e.\ $\approx 3.5$), history 3, replanning
+every model step. $\hat z$: source of the imagined outcome of the plan.}
+\begin{tabular}{lcccc}
+\toprule
+Controller & $\hat z$ & Passes & Success & Plan time (s) \\
+\midrule
+CEM ($300 \times 30$) & model & -- & 34.5 & 7.62 \\
+Policy & -- & -- & 33.5 & 0.01 \\
+Policy + rerank (64 perturbations) & model & -- & 47.5 & 0.07 \\
+Policy + refiner & none & 1 & 41.5 & 0.03 \\
+Policy + refiner & model & 1 & 51.0 & 0.12 \\
+Policy + refiner & model & 3 & 53.0 & 0.08 \\
+Policy + refiner & simulator & 1 & 54.0 & 0.66 \\
+Policy + refiner & simulator & 3 & 56.5 & 1.72 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.48\linewidth]{refine_ladder}
+\caption{Success against the quality of $\hat z$: ground-truth outcomes plus isotropic noise
+(latents have unit variance), with the world model placed at its validation 5-step rollout
+error ($\text{nmse}=0.035$, i.e.\ noise $\approx 0.19$). At noise 1 the refiner falls back to
+the no-outcome ablation.}
+\end{figure}
+
+\begin{itemize}
+  \item The imagined outcome is worth $+9.5$ points over the same refiner without it, and
+    success falls steadily with the noise on $\hat z$ (54--56 near the true outcome, 42.5 at
+    noise 1). The world model sits on that curve where its rollout error predicts, so a better
+    world model should keep paying off up to the $\sim$55\% ceiling of this refiner.
+  \item Offline the two refiners are indistinguishable (validation action MSE 0.140 vs.\ 0.139):
+    $\hat z = f(z_t, \hat a)$ carries no information the refiner lacks on the training
+    distribution. The gain appears only in closed loop, where states drift from the
+    demonstrations.
+  \item A refiner pass costs one world-model rollout: 65$\times$ cheaper than CEM, and
+    $+16.5$ points better here.
+\end{itemize}
+
+\section{Execution horizon}
+Replanning every model step (above) is a weak regime for CEM. Executing the whole 5-step plan
+before replanning, as LeWM does, CEM reaches 82\% on LeWM's 50 tasks (77\% on our 200), a
+reasonable reproduction of LeWM at $64^2$ and 8.5M parameters, and the learned controllers fall
+behind it: policy 27.0, refiner without $\hat z$ 29.5, with model $\hat z$ 34.0 (3 passes:
+39.5), with simulator $\hat z$ 35.5, rerank 37.5. The ordering
+none $<$ model $\le$ simulator holds in both regimes; the refiner is a cheap closed-loop
+corrector, not a replacement for search over 25 open-loop steps.
+
+\section{Online adaptation}
+\begin{table}[H]
+\centering
+\caption{CEM success (\%), 50 LeWM tasks, frozen vs.\ AdaJEPA-style adaptation (fresh weights per
+episode). Top: replanning every model step, 20 MPC steps. Bottom: executing 5 model steps per
+plan, same 100 env-step budget.}
+\begin{tabular}{lccccccc}
+\toprule
+ & default & blur & snp & dark & red agent & red block & red anchor \\
+\midrule
+Frozen & 44 & 46 & 42 & 0 & 4 & 2 & 6 \\
+Adapt, 1 step & 52 & 52 & 48 & 2 & 0 & 2 & 10 \\
+Adapt, 5 steps, enc.\ lr $10^{-4}$ & -- & 66 & -- & 2 & 0 & 2 & 4 \\
+Adapt, 5 steps, whole encoder, lr $3\cdot10^{-4}$ & -- & 4 & -- & 4 & -- & 0 & 4 \\
+\midrule
+Frozen, execute 5 & 88 & 84 & 68 & 0 & 4 & 0 & 14 \\
+Adapt, execute 5 & 86 & 86 & 76 & 2 & 2 & 0 & 8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{adapt_curves}
+\caption{Cumulative success over MPC steps (replanning every model step).}
+\end{figure}
+
+\begin{itemize}
+  \item The AdaJEPA pattern reproduces where the frozen model is usable: +6 to +8 points on
+    default, blur and salt-and-pepper with one update per step, +20 on blur with five updates
+    and a larger encoder learning rate, and no harm near the ceiling (88 vs.\ 86).
+  \item Dark and recolored scenes collapse the frozen model to $\le 14\%$ and last-block
+    adaptation cannot recover them: the encoder never saw these appearances (no augmentation at
+    $64^2$), matching AdaJEPA's observation that adaptation is bounded by the coverage of the
+    pretrained representation. Opening the whole encoder to faster updates does not help either:
+    without SIGReg the stop-gradient objective drifts, and blur falls from 46 to 4.
+\end{itemize}
+
+\section{Continual adaptation}
+Ten streams of ten blur episodes each (100 tasks, replanning every step). Same tasks, same
+order for every mode.
+
+\begin{table}[H]
+\centering
+\caption{CEM success (\%), 100 tasks (s.e.\ $\approx 5$). Episodes 6--10 isolate the later part
+of each stream.}
+\begin{tabular}{lccc}
+\toprule
+Mode & blur & blur, episodes 6--10 & dark \\
+\midrule
+Frozen & 41 & 32 & 4 \\
+Adapt, reset every episode & 46 & 40 & 6 \\
+Continual (weights persist) & 44 & 40 & 3 \\
+Continual + 20 steps on all past transitions between episodes & 52 & 60 & 5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\linewidth]{continual}
+\caption{Running success along the episode streams.}
+\end{figure}
+
+Persisting the online updates alone matches per-episode adaptation; adding a short replay
+phase between episodes (2\,s per episode) is the only mode that keeps improving along the
+stream. The effect is within two standard errors and needs more streams to confirm. Nothing
+recovers the dark scene, where the representation, not the dynamics, is missing.
+
+\begin{thebibliography}{9}
+\bibitem{adajepa} Y.~Wang, O.~Bounou, Y.~LeCun, M.~Ren. AdaJEPA: An Adaptive Latent World Model. arXiv:2606.32026, 2026.
+\bibitem{lewm} L.~Maes et al. LeWorldModel: Stable End-to-End JEPA from Pixels. arXiv:2603.19312, 2026.
+\end{thebibliography}
+
+\end{document}

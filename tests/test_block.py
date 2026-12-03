@@ -1,95 +1,139 @@
+import pytest
 import torch
 
+from thesis.algorithms.attention import CrossAttention, SelfAttention
 from thesis.algorithms.block import DiTBlock
-from thesis.algorithms.masking import block_causal_mask, block_intervals
+from thesis.algorithms.masking import block_causal_flex_mask, block_causal_mask, block_intervals
 from thesis.algorithms.rope import RopeND, axes_from_positions, make_pos_ids
 
 HIDDEN, HEADS, N = 64, 4, 6
 
 
-def test_identity_at_init_without_sources():
+def time_freqs(scale):
+    pos = make_pos_ids(torch.arange(N).float() * scale)
+    axes = axes_from_positions(pos, {"time": {"share": 1.0, "period": "auto"}})
+    return RopeND(HIDDEN // HEADS, axes)(pos)
+
+
+def x_and_cond(b=2):
     torch.manual_seed(0)
-    block = DiTBlock(HIDDEN, HEADS)
+    return torch.randn(b, N, HIDDEN), torch.randn(b, HIDDEN)
+
+
+def test_self_attention_respects_causal_mask():
+    torch.manual_seed(0)
+    sa = SelfAttention(HIDDEN, HEADS)
+    mask = block_causal_mask(*block_intervals(range(N), fps=1.0))
+    x = torch.randn(1, N, HIDDEN)
+    perturbed = x.clone()
+    perturbed[0, 4] += 1.0
+    out, out_p = sa(x, attn_mask=mask), sa(perturbed, attn_mask=mask)
+    assert torch.allclose(out[0, :4], out_p[0, :4], atol=1e-6)
+    assert not torch.allclose(out[0, 4:], out_p[0, 4:], atol=1e-6)
+
+
+@torch.no_grad()
+def test_self_attention_flex_matches_dense():
+    """flex_attention has no CPU backward, so this parity check runs without grad."""
+    torch.manual_seed(0)
+    sa = SelfAttention(HIDDEN, HEADS)
+    start, end = block_intervals(range(N), fps=1.0, block_size=2)
     x = torch.randn(2, N, HIDDEN)
-    cond = torch.randn(2, HIDDEN)
-    assert torch.allclose(block(x, cond), x, atol=1e-6)
+    dense_out = sa(x, attn_mask=block_causal_mask(start, end))
+    flex_out = sa(x, attn_mask=block_causal_flex_mask(start, end, flex_block_size=1))
+    assert torch.allclose(dense_out, flex_out, atol=1e-5)
+
+
+def test_self_attention_with_rope_freqs():
+    sa = SelfAttention(HIDDEN, HEADS)
+    x = torch.randn(2, N, HIDDEN)
+    out = sa(x, freqs=time_freqs(0.5))
+    assert out.shape == (2, N, HIDDEN)
+    assert not torch.allclose(out, sa(x))
+
+
+@pytest.mark.parametrize("with_lang", [True, False], ids=["both", "none_skipped"])
+def test_cross_attention_multiple_sources(with_lang):
+    ca = CrossAttention(HIDDEN, HEADS, source_dims=[4, 6])
+    x = torch.randn(2, N, HIDDEN)
+    lang = torch.randn(2, 5, 6) if with_lang else None
+    assert ca(x, [torch.randn(2, 1, 4), lang]).shape == (2, N, HIDDEN)
+
+
+def test_cross_attention_padding_masked_out():
+    torch.manual_seed(0)
+    ca = CrossAttention(HIDDEN, HEADS, source_dims=[4, 6])
+    x = torch.randn(2, N, HIDDEN)
+    state = torch.randn(2, 1, 4)
+    lang = torch.randn(2, 5, 6)
+    pad = torch.zeros(2, 5, dtype=torch.bool)
+    pad[:, -2:] = True
+    out = ca(x, [state, lang], source_masks=[None, pad])
+    lang_altered = lang.clone()
+    lang_altered[:, -2:] += 10.0
+    out_altered = ca(x, [state, lang_altered], source_masks=[None, pad])
+    assert torch.allclose(out, out_altered, atol=1e-6)
+
+
+def test_cross_attention_kv_cache():
+    torch.manual_seed(0)
+    ca = CrossAttention(HIDDEN, HEADS, source_dims=[4])
+    x = torch.randn(1, N, HIDDEN)
+    out = ca(x, [torch.randn(1, 3, 4)], use_kv_cache=True)
+    garbage = [torch.randn(1, 3, 4)]
+    assert torch.allclose(ca(x, garbage, use_kv_cache=True), out)
+    assert torch.allclose(ca(x, None, use_kv_cache=True), out)
+    ca.clear_cache()
+    assert not torch.allclose(ca(x, garbage, use_kv_cache=True), out)
+
+
+def test_identity_at_init_without_sources():
+    x, cond = x_and_cond()
+    assert torch.allclose(DiTBlock(HIDDEN, HEADS)(x, cond), x, atol=1e-6)
 
 
 def test_cross_attention_ignores_rope():
-    """Cross-attention must read its sources position-free.
-
-    At init the zero-init adaRMS gates close the self-attention and MLP branches, so the
-    block output is exactly `x + cross_attention` and the cross branch is directly
-    observable. Feeding two different position fields must not move it. This used to fail:
-    the block passed `freqs` into cross-attention, which rotated Q against unrotated K and
-    so encoded the query's absolute position -- not an offset, and not what RoPE means
-    anywhere else in the model.
-    """
-    torch.manual_seed(0)
+    """At init the zero-init adaRMS gates close the self-attention and MLP branches, so the
+    output is exactly `x + cross_attention`. Passing `freqs` into cross-attention used to
+    rotate Q against unrotated K, encoding the query's absolute position."""
+    x, cond = x_and_cond()
     block = DiTBlock(HIDDEN, HEADS, source_dims=[4]).eval()
-    x, cond = torch.randn(2, N, HIDDEN), torch.randn(2, HIDDEN)
     sources = [torch.randn(2, 5, 4)]
-
-    def run(scale):
-        pos = make_pos_ids(torch.arange(N).float() * scale)
-        axes = axes_from_positions(pos, {"time": {"share": 1.0, "period": "auto"}})
-        return block(x, cond, sources=sources,
-                     freqs=RopeND(HIDDEN // HEADS, axes)(pos))
-
+    run = lambda scale: block(x, cond, sources=sources, freqs=time_freqs(scale))
     assert torch.equal(run(1.0), run(7.0))
 
 
 def test_cross_attention_branch_active_at_init():
-    torch.manual_seed(0)
+    x, cond = x_and_cond()
     block = DiTBlock(HIDDEN, HEADS, source_dims=[4, 6])
-    x = torch.randn(2, N, HIDDEN)
-    cond = torch.randn(2, HIDDEN)
-    sources = [torch.randn(2, 1, 4), torch.randn(2, 5, 6)]
-    out = block(x, cond, sources=sources)
+    out = block(x, cond, sources=[torch.randn(2, 1, 4), torch.randn(2, 5, 6)])
     assert out.shape == x.shape
     assert not torch.allclose(out, x, atol=1e-6)
 
 
 def test_full_forward_with_rope_and_mask():
-    torch.manual_seed(0)
+    x, cond = x_and_cond()
     block = DiTBlock(HIDDEN, HEADS, source_dims=[4])
-    indices = torch.arange(N)
-    pos = make_pos_ids(indices.float() / 2.0)
-    axes = axes_from_positions(pos, {"time": {"share": 1.0, "period": "auto"}})
-    freqs = RopeND(HIDDEN // HEADS, axes)(pos)
-    mask = block_causal_mask(*block_intervals(indices, fps=2.0))
-
-    x = torch.randn(2, N, HIDDEN)
-    cond = torch.randn(2, HIDDEN)
-    out = block(x, cond, sources=[torch.randn(2, 3, 4)], freqs=freqs, attn_mask=mask)
+    mask = block_causal_mask(*block_intervals(torch.arange(N), fps=2.0))
+    out = block(x, cond, sources=[torch.randn(2, 3, 4)], freqs=time_freqs(0.5), attn_mask=mask)
     assert out.shape == (2, N, HIDDEN)
 
 
 def test_gates_open_after_training_step():
-    torch.manual_seed(0)
+    x, cond = x_and_cond()
     block = DiTBlock(HIDDEN, HEADS)
-    x = torch.randn(2, N, HIDDEN)
-    cond = torch.randn(2, HIDDEN)
-
     opt = torch.optim.SGD(block.parameters(), lr=0.1)
-    loss = (block(x, cond) - torch.ones_like(x)).pow(2).mean()
-    loss.backward()
+    (block(x, cond) - torch.ones_like(x)).pow(2).mean().backward()
     opt.step()
-
     assert not torch.allclose(block(x, cond), x, atol=1e-6)
 
 
 def test_kv_cache_through_block():
-    torch.manual_seed(0)
+    x, cond = x_and_cond(b=1)
     block = DiTBlock(HIDDEN, HEADS, source_dims=[4])
-    x = torch.randn(1, N, HIDDEN)
-    cond = torch.randn(1, HIDDEN)
-    src = [torch.randn(1, 3, 4)]
-
-    out = block(x, cond, sources=src, use_kv_cache=True)
+    out = block(x, cond, sources=[torch.randn(1, 3, 4)], use_kv_cache=True)
     garbage = [torch.randn(1, 3, 4)]
     assert torch.allclose(block(x, cond, sources=garbage, use_kv_cache=True), out)
     assert torch.allclose(block(x, cond, sources=None, use_kv_cache=True), out)
-
     block.clear_cache()
     assert not torch.allclose(block(x, cond, sources=garbage, use_kv_cache=True), out)

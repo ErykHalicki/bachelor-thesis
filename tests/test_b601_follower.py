@@ -62,10 +62,7 @@ class FakeBus:
 
 @pytest.fixture
 def robot(monkeypatch):
-    """A follower whose bus, follower process and calibration file are all fakes.
-
-    Returns (robot, log) where log is the ordered record of what it did.
-    """
+    """(follower, ordered log of what it did), with bus, process and calibration file faked."""
     log: list[tuple] = []
     monkeypatch.setattr(
         follower_module,
@@ -90,10 +87,27 @@ def zeroed(log) -> list[str]:
     return [name for kind, name in log if kind == "zeroed"]
 
 
-def test_calibrating_during_connect_zeroes_every_motor(robot):
+ALL_MOTORS = [f"{i:#x}" for i in range(1, 8)]
+
+
+def connected_without_calibrating(bot, log):
+    bot.connect(calibrate=False)
+    bot._follower_process = types.SimpleNamespace(is_alive=lambda: True, pid=1)
+    log.clear()
+
+
+def test_calibrating_during_connect(robot):
     bot, log = robot
     bot.connect(calibrate=True)
-    assert zeroed(log) == [f"{i:#x}" for i in range(1, 8)]
+    assert zeroed(log) == ALL_MOTORS
+    assert set(bot.calibration) == set(bot.config.motor_can_ids)
+    for name, entry in bot.calibration.items():
+        low, high = bot.config.joint_limits[name]
+        assert (entry.range_min, entry.range_max) == (int(low), int(high))
+        assert entry.homing_offset == 0
+    order = steps(log)
+    assert order.index("bus_close") < order.index("proc_start")
+    assert bot.bus is None and bot.motors == {}
 
 
 def test_calibrating_after_connect_zeroes_every_motor(robot):
@@ -101,34 +115,20 @@ def test_calibrating_after_connect_zeroes_every_motor(robot):
     bus -- and had it got past that, self.motors was empty too, so it would have
     saved a calibration file having zeroed nothing at all."""
     bot, log = robot
-    bot.connect(calibrate=False)
-    bot._follower_process = types.SimpleNamespace(is_alive=lambda: True, pid=1)
-    log.clear()
+    connected_without_calibrating(bot, log)
 
     bot.calibrate()
 
-    assert zeroed(log) == [f"{i:#x}" for i in range(1, 8)]
+    assert zeroed(log) == ALL_MOTORS
     order = steps(log)
     assert order.index("proc_stop") < order.index("bus_open") < order.index("zeroed")
     assert order.index("zeroed") < order.index("bus_close") < order.index("proc_start")
     assert order[-1] == "saved"
 
 
-def test_calibration_covers_every_configured_joint(robot):
-    bot, log = robot
-    bot.connect(calibrate=True)
-    assert set(bot.calibration) == set(bot.config.motor_can_ids)
-    for name, entry in bot.calibration.items():
-        low, high = bot.config.joint_limits[name]
-        assert (entry.range_min, entry.range_max) == (int(low), int(high))
-        assert entry.homing_offset == 0
-
-
 def test_the_direct_connection_is_returned_even_if_calibration_raises(robot):
     bot, log = robot
-    bot.connect(calibrate=False)
-    bot._follower_process = types.SimpleNamespace(is_alive=lambda: True, pid=1)
-    log.clear()
+    connected_without_calibrating(bot, log)
 
     def boom(*_):
         raise KeyboardInterrupt("user gave up at the prompt")
@@ -142,26 +142,14 @@ def test_the_direct_connection_is_returned_even_if_calibration_raises(robot):
     assert steps(log)[-1] == "proc_start", "the follower process must come back"
 
 
-def test_connect_hands_the_device_to_the_follower_process(robot):
-    bot, log = robot
-    bot.connect(calibrate=True)
-    order = steps(log)
-    assert order.index("bus_close") < order.index("proc_start")
-    assert bot.bus is None and bot.motors == {}
-
-
 GRIPPER = follower_module.GRIPPER_MOTOR
 WRIST = follower_module.WRIST_MOTOR
 
 
 @pytest.fixture
 def homing_ramp():
-    """The home trajectory with short legs, plus every goal the follower
-    process would take from it, tick by tick.
-
-    The close keeps enough ticks (0.2s at send_rate_hz) to see the wrist descend
-    gradually rather than in a couple of jumps; the real default is 2s.
-    """
+    """The home trajectory with short legs, and every goal the follower process takes
+    from it. The close keeps 0.2s (real default 2s) so the wrist's descent is visible."""
     config = RebotB601FollowerRobotConfig(
         port="/dev/null", id="test", home_duration_s=0.05, gripper_close_duration_s=0.2,
         home_joint_durations_s={}, wrist_lower_duration_s=0.2,
@@ -173,10 +161,8 @@ def homing_ramp():
     return config, ramp, ticks
 
 
-def leg(ticks, start, end):
-    """One leg's samples, including the boundary ticks that begin and end it --
-    those are the ones that reach the pose the leg was aiming for."""
-    eps = 1e-9
+def leg(ticks, start, end, eps=1e-9):
+    """Includes the boundary ticks: those are the ones that reach the leg's target pose."""
     return [goal for elapsed, goal in ticks if start - eps <= elapsed <= end + eps]
 
 
@@ -250,9 +236,8 @@ def homing_bot(monkeypatch, alive=True):
 
 
 def test_go_home_hands_the_ramp_to_the_follower_process(monkeypatch):
-    """A 100 Hz ramp driven from the caller stalls whenever anything holds that
-    process's GIL for a moment -- the dataset writer flushing a video file between
-    episodes -- freezing the goal mid-travel and then jumping it."""
+    """Driven from the caller, the ramp stalls whenever anything holds its GIL (the
+    dataset writer flushing video between episodes), freezing the goal then jumping it."""
     bot = homing_bot(monkeypatch)
     commands = []
     bot._command_queue = types.SimpleNamespace(
@@ -291,8 +276,7 @@ def test_go_home_gives_up_if_the_follower_process_dies_mid_ramp(monkeypatch):
 
 
 def test_an_intermittent_can_failure_does_not_stop_the_follower():
-    """The dm-serial write that times out once and then works: the arm must keep its
-    goal and keep running, since dying on one costs the whole session."""
+    """Dying on one dm-serial timeout would cost the whole session."""
     errors = follower_module._BusErrors(grace_s=0.5)
     t = 0.0
     for tick in range(400):
@@ -334,33 +318,25 @@ def test_compensation_is_on_by_default_and_matches_the_model():
     trim = np.array([config.gravity_scale.get(n, 1.0) for n in gm.JOINT_NAMES])
     expected = gm.gravity_torque(np.radians(REACHING[:6])) * trim
     np.testing.assert_allclose(torques[:6], expected, atol=1e-9)
-    assert torques[-1] == 0.0, "the gripper is not in the model"
-
-
-def test_the_gripper_is_never_compensated():
-    comp, _ = compensator()
-    for gripper_angle in (-270.0, -120.0, 0.0):
-        assert comp.torques(REACHING[:6] + [gripper_angle])[-1] == 0.0
+    for gripper_angle in (-270.0, -120.0, 0.0, REACHING[-1]):
+        gripper = comp.torques(REACHING[:6] + [gripper_angle])[-1]
+        assert gripper == 0.0, "the gripper is not in the model"
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "overrides, motors",
     [
-        {"gravity_compensation": False},
-        {"control_mode": "pos_vel"},
+        ({"gravity_compensation": False}, MOTORS),
+        ({"control_mode": "pos_vel"}, MOTORS),
+        ({"motor_can_ids": {"a": (1, 17)}}, ["a"]),
     ],
+    ids=["disabled", "pos_vel", "unrecognised_layout"],
 )
-def test_compensation_yields_zeros_when_it_cannot_apply(overrides):
-    comp, _ = compensator(**overrides)
+def test_compensation_yields_zeros_when_it_cannot_apply(overrides, motors):
+    config = RebotB601FollowerRobotConfig(port="/dev/null", id="t", **overrides)
+    comp = follower_module._GravityCompensator(config, motors)
     assert not comp.enabled
-    assert not any(comp.torques(REACHING))
-
-
-def test_an_unrecognised_motor_layout_disables_rather_than_crashes():
-    config = RebotB601FollowerRobotConfig(port="/dev/null", id="t", motor_can_ids={"a": (1, 17)})
-    comp = follower_module._GravityCompensator(config, ["a"])
-    assert not comp.enabled
-    assert not any(comp.torques([0.0]))
+    assert not any(comp.torques(REACHING[: len(motors)]))
 
 
 def test_the_trim_knobs_reach_the_torque():
@@ -411,9 +387,9 @@ def test_gravity_torques_reports_what_the_follower_is_applying(monkeypatch):
 def test_the_smoother_settles_within_the_gripper_hold():
     """The hold is only worth having if the smoothing filter can converge inside
     it. Worst case is a full-travel step, which the real close ramp never is."""
-    tau = RebotB601FollowerRobotConfig(port="/dev/null", id="t").smoothing_time_constant_s
-    dt = 1.0 / RebotB601FollowerRobotConfig(port="/dev/null", id="t").send_rate_hz
-    axis = follower_module._SCurveAxis(tau_s=tau)
+    config = RebotB601FollowerRobotConfig(port="/dev/null", id="t")
+    dt = 1.0 / config.send_rate_hz
+    axis = follower_module._SCurveAxis(tau_s=config.smoothing_time_constant_s)
     travel = 270.0
     axis.step(-travel, dt)
     for _ in range(200):

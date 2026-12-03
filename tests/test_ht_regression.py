@@ -10,13 +10,12 @@ from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.generic_vit_predictor import scale_token_name
-from thesis.algorithms.losses import HTLoss
+from thesis.algorithms.losses import HTLoss, PredictionLoss
 
 from test_generic_vit_predictor import ENCODER, PROJ, ROPE
 
 
 def policy_cfg(scale="token", query="learned", action_type="mse", losses=None):
-    """Video context in, a 4-step 2-d action chunk out."""
     action = {"from": "action", "type": action_type, "dim": 2, "index": "0..3",
               "fps": 1.0, "token_in": {"type": "mlp", "mlp_dim": 32},
               "token_out": {"type": "mlp", "mlp_dim": 16}}
@@ -160,8 +159,7 @@ def test_scale_heads_train_and_predict(scale, query):
 
 
 def test_scale_token_is_a_pure_reader():
-    """No token attends the readout token, so the mean is bit-identical without it --
-    which is what lets inference drop it."""
+    """No token attends the readout token, which is what lets inference drop it."""
     algo = build_algorithm(policy_cfg(scale="token"))
     algo.eval()
     trunk = algo.predictor
@@ -182,8 +180,7 @@ def test_scale_token_is_a_pure_reader():
 
 
 def test_zeros_readout_loads_a_flow_checkpoint():
-    """`query: zeros` is the flow network read at t = 0 with zero actions, so every flow
-    weight has a home and the only new weights are the scale head's."""
+    """`query: zeros` is the flow network read at t = 0 with zero actions."""
     flow = build_algorithm(policy_cfg(action_type="flow"))
     ht = build_algorithm(policy_cfg(scale="token", query="zeros"))
     missing, unexpected = ht.load_state_dict(flow.state_dict(), strict=False)
@@ -196,19 +193,13 @@ def test_zeros_readout_loads_a_flow_checkpoint():
     assert torch.allclose(ht.predict(make_batch())["action"], v["action"], atol=1e-6)
 
 
-def test_ht_without_scale_head_is_refused():
+def test_invalid_ht_configs_are_refused():
     with pytest.raises(ValueError, match="scale"):
         build_algorithm(policy_cfg(scale=None))
-
-
-def test_scale_only_on_mse_streams():
     cfg = policy_cfg(action_type="flow")
     cfg.predict.action.scale = "token"
     with pytest.raises(AssertionError, match="mse"):
         build_algorithm(cfg)
-
-
-def test_zeros_readout_refuses_flow_neighbours():
     cfg = policy_cfg(scale="token", query="zeros")
     cfg.predict.other = {"from": "action", "role": "aux", "type": "flow", "dim": 2,
                          "index": "0..3", "fps": 1.0}
@@ -224,10 +215,7 @@ def test_inverse_softplus_is_exact():
 
 
 def test_dim_mask_drops_padded_coordinates():
-    """A zero-padded action width counts in no loss: masked MSE is the mean over the real
-    coordinates, and HT's d is their count, as the authors' `mask`."""
-    from thesis.algorithms.losses import PredictionLoss
-
+    """Masked MSE is the mean over the real coordinates; HT's d is their count."""
     torch.manual_seed(6)
     pred, target = torch.randn(3, 4, 5), torch.randn(3, 4, 5)
     dims = torch.tensor([[1, 1, 0, 0, 0], [1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
@@ -243,7 +231,6 @@ def test_dim_mask_drops_padded_coordinates():
     assert torch.allclose(PredictionLoss(["a"], 1.0)({**ctx, "target": {"a": padded}}), mse)
 
     raw = torch.randn(3, 1)
-    ht = HTLoss("a", 1.0, scale_bias=0.2)(
-        {**ctx, "scale": {"a": raw}})
+    ht = HTLoss("a", 1.0, scale_bias=0.2)({**ctx, "scale": {"a": raw}})
     ref = reference_ht(pred, target, raw, None, 0.2, mask=w)
     assert torch.allclose(ht, ref, atol=1e-6)

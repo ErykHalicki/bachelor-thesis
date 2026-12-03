@@ -1,6 +1,5 @@
-"""Per-stream `attends:` visibility and the SelfWAM clean-action-conditioning pattern:
-futures read a clean copy of the executed chunk, the action stream provably cannot --
-directly or through any multi-layer path."""
+"""Per-stream `attends:` visibility and SelfWAM clean-action conditioning: futures read a
+clean copy of the executed chunk, the action stream provably cannot, by any path."""
 
 import pytest
 import torch
@@ -14,8 +13,6 @@ from test_generic_vit_predictor import ENCODER, PROJ, ROPE, randomize
 
 
 def selfwam_cfg():
-    """Minimal SelfWAM shape: video context + clean action copy conditioning; flow
-    action chunk + flow future-video latent, asymmetric visibility."""
     return OmegaConf.create({
         "name": "generic_vit_predictor",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4,
@@ -70,13 +67,11 @@ def test_mask_matches_declared_visibility():
     assert sees("action_chunk", "video_context")
     assert not sees("video_context", "action_clean")
     assert not sees("video_context", "future_video")
-    # a stream always attends itself
     assert sees("action_chunk", "action_chunk") and sees("action_clean", "action_clean")
 
 
 def test_no_path_rejects_transitive_leak():
-    """Context reading the clean copy reopens the two-hop route clean -> context ->
-    policy; the build must refuse, not silently train a leaky policy."""
+    """Context reading the clean copy reopens the route clean -> context -> policy."""
     cfg = selfwam_cfg()
     cfg.conditioning.video_context.attends = ["video_context", "action_clean"]
     with pytest.raises(ValueError, match="no_path violated"):
@@ -84,8 +79,7 @@ def test_no_path_rejects_transitive_leak():
 
 
 def test_action_stream_is_blind_to_the_clean_copy():
-    """Empirical leak test, independent of how the mask was built: change the clean
-    chunk's tokens, the action stream's velocity must not move; the future stream must."""
+    """Empirical leak test, independent of how the mask was built."""
     algo = build_algorithm(selfwam_cfg())
     trunk = algo.predictor
     randomize(trunk)  # heads are zero-init, which would make both checks pass vacuously
@@ -113,7 +107,7 @@ def test_selfwam_trains_and_integrates():
     assert pred["future_video"].shape == (2, 1, 32)
 
 
-def test_attends_rejects_unknown_stream_and_non_token_streams():
+def test_attends_and_no_path_reject_unknown_or_non_token_streams():
     cfg = selfwam_cfg()
     cfg.predict.future_video.attends = ["video_context", "nonexistent"]
     with pytest.raises(ValueError, match="not a token stream"):
@@ -122,6 +116,10 @@ def test_attends_rejects_unknown_stream_and_non_token_streams():
     cfg.conditioning.action_cond = {"from": "action", "via": "cond", "dim": 2,
                                     "index": "-2..0", "attends": ["video_context"]}
     with pytest.raises(AssertionError, match="not a token stream"):
+        build_algorithm(cfg)
+    cfg = selfwam_cfg()
+    cfg.model.attention.no_path = [["action_clean", "typo_stream"]]
+    with pytest.raises(ValueError, match="unknown stream 'typo_stream'"):
         build_algorithm(cfg)
 
 
@@ -149,28 +147,22 @@ def test_no_path_walks_arbitrarily_deep_chains():
                              [["s0", "s4"]])
 
 
-def test_no_path_rejects_unknown_stream_names():
-    cfg = selfwam_cfg()
-    cfg.model.attention.no_path = [["action_clean", "typo_stream"]]
-    with pytest.raises(ValueError, match="unknown stream 'typo_stream'"):
-        build_algorithm(cfg)
-
-
-def test_policy_only_predict_needs_no_clean_action_rows():
-    """streams=['action_chunk'] must not touch the future action rows at all: feed NaN
-    there and demand a finite, bit-identical action vs the full pass (same x0)."""
+def _full_pass():
     algo = build_algorithm(selfwam_cfg())
     randomize(algo.predictor)
     obs = make_batch()
     x0 = {"action_chunk": torch.randn(2, 4, 2), "future_video": torch.randn(2, 1, 32)}
-
     clean, sources, cond, _ = algo._condition(obs)
     full = algo.predictor.rollout(clean, sources, cond=cond, num_steps=2, x0=dict(x0))
+    return algo, obs, x0, (clean, sources, cond), full
 
+
+def test_policy_only_predict_needs_no_clean_action_rows():
+    """streams=['action_chunk'] must not touch the future action rows: NaN there must still
+    give a finite action bit-identical to the full pass (same x0)."""
+    algo, obs, x0, _, full = _full_pass()
     poisoned = {k: v.clone() for k, v in obs.items()}
-    poisoned["action"] = poisoned["action"].clone()
     poisoned["action"][:] = float("nan")  # rows 0..3 are exactly the clean-copy window
-    # predict() draws x0 internally; go through the trunk with pinned x0 for bit-equality
     algo.predict(poisoned, streams=["action_chunk"])  # the public path must also run on NaN rows
     needed = algo.predictor.required_streams(["action_chunk"])
     clean_p, sources_p, cond_p, _ = algo._condition(poisoned, token_streams=set(needed))
@@ -183,12 +175,7 @@ def test_policy_only_predict_needs_no_clean_action_rows():
 
 
 def test_futures_only_integration_matches_full_pass():
-    algo = build_algorithm(selfwam_cfg())
-    randomize(algo.predictor)
-    obs = make_batch()
-    x0 = {"action_chunk": torch.randn(2, 4, 2), "future_video": torch.randn(2, 1, 32)}
-    clean, sources, cond, _ = algo._condition(obs)
-    full = algo.predictor.rollout(clean, sources, cond=cond, num_steps=2, x0=dict(x0))
+    algo, _, x0, (clean, sources, cond), full = _full_pass()
     needed = algo.predictor.required_streams(["future_video"])
     assert "action_clean" in needed  # candidate actions ride in through the clean slot
     clean_s = {k: v for k, v in clean.items() if k in needed}
@@ -221,10 +208,8 @@ def test_inference_streams_config_default():
 
 
 def test_no_float64_buffers_anywhere():
-    """MPS cannot hold float64: serve.py moves the model with .to(device), which
-    converts every buffer -- a float64 buffer breaks Mac serving (regression:
-    time_start/time_end, 2026-08-29). The flex-only block_start/block_end buffers are
-    exempt because the flex backend never resolves on MPS."""
+    """MPS cannot hold float64, so one breaks Mac serving (regression: time_start/time_end,
+    2026-08-29). Flex-only block_start/block_end are exempt: flex never resolves on MPS."""
     algo = build_algorithm(selfwam_cfg())
     bad = [n for n, b in algo.named_buffers()
            if b.dtype == torch.float64 and not n.endswith(("block_start", "block_end"))]
@@ -232,9 +217,7 @@ def test_no_float64_buffers_anywhere():
 
 
 def test_short_clean_window_fails_loudly_not_with_shape_error():
-    """A serve-time batch has no future action rows; a full-stream predict must then
-    fail with the named stream and remedy, not a downstream SDPA shape mismatch
-    (regression: 83-vs-119 mask error on the Mac server, 2026-08-29)."""
+    """Regression: 83-vs-119 SDPA mask error on the Mac server, 2026-08-29."""
     algo = build_algorithm(selfwam_cfg())
     obs = make_batch()
     obs["action"] = obs["action"][:, :2]  # history-ish only; clean window rows missing
@@ -243,8 +226,6 @@ def test_short_clean_window_fails_loudly_not_with_shape_error():
 
 
 def test_serve_model_overrides_merge_and_scope():
-    from omegaconf import OmegaConf
-
     from thesis.scripts.serve import merge_model_overrides
 
     stored = OmegaConf.create({"algorithm": {"name": "x", "num_flow_steps": 4},
@@ -269,7 +250,6 @@ def mse_cfg():
 
 
 def test_mse_stream_trains_and_predicts():
-    """`type: mse`: learned query tokens in, absolute regression out, no noise."""
     algo = build_algorithm(mse_cfg())
     out = algo.loss(make_batch())
     assert "loss/future_video" in out
@@ -278,10 +258,7 @@ def test_mse_stream_trains_and_predicts():
     pred = algo.predict(make_batch())
     assert pred["future_video"].shape == (2, 1, 32)
     assert pred["action_chunk"].shape == (2, 4, 2)
-    # deterministic: no noise anywhere in the mse path
-    a = algo.predict(make_batch())["future_video"]
-    b = algo.predict(make_batch())["future_video"]
-    assert torch.equal(a, b)
+    assert torch.equal(pred["future_video"], algo.predict(make_batch())["future_video"])
 
 
 def test_mse_stream_respects_policy_only_subset():

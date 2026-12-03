@@ -1,10 +1,5 @@
-"""The lerobot-policy wrapper, exercised against a stub policy.
-
-The translation between this repo's windowed batch and the batch a lerobot policy expects
-is the whole wrapper, and getting it wrong is a shape error several frames inside lerobot
-rather than a message. These pin it down without building a real policy or touching a
-dataset.
-"""
+"""The lerobot-policy wrapper against a stub policy. The batch translation is the whole
+wrapper, and getting it wrong is a shape error several frames inside lerobot."""
 
 import pytest
 import torch
@@ -25,8 +20,6 @@ class StubConfig:
 
 
 class StubPolicy(torch.nn.Module):
-    """Records the batch it was handed, so a test can assert on the translation."""
-
     def __init__(self, config, chunk=4, action_dim=7):
         super().__init__()
         self.config = config
@@ -79,37 +72,25 @@ def batch(steps=1, size=2):
     }
 
 
-def test_single_step_windows_lose_their_time_axis(monkeypatch):
+@pytest.mark.parametrize("steps,index,lead", [(1, "0", (2,)), (2, "-1..0", (2, 2))])
+def test_only_single_step_windows_lose_their_time_axis(monkeypatch, steps, index, lead):
     """lerobot's own dataloader hands a policy an unwindowed observation when it asked
     for one step, and its policies are written against that shape."""
-    model, policy = build(monkeypatch)
-    model.loss(batch(steps=1))
-    assert policy.seen[STATE].shape == (2, 8)
-    assert policy.seen[IMAGE].shape == (2, 3, 4, 4)
+    model, policy = build(monkeypatch, n_obs_steps=steps, index=index)
+    model.loss(batch(steps=steps))
+    assert policy.seen[STATE].shape == (*lead, 8)
+    assert policy.seen[IMAGE].shape == (*lead, 3, 4, 4)
 
 
-def test_multi_step_windows_keep_their_time_axis(monkeypatch):
-    model, policy = build(monkeypatch, n_obs_steps=2, index="-1..0")
-    model.loss(batch(steps=2))
-    assert policy.seen[STATE].shape == (2, 2, 8)
-    assert policy.seen[IMAGE].shape == (2, 2, 3, 4, 4)
-
-
-def test_images_arrive_as_float_in_0_1(monkeypatch):
-    """The dataset and the rollout driver both serve uint8; lerobot policies normalize
-    from [0, 1] floats, and feeding them 0-255 is a silent 255x input scale."""
+def test_loss_batch_has_unit_images_and_an_all_false_pad_mask(monkeypatch):
+    """lerobot policies normalize from [0, 1] floats, so uint8 would be a silent 255x
+    input scale. ACT reads `action_is_pad` unconditionally; `drop_boundary` means no chunk
+    here is ever padded, but the mask has to be present."""
     model, policy = build(monkeypatch)
     model.loss(batch())
     image = policy.seen[IMAGE]
     assert image.dtype == torch.float32
     assert float(image.max()) == pytest.approx(1.0)
-
-
-def test_actions_carry_an_all_false_pad_mask(monkeypatch):
-    """ACT's VAE encoder reads `action_is_pad` unconditionally. `drop_boundary` means no
-    chunk here is ever padded, so the mask is all false -- but it has to be present."""
-    model, policy = build(monkeypatch)
-    model.loss(batch())
     mask = policy.seen["action_is_pad"]
     assert mask.shape == (2, 4) and mask.dtype == torch.bool
     assert not mask.any()
@@ -131,17 +112,11 @@ def test_loss_reports_the_scalar_and_its_components(monkeypatch):
 
 
 def test_predict_returns_the_action_stream_the_driver_executes(monkeypatch):
-    model, _ = build(monkeypatch)
+    model, policy = build(monkeypatch)
     out = model.predict({k: v for k, v in batch().items() if k != "action"})
     assert set(out) == {"action"}
     assert out["action"].shape == (2, 4, 7)
-
-
-def test_predict_is_given_no_action_field(monkeypatch):
-    """A rollout has no future actions to hand over; leaking the training batch's would
-    make an eval score a model that saw its own answer."""
-    model, policy = build(monkeypatch)
-    model.predict({k: v for k, v in batch().items() if k != "action"})
+    # leaking a training batch's actions would score a model that saw its own answer
     assert "action" not in policy.seen
 
 
@@ -153,12 +128,7 @@ def test_driver_facing_attributes_come_from_the_spec(monkeypatch):
     assert model.execute_len == 2
     assert model.obs_len == 2
     assert model.field_offsets == {STATE: [-1, 0], IMAGE: [-1, 0]}
-
-
-def test_normalization_is_left_to_the_policy(monkeypatch):
-    """The policy carries Normalize layers built from the dataset's statistics. Stats
-    here would normalize a second time, in the dataset wrapper and the rollout driver."""
-    model, _ = build(monkeypatch)
+    # the policy carries its own Normalize layers; stats here would normalize twice
     assert model.norm_stats is None
     assert model.norm_method is None
 
@@ -171,24 +141,16 @@ def test_optim_params_are_the_policys_own_groups(monkeypatch):
     assert isinstance(groups, list) and groups[0]["lr"] == 0.5
 
 
-def test_a_missing_input_is_caught_at_build_time(monkeypatch):
-    with pytest.raises(ValueError, match="which no `conditioning:` entry provides"):
-        build(monkeypatch, inputs=(STATE, IMAGE, "observation.images.image2"))
-
-
-def test_an_unread_input_is_caught_at_build_time(monkeypatch):
-    with pytest.raises(ValueError, match="does not read"):
-        build(monkeypatch, inputs=(STATE,))
-
-
-def test_a_window_the_policy_cannot_take_is_caught_at_build_time(monkeypatch):
-    with pytest.raises(ValueError, match="n_obs_steps"):
-        build(monkeypatch, n_obs_steps=1, index="-1..0")
-
-
-def test_execute_len_must_fit_the_chunk(monkeypatch):
-    with pytest.raises(ValueError, match="outside the"):
-        build(monkeypatch, chunk="0..0")
+@pytest.mark.parametrize("kwargs,match", [
+    ({"inputs": (STATE, IMAGE, "observation.images.image2")},
+     "which no `conditioning:` entry provides"),
+    ({"inputs": (STATE,)}, "does not read"),
+    ({"n_obs_steps": 1, "index": "-1..0"}, "n_obs_steps"),
+    ({"chunk": "0..0"}, "outside the"),
+], ids=["missing_input", "unread_input", "window_too_long", "execute_len_past_chunk"])
+def test_a_bad_spec_is_caught_at_build_time(monkeypatch, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        build(monkeypatch, **kwargs)
 
 
 class FakeTokenizer:
@@ -209,7 +171,7 @@ def _lang_build(monkeypatch, state_in_prompt):
     lang = {"tokenizer": tok, "padding": "max_length", "max_length": 8,
             "state_in_prompt": state_in_prompt}
     monkeypatch.setattr(LeRobotPolicy, "_build_language", lambda self: lang)
-    model, policy = build(monkeypatch)
+    model, _ = build(monkeypatch)
     return model, tok
 
 
@@ -225,7 +187,7 @@ def test_smolvla_language_gets_newline_and_tokens(monkeypatch):
     assert out[OBS_LANGUAGE_ATTENTION_MASK].dtype == torch.bool
 
 
-def test_pi05_prompt_discretizes_the_normalized_state(monkeypatch):
+def test_pi05_prompt_discretizes_the_normalized_state():
     from thesis.algorithms.lerobot_policy import pi05_prompts
 
     state = torch.tensor([[-1.0, 0.0, 1.0]])

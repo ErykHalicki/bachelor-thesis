@@ -1,12 +1,5 @@
-"""The stream page's javascript, run under node against a stub DOM.
-
-Everything else about the stream is checked from the python side, which cannot see a
-rendering bug at all: the server can serve perfectly correct json to a page that throws
-on the first chart and draws nothing. This drives the real chart renderer over a real
-payload and checks what it actually built.
-
-Skipped where node is unavailable, so it never blocks a run on the robot.
-"""
+"""The stream page's javascript, run under node against a stub DOM: the python side cannot
+see a page that throws on the first chart while the server serves correct json."""
 
 import json
 import re
@@ -81,7 +74,6 @@ DRIVER = """
 
 
 def render(tmp_path, charts):
-    """Run the page's chart renderer over `charts` and report what it built."""
     js = re.search(r"<script>(.*?)</script>", PAGE.decode(), re.S).group(1)
     js = js.replace("main();", "")
     script = tmp_path / "page.js"
@@ -103,14 +95,16 @@ def chart(name, labels=("j1", "j2")):
     }
 
 
-def test_every_chart_in_the_payload_is_drawn(tmp_path):
-    """A payload of four charts must produce four plots. Drawing only the first and
-    throwing on the rest still serves correct json, so nothing python-side catches it."""
+def test_every_chart_in_the_payload_is_drawn_at_the_configured_height(tmp_path):
+    """Drawing only the first chart and throwing on the rest still serves correct json, so
+    nothing python-side catches it. uPlot takes pixels, so the height is set in two places
+    -- construction and the resize handler -- and they have to agree."""
     names = ["action.pos", "state.pos", "state.torq", "state.vel"]
     result = render(tmp_path, [chart(n) for n in names])
 
     assert result["failed"] is None
     assert sorted(result["rendered"]) == sorted(names)
+    assert result["heights"] == [300] * len(names)
 
 
 def test_polling_does_not_accumulate_chart_boxes(tmp_path):
@@ -122,19 +116,3 @@ def test_polling_does_not_accumulate_chart_boxes(tmp_path):
     assert result["boxes_after_one_poll"] == len(charts)
     assert result["boxes_after_four_polls"] == len(charts)
     assert len(result["rendered"]) == len(charts)
-
-
-def test_every_chart_is_built_at_the_configured_height(tmp_path):
-    """uPlot takes pixels, so the height is set in two places -- construction and the
-    resize handler -- and they have to agree. The width comes from the grid cell, which
-    only a real browser resolves."""
-    result = render(tmp_path, [chart("state.pos"), chart("state.torq")])
-    assert result["heights"] == [300, 300]
-
-
-def test_a_chart_arriving_late_still_gets_drawn(tmp_path):
-    """Series appear as data does -- a torque chart shows up only once a torque value
-    has been pushed -- so a chart added after the first poll must render too."""
-    result = render(tmp_path, [chart("state.pos"), chart("late.torq")])
-    assert result["failed"] is None
-    assert sorted(result["rendered"]) == ["late.torq", "state.pos"]

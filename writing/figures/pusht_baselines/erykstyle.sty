@@ -1,0 +1,229 @@
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{erykstyle}[2026/11/23 Eryk's pgfplots figure style]
+
+\RequirePackage{xcolor}
+\RequirePackage{pgfplots}
+\RequirePackage{pgfplotstable}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{fillbetween}
+\usepgfplotslibrary{groupplots}
+\usetikzlibrary{calc, fit, positioning, arrows.meta, shapes.multipart}
+
+\definecolor{eryklavender}{HTML}{E2DFFE}
+\definecolor{erykpink}{HTML}{DC98AC}
+\definecolor{erykgreen}{HTML}{6B855A}
+\definecolor{erykgrid}{HTML}{D8D8D8}
+
+\newcommand\erykfont{\fontfamily{RobotoMono-TLF}\selectfont}
+
+\pgfkeys{
+  /eryk/.is family, /eryk,
+  x/.initial=x, mean/.initial=mean, std/.initial=std,
+  nbars/.initial=4,
+  bar width/.initial=0.17,
+  bar gap/.initial=0.03,
+  single bar width/.initial=0.6,
+  shadow/.initial=1.2pt,
+}
+\newcommand\erykset[1]{\pgfkeys{/eryk,#1}}
+\newcommand\erykpanellegend[2]{%
+  \node[anchor=south] at ($(group c1r1.north)!0.5!(group c#1r1.north)+(0,4pt)$) {\pgfplotslegendfromname{#2}};%
+}
+
+\pgfplotsset{
+  eryk nbars/.code={\pgfkeyssetvalue{/eryk/nbars}{#1}},
+  eryk groups/.code={%
+    \pgfmathtruncatemacro\eryk@glast{#1-1}%
+    \pgfmathsetmacro\eryk@gmax{#1-0.5}%
+    \pgfplotsset{xtick={0,...,\eryk@glast}, xmin=-0.5, xmax=\eryk@gmax, enlarge x limits=false}%
+  },
+  eryk band/.style={draw=none, mark=none, fill opacity=0.3},
+  eryk shadow/.style={fill=black, draw=black, xshift=\pgfkeysvalueof{/eryk/shadow}, yshift=-\pgfkeysvalueof{/eryk/shadow}},
+  eryk errbars/.style={
+    error bars/.cd, y dir=both, y explicit,
+    error bar style={black, line width=0.6pt},
+    error mark options={black, line width=0.6pt, rotate=90, mark size=#1},
+  },
+  eryk errbars/.default=2pt,
+  eryk percent/.style={
+    yticklabel={\pgfmathprintnumber[assume math mode=true]{\tick}\%},
+  },
+  eryk/.style={
+    font=\erykfont,
+    tick label style={font=\erykfont\footnotesize},
+    label style={font=\erykfont\small},
+    every axis title/.append style={font=\erykfont\small},
+    xticklabel={\pgfmathprintnumber[assume math mode=true]{\tick}},
+    yticklabel={\pgfmathprintnumber[assume math mode=true]{\tick}},
+    scaled ticks=false,
+    legend cell align=left,
+    legend style={font=\erykfont\footnotesize, draw=erykgrid, fill=white, inner sep=2pt, row sep=-1pt},
+    grid style={erykgrid, line width=0.5pt},
+    every axis plot/.append style={line join=round},
+  },
+  eryk bars/.style={
+    eryk,
+    width=0.9\linewidth, height=0.45\linewidth,
+    ymin=0, ymax=100, ytick distance=20, eryk percent,
+    axis line style={draw=none},
+    major tick length=0pt,
+    ymajorgrids,
+    xticklabel style={align=center},
+    clip=false,
+    area legend,
+    legend style={at={(0.5,1.03)}, anchor=south, /tikz/every even column/.append style={column sep=6pt}},
+    legend columns=-1,
+  },
+  eryk lines/.style={
+    eryk,
+    width=0.9\linewidth, height=0.65\linewidth,
+    axis line style={line width=0.6pt},
+    tick style={black, line width=0.6pt},
+    tick align=outside, major tick length=2.5pt,
+    xtick pos=bottom, ytick pos=left,
+    ymajorgrids,
+    legend style={at={(0.5,1.03)}, anchor=south, /tikz/every even column/.append style={column sep=6pt}},
+    legend columns=-1,
+  },
+  eryk panels/.code={%
+    \pgfplotsset{eryk lines, scale only axis}%
+    \pgfqkeys{/pgfplots/group}{group name=group, group size=#1 by 1, horizontal sep=1.8cm}%
+  },
+  eryk line/.style={
+    color=#1, line width=0.9pt, mark=*, mark size=2.1pt,
+    mark options={solid, fill=#1, draw=black, line width=0.4pt},
+  },
+  eryk line/.default=erykgreen,
+}
+
+\newcounter{eryk@band}
+\newcommand\erykcurve[3][]{%
+  \stepcounter{eryk@band}%
+  \edef\eryk@x{\pgfkeysvalueof{/eryk/x}}%
+  \edef\eryk@m{\pgfkeysvalueof{/eryk/mean}}%
+  \edef\eryk@s{\pgfkeysvalueof{/eryk/std}}%
+  \edef\eryk@cmd{%
+    \noexpand\addplot[forget plot, draw=none, mark=none, name path=erykbandup\arabic{eryk@band}]
+      table[col sep=comma, x=\eryk@x, y expr=\noexpand\thisrow{\eryk@m}+\noexpand\thisrow{\eryk@s}]{#2};
+    \noexpand\addplot[forget plot, draw=none, mark=none, name path=erykbandlo\arabic{eryk@band}]
+      table[col sep=comma, x=\eryk@x, y expr=\noexpand\thisrow{\eryk@m}-\noexpand\thisrow{\eryk@s}]{#2};
+    \noexpand\addplot[forget plot, #1, eryk band]
+      fill between[of=erykbandup\arabic{eryk@band} and erykbandlo\arabic{eryk@band}];
+    \noexpand\addplot[#1] table[col sep=comma, x=\eryk@x, y=\eryk@m]{#2};
+  }%
+  \eryk@cmd
+  \ifx\relax#3\relax\else\addlegendentry{#3}\fi
+}
+
+\newcommand\erykerrcurve[3][]{%
+  \edef\eryk@x{\pgfkeysvalueof{/eryk/x}}%
+  \edef\eryk@m{\pgfkeysvalueof{/eryk/mean}}%
+  \edef\eryk@s{\pgfkeysvalueof{/eryk/std}}%
+  \edef\eryk@cmd{%
+    \noexpand\addplot[#1, eryk errbars=1.5pt]
+      table[col sep=comma, x=\eryk@x, y=\eryk@m, y error=\eryk@s]{#2};
+  }%
+  \eryk@cmd
+  \ifx\relax#3\relax\else\addlegendentry{#3}\fi
+}
+
+\newcounter{eryk@bar}
+\pgfplotsset{execute at begin axis={\setcounter{eryk@bar}{0}}}
+\newcommand\erykbar[4]{%
+  \pgfmathsetmacro\eryk@shift{(\value{eryk@bar}-(\pgfkeysvalueof{/eryk/nbars}-1)/2)*(\pgfkeysvalueof{/eryk/bar width}+\pgfkeysvalueof{/eryk/bar gap})}%
+  \edef\eryk@w{\pgfkeysvalueof{/eryk/bar width}}%
+  \edef\eryk@cmd{%
+    \noexpand\addplot[ybar, forget plot, eryk shadow, bar width=\eryk@w, bar shift=0]
+      table[col sep=comma, x expr=\noexpand\coordindex+\eryk@shift, y=#2]{#1};
+    \noexpand\addplot[ybar, fill=#3, draw=black, line width=0.5pt, bar width=\eryk@w, bar shift=0]
+      table[col sep=comma, x expr=\noexpand\coordindex+\eryk@shift, y=#2]{#1};
+    \noexpand\addplot[forget plot, draw=none, mark=none, eryk errbars]
+      table[col sep=comma, x expr=\noexpand\coordindex+\eryk@shift, y=#2, y error plus=#2_plus, y error minus=#2_minus]{#1};
+  }%
+  \eryk@cmd
+  \addlegendentry{#4}%
+  \stepcounter{eryk@bar}%
+}
+
+\newcommand\eryk@storelist[2]{%
+  \foreach \eryk@item [count=\eryk@k from 0] in {#2}{%
+    \expandafter\global\expandafter\let\csname eryk@#1@\eryk@k\endcsname\eryk@item
+  }%
+}
+
+\newcommand\erykbarseach[3][]{%
+  \eryk@storelist{note}{#1}%
+  \eryk@storelist{col}{#3}%
+  \pgfplotstableread[col sep=comma]{#2}\eryk@tab
+  \pgfplotstablegetrowsof{\eryk@tab}%
+  \pgfmathtruncatemacro\eryk@last{\pgfplotsretval-1}%
+  \edef\eryk@w{\pgfkeysvalueof{/eryk/single bar width}}%
+  \pgfplotsforeachungrouped \eryk@i in {0,...,\eryk@last}{%
+    \pgfplotstablegetelem{\eryk@i}{mean}\of\eryk@tab \let\eryk@m\pgfplotsretval
+    \pgfplotstablegetelem{\eryk@i}{plus}\of\eryk@tab \let\eryk@p\pgfplotsretval
+    \pgfplotstablegetelem{\eryk@i}{minus}\of\eryk@tab \let\eryk@n\pgfplotsretval
+    \pgfmathsetmacro\eryk@top{\eryk@m+\eryk@p}%
+    \edef\eryk@cmd{%
+      \noexpand\addplot[ybar, forget plot, eryk shadow, bar width=\eryk@w, bar shift=0pt]
+        coordinates {(\eryk@i,\eryk@m)};
+      \noexpand\addplot[ybar, forget plot, fill=\csname eryk@col@\eryk@i\endcsname, draw=black, line width=0.5pt, bar width=\eryk@w, bar shift=0pt]
+        coordinates {(\eryk@i,\eryk@m)};
+      \noexpand\addplot[forget plot, draw=none, mark=none, eryk errbars=4pt]
+        coordinates {(\eryk@i,\eryk@m) += (0,\eryk@p) -= (0,\eryk@n)};
+      \noexpand\node[above, font=\noexpand\erykfont\noexpand\scriptsize, inner sep=2pt] at (axis cs:\eryk@i,\eryk@top)
+        {\unexpanded\expandafter\expandafter\expandafter{\csname eryk@note@\eryk@i\endcsname}};
+    }%
+    \eryk@cmd
+  }%
+}
+
+% Diagrams: architecture and data flow diagrams in the same look as the plots.
+\tikzset{
+  eryk diagram/.style={font=\erykfont\small, >={Latex[length=1.8mm, width=1.4mm]}, node distance=1cm and 1.4cm},
+  eryk box/.style={
+    draw=black, line width=0.6pt, rounded corners=2.5pt, align=center, inner sep=5pt,
+    text width=#1, minimum height=1.1cm,
+    preaction={fill=black, transform canvas={xshift=\pgfkeysvalueof{/eryk/shadow}, yshift=-\pgfkeysvalueof{/eryk/shadow}}},
+  },
+  eryk box/.default=2.6cm,
+  eryk component/.style={eryk box=#1, fill=erykgreen!50},
+  eryk component/.default=2.6cm,
+  eryk external/.style={eryk box=#1, fill=white},
+  eryk external/.default=2.6cm,
+  eryk entity/.style={eryk box=#1, fill=erykgreen, text=white, rounded corners=0pt},
+  eryk entity/.default=2.2cm,
+  eryk process/.style={
+    eryk box=#1, fill=erykgreen!50, rectangle split, rectangle split parts=2,
+    rectangle split part align=center, minimum height=0pt,
+  },
+  eryk process/.default=2.6cm,
+  eryk flow/.style={->, line width=0.6pt, rounded corners=2pt},
+  eryk label/.style={fill=white, font=\erykfont\scriptsize, inner sep=1.5pt, align=center},
+}
+
+% \erykprocess[options]{name}{number}{text}: a DFD process, its number in a strip on top.
+\newcommand\erykprocess[4][]{%
+  \node[eryk process, #1] (#2) {\footnotesize#3\nodepart{two}\rule{0pt}{2.2ex}#4};%
+}
+
+% \erykstore[options]{name}{id}{text}: a Gane-Sarson data store, open on the right; an empty id leaves out the id cell.
+\newcommand\erykstore[4][]{%
+  \ifx\relax#3\relax
+    \node[fill=erykpink!50, minimum height=0.8cm, inner sep=5pt, align=center, #1] (#2) {#4};%
+  \else
+    \node[fill=erykpink!50, minimum height=0.8cm, inner sep=5pt, rectangle split, rectangle split horizontal,
+          rectangle split parts=2, #1] (#2) {#3\nodepart{two}#4};%
+    \draw[line width=0.6pt] (#2.one split north) -- (#2.one split south);%
+  \fi
+  \draw[line width=0.6pt] (#2.north east) -- (#2.north west) -- (#2.south west) -- (#2.south east);%
+}
+
+% \eryklayer[label width]{name}{label}{(a)(b)...}: an architecture layer around the given nodes, its label in a left column.
+\newcommand\eryklayer[4][2.6cm]{%
+  \node[fit=#4, inner sep=7pt] (#2-inner) {};%
+  \node[fit={(#2-inner) ($(#2-inner.west)-(#1,0)$)}, inner sep=0pt, draw, line width=0.6pt, rounded corners=3pt] (#2) {};%
+  \draw[line width=0.6pt] (#2-inner.north west) -- (#2-inner.south west);%
+  \node[align=center] (#2-label) at ($(#2.west)!0.5!(#2-inner.west)$) {#3};%
+}
+
+\endinput

@@ -16,30 +16,23 @@ def test_resolve_chains_orders_root_first():
     assert chains == {"a": ["a"], "b": ["a", "b"], "c": ["a", "b", "c"]}
 
 
-def test_resolve_chains_rejects_cycles():
-    with pytest.raises(ValueError, match="no raw input"):
-        resolve_chains({"a": {"input": "b"}, "b": {"input": "a"}})
-    with pytest.raises(ValueError, match="no raw input"):
-        resolve_chains({"a": {"input": "a"}})
+@pytest.mark.parametrize("specs,match", [
+    ({"a": {"input": "b"}, "b": {"input": "a"}}, "no raw input"),
+    ({"a": {"input": "a"}}, "no raw input"),
+    ({"a": {"input": "ghost"}}, "unknown encoder"),
+])
+def test_resolve_chains_rejects_bad_graphs(specs, match):
+    with pytest.raises(ValueError, match=match):
+        resolve_chains(specs)
 
 
-def test_resolve_chains_rejects_unknown_input():
-    with pytest.raises(ValueError, match="unknown encoder"):
-        resolve_chains({"a": {"input": "ghost"}})
-
-
-def test_frozen_encoder_has_no_grads_and_stays_eval():
-    enc = build_encoder({"type": "linear", "in_dim": 8, "out_dim": 4, "frozen": True})
-    assert all(not p.requires_grad for p in enc.parameters())
+@pytest.mark.parametrize("frozen", [True, False])
+def test_frozen_flag_sets_grads_and_train_mode(frozen):
+    spec = {"type": "linear", "in_dim": 8, "out_dim": 4, **({"frozen": True} if frozen else {})}
+    enc = build_encoder(spec)
+    assert all(p.requires_grad != frozen for p in enc.parameters())
     enc.train(True)
-    assert not enc.training
-
-
-def test_heads_default_trainable():
-    enc = build_encoder({"type": "linear", "in_dim": 8, "out_dim": 4})
-    assert all(p.requires_grad for p in enc.parameters())
-    enc.train(True)
-    assert enc.training
+    assert enc.training != frozen
 
 
 def make_pool(**overrides):
@@ -47,14 +40,9 @@ def make_pool(**overrides):
                           "tokens_per_step": 9, "num_heads": 4, **overrides})
 
 
-def test_pool_one_token_per_step():
-    enc = make_pool()
-    assert enc(torch.randn(2, 4 * 9, 8)).shape == (2, 4, 16)
-
-
-def test_pool_num_queries_widens_the_step():
-    enc = make_pool(num_queries=4)
-    assert enc(torch.randn(2, 4 * 9, 8)).shape == (2, 16, 16)
+@pytest.mark.parametrize("overrides,steps", [({}, 4), ({"num_queries": 4}, 16)])
+def test_pool_emits_num_queries_tokens_per_step(overrides, steps):
+    assert make_pool(**overrides)(torch.randn(2, 4 * 9, 8)).shape == (2, steps, 16)
 
 
 def test_pool_rejects_token_count_that_is_not_whole_steps():
@@ -96,16 +84,10 @@ def make_resnet(**overrides):
         pytest.skip(str(err))
 
 
-def test_resnet_grid_tokens_per_frame():
-    enc = make_resnet()
+@pytest.mark.parametrize("overrides,tokens", [({}, 27), ({"pooling": "avg", "img_size": 64}, 3)])
+def test_resnet_tokens_per_clip(overrides, tokens):
     frames = (torch.rand(2, 3, 3, 96, 96) * 255).to(torch.uint8)
-    assert enc(frames).shape == (2, 27, 512)
-
-
-def test_resnet_avg_pooling_one_vector_per_frame():
-    enc = make_resnet(pooling="avg", img_size=64)
-    frames = (torch.rand(2, 3, 3, 96, 96) * 255).to(torch.uint8)
-    assert enc(frames).shape == (2, 3, 512)
+    assert make_resnet(**overrides)(frames).shape == (2, tokens, 512)
 
 
 def test_resnet_defaults_trainable_and_chains():
@@ -113,6 +95,13 @@ def test_resnet_defaults_trainable_and_chains():
     assert not enc.frozen and all(p.requires_grad for p in enc.parameters())
     chains = resolve_chains({"cnn": {"input": None}, "head": {"input": "cnn"}})
     assert chains["head"] == ["cnn", "head"]
+
+
+def assert_same_backbone(src, dst):
+    for (ka, va), (kb, vb) in zip(
+        src.backbone.state_dict().items(), dst.backbone.state_dict().items(), strict=True
+    ):
+        assert ka == kb and torch.equal(va, vb)
 
 
 def make_vjepa(**overrides):
@@ -123,41 +112,18 @@ def make_vjepa(**overrides):
         pytest.skip(str(err))
 
 
-def test_vjepa_rejects_unknown_arch():
-    make_vjepa()
-    with pytest.raises(ValueError, match="unknown vjepa2 arch"):
-        build_encoder({"type": "vjepa2", "arch": "vit_bogus", "crop_size": 32})
-
-
 def test_vjepa_image_mode_one_latent_step_per_frame():
     enc = make_vjepa()
     assert enc.frozen and enc.raw_steps_per_index == 1
     frames = (torch.rand(2, 2, 3, 48, 64) * 255).to(torch.uint8)
-    out = enc(frames)
-    assert out.shape == (2, 8, 192)
+    assert enc(frames).shape == (2, 8, 192)
 
 
 def test_vjepa_tubelet_mode_pairs_raw_frames():
     enc = make_vjepa(frames_per_step=2)
     assert enc.raw_steps_per_index == 2
     frames = (torch.rand(2, 4, 3, 32, 32) * 255).to(torch.uint8)
-    out = enc(frames)
-    assert out.shape == (2, 8, 192)
-
-
-def test_vjepa_accepts_single_image():
-    enc = make_vjepa()
-    out = enc((torch.rand(2, 3, 32, 32) * 255).to(torch.uint8))
-    assert out.shape == (2, 4, 192)
-
-
-def test_vjepa_pretrained_alias_needs_published_weights():
-    enc = make_vjepa()
-    # tiny has no published 2.1 release; the error must name the archs that do
-    with pytest.raises(ValueError, match="vit_large"):
-        enc._resolve_checkpoint("pretrained", "vit_tiny")
-    # a local path passes through untouched (no network)
-    assert enc._resolve_checkpoint("/some/local.pt", "vit_tiny") == "/some/local.pt"
+    assert enc(frames).shape == (2, 8, 192)
 
 
 def test_vjepa_checkpoint_roundtrip(tmp_path):
@@ -165,11 +131,7 @@ def test_vjepa_checkpoint_roundtrip(tmp_path):
     path = tmp_path / "vjepa21.pt"
     state = {f"module.{k}": v for k, v in src.backbone.state_dict().items()}
     torch.save({"ema_encoder": state}, path)
-    dst = make_vjepa(checkpoint=str(path))
-    for (ka, va), (kb, vb) in zip(
-        src.backbone.state_dict().items(), dst.backbone.state_dict().items(), strict=True
-    ):
-        assert ka == kb and torch.equal(va, vb)
+    assert_same_backbone(src, make_vjepa(checkpoint=str(path)))
 
 
 def make_levjepa(**overrides):
@@ -178,12 +140,6 @@ def make_levjepa(**overrides):
         return build_encoder(spec)
     except ImportError as err:
         pytest.skip(str(err))
-
-
-def test_levjepa_rejects_unknown_arch():
-    make_levjepa()
-    with pytest.raises(ValueError, match="unknown levjepa arch"):
-        build_encoder({"type": "levjepa", "arch": "vit_bogus", "crop_size": 32})
 
 
 def test_levjepa_cls_one_vector_per_frame():
@@ -207,11 +163,6 @@ def test_levjepa_grid_per_frame_and_clip_shapes():
         assert enc(frames).shape == (2, 3 * 2 * 3, 192)
 
 
-def test_levjepa_accepts_single_image():
-    enc = make_levjepa()
-    assert enc((torch.rand(2, 3, 32, 32) * 255).to(torch.uint8)).shape == (2, 1, 192)
-
-
 def test_levjepa_per_frame_matches_encoding_each_frame_alone():
     enc = make_levjepa()
     frames = (torch.rand(2, 3, 3, 32, 32) * 255).to(torch.uint8)
@@ -233,13 +184,6 @@ def test_levjepa_clip_grid_is_causal_across_steps():
     assert not torch.allclose(base[:, 8:], after[:, 8:])
 
 
-def test_levjepa_pretrained_alias_needs_published_weights():
-    enc = make_levjepa()
-    with pytest.raises(ValueError, match="vit_large"):
-        enc._resolve_checkpoint("pretrained", "vit_tiny")
-    assert enc._resolve_checkpoint("/some/local.pt", "vit_tiny") == "/some/local.pt"
-
-
 def test_levjepa_checkpoint_roundtrip_hf_and_training_formats(tmp_path):
     from safetensors.torch import save_file
 
@@ -250,11 +194,35 @@ def test_levjepa_checkpoint_roundtrip_hf_and_training_formats(tmp_path):
     torch.save({"state_dict": projector, "state_dict_ema": {**encoder_state, **projector}},
                tmp_path / "train.ckpt")
     for name in ("hf.safetensors", "train.ckpt"):
-        dst = make_levjepa(checkpoint=str(tmp_path / name))
-        for (ka, va), (kb, vb) in zip(
-            src.backbone.state_dict().items(), dst.backbone.state_dict().items(), strict=True
-        ):
-            assert ka == kb and torch.equal(va, vb)
+        assert_same_backbone(src, make_levjepa(checkpoint=str(tmp_path / name)))
+
+
+VJEPA_FAMILY = pytest.mark.parametrize(
+    "make,kind,shape",
+    [(make_vjepa, "vjepa2", (2, 4, 192)), (make_levjepa, "levjepa", (2, 1, 192))],
+    ids=["vjepa2", "levjepa"],
+)
+
+
+@VJEPA_FAMILY
+def test_rejects_unknown_arch(make, kind, shape):
+    make()
+    with pytest.raises(ValueError, match=f"unknown {kind} arch"):
+        build_encoder({"type": kind, "arch": "vit_bogus", "crop_size": 32})
+
+
+@VJEPA_FAMILY
+def test_accepts_single_image(make, kind, shape):
+    assert make()((torch.rand(2, 3, 32, 32) * 255).to(torch.uint8)).shape == shape
+
+
+@VJEPA_FAMILY
+def test_pretrained_alias_needs_published_weights(make, kind, shape):
+    enc = make()
+    # tiny has no published 2.1 release; the error must name the archs that do
+    with pytest.raises(ValueError, match="vit_large"):
+        enc._resolve_checkpoint("pretrained", "vit_tiny")
+    assert enc._resolve_checkpoint("/some/local.pt", "vit_tiny") == "/some/local.pt"
 
 
 def test_mlp_gelu_is_the_levjepa_projector():
@@ -281,7 +249,6 @@ def test_mlp_rejects_unknown_activation():
 
 
 def chain_cfg():
-    """Frozen vjepa2.1 -> trainable linear head -> sigreg on the head's output."""
     return OmegaConf.create({
         "name": "generic_vit_predictor",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 1, "num_heads": 4, "mlp_ratio": 2.0},
@@ -350,11 +317,8 @@ def test_chain_cycle_in_config_raises():
 
 
 def test_batchnorm_encoder_pins_unit_scale_over_every_axis():
-    from omegaconf import OmegaConf
-    from thesis.algorithms.encoders import build_encoder
-
     enc = build_encoder(OmegaConf.create({"type": "batchnorm", "dim": 6}))
-    assert not any(p.requires_grad for p in enc.parameters())   # affine off by default
+    assert not any(p.requires_grad for p in enc.parameters())
     x = 0.2 * torch.randn(16, 3, 6) + 5.0
     y = enc(x)
     assert y.shape == x.shape
@@ -366,18 +330,12 @@ def test_batchnorm_encoder_pins_unit_scale_over_every_axis():
 
 
 def test_batchnorm_encoder_affine_is_opt_in():
-    from omegaconf import OmegaConf
-    from thesis.algorithms.encoders import build_encoder
-
     enc = build_encoder(OmegaConf.create({"type": "batchnorm", "dim": 4, "affine": True}))
     assert sum(p.numel() for p in enc.parameters() if p.requires_grad) == 8
 
 
 def test_batchnorm_encoder_takes_a_single_row_in_training():
     """The auto-batch probe runs batch 1, and a future stream is one latent per sample."""
-    from omegaconf import OmegaConf
-    from thesis.algorithms.encoders import build_encoder
-
     enc = build_encoder(OmegaConf.create({"type": "batchnorm", "dim": 5}))
     enc.train()
     before = enc.norm.running_mean.clone()

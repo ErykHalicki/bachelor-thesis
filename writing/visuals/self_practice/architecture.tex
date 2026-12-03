@@ -1,0 +1,99 @@
+\definecolor{cblue}{HTML}{4A90D9}
+\definecolor{cgreen}{HTML}{5BAD72}
+\definecolor{corange}{HTML}{E8863A}
+\definecolor{cpurple}{HTML}{512E78}
+\definecolor{cgray}{HTML}{7F8C8D}
+\definecolor{cred}{HTML}{D9534F}
+\providecommand{\modsub}[1]{{\scriptsize\normalfont #1}}
+
+\begin{tikzpicture}[
+    module/.style={draw, thick, rounded corners=4pt, minimum height=3em,
+                   align=center, font=\footnotesize\sffamily\bfseries},
+    enc/.style={module, fill=cgreen!35, draw=cgreen!50!black, text=cgreen!60!black, minimum width=6em},
+    pol/.style={module, fill=cblue!25, draw=cblue!60!black, text=cblue!60!black, minimum width=9.5em},
+    wm/.style={module, fill=corange!30, draw=corange!50!black, text=corange!60!black, minimum width=9.5em},
+    val/.style={module, fill=cpurple!20, draw=cpurple!50!black, text=cpurple!70!black, minimum width=9.5em},
+    world/.style={module, fill=cgray!20, draw=cgray!70!black, text=cgray!30!black, minimum width=7.5em},
+    learn/.style={module, fill=cred!15, draw=cred!60!black, text=cred!60!black, minimum width=13em},
+    sublbl/.style={font=\scriptsize\sffamily, text=black},
+    arr/.style={-{Stealth[length=4pt, width=3pt]}, semithick, color=black},
+    upd/.style={arr, dashed, color=cred!70!black},
+    op/.style={font=\Large\sffamily, inner sep=2pt},
+    imgframe/.style={inner sep=0pt, draw=black!30},
+]
+
+%% ── Inputs ──
+\node[imgframe] (obs) at (0, 1.0) {\includegraphics[width=1.5cm]{figures/obs.png}};
+\node[sublbl, left=3pt of obs, align=right] {\textbf{Observation}\\$\mathbf{o}_t$};
+\node[imgframe] (goal) at (0, -1.8) {\includegraphics[width=1.5cm]{figures/goal.png}};
+\node[sublbl, left=3pt of goal, align=right] {\textbf{Goal}\\$\mathbf{g}$};
+
+%% ── Encoder ──
+\node[enc] (enc) at (2.75, -0.4) {Encoder\\[-1pt]\modsub{$\mathbf{z} = E(\mathbf{o})$}};
+\draw[arr] (obs.east) -- ++(0.3, 0) |- ([yshift=5pt]enc.west);
+\draw[arr] (goal.east) -- ++(0.3, 0) |- ([yshift=-5pt]enc.west);
+
+%% ── MCTS in the world model ──
+\node[draw, thick, rounded corners=4pt, fill=corange!8, draw=corange!50!black,
+      minimum width=7.4cm, minimum height=5.6cm] (search) at (8.4, -0.4) {};
+\node[anchor=north west, font=\footnotesize\sffamily\bfseries, text=corange!60!black]
+    at ($(search.north west)+(3pt, -2pt)$) {MCTS in the world model};
+
+\node[pol] (pi) at (7.35, 1.15) {HT Policy\\[-1pt]\modsub{$\boldsymbol{\mu}, \boldsymbol{\sigma} = \pi(\mathbf{z}, \mathbf{z}_g)$}};
+\node[wm]  (f)  at (7.35, -0.4) {World Model\\[-1pt]\modsub{$\hat{\mathbf{z}}' = f(\mathbf{z}, \hat{\mathbf{a}})$}};
+\node[val] (V)  at (7.35, -1.95) {Goal Value\\[-1pt]\modsub{$V(\hat{\mathbf{z}}', \mathbf{z}_g) \approx \gamma^{\text{steps to goal}}$}};
+
+\draw[arr] (pi) -- node[sublbl, right=1pt] {widen: $\hat{\mathbf{a}} \sim t_\nu(\boldsymbol{\mu}, \boldsymbol{\sigma})$} (f);
+\draw[arr] (f) -- node[sublbl, right=1pt] {child $\hat{\mathbf{z}}'$} (V);
+\draw[arr] (V.west) -- ++(-0.3, 0) |- node[sublbl, rotate=90, pos=0.25, above=0pt] {backup, select} (pi.west);
+
+\begin{scope}[tn/.style={circle, inner sep=0pt, minimum size=6pt, fill=corange!35, draw=corange!60!black},
+              te/.style={draw=black!35, thin}, sel/.style={draw=corange!70!black, line width=1.3pt}]
+    \node[tn] (r) at (10.9, 1.55) {};
+    \node[sublbl, right=1pt of r] {$\mathbf{z}_t$};
+    \node[tn] (c1) at (10.3, 0.75) {};
+    \node[tn] (c2) at (10.9, 0.75) {};
+    \node[tn, fill=white, dashed] (c3) at (11.5, 0.75) {};
+    \node[tn] (g1) at (10.6, -0.05) {};
+    \node[tn] (g2) at (11.2, -0.05) {};
+    \node[tn, fill=cpurple!40, draw=cpurple!60!black] (l) at (11.2, -0.85) {};
+    \node[sublbl, right=1pt of l] {$V$};
+    \draw[te] (r) -- (c1);
+    \draw[te, dashed] (r) -- (c3);
+    \draw[te] (c2) -- (g1);
+    \draw[sel] (r) -- (c2) -- (g2) -- (l);
+    \node[font=\tiny\sffamily, align=center, text=black!70] at (10.9, -1.4) {UCT select, widen,\\$V$ at leaf, backup};
+\end{scope}
+
+\draw[arr] (enc.east) -- node[sublbl, above=1pt] {$\mathbf{z}_t, \mathbf{z}_g$} (search.west |- enc);
+
+%% ── Robot ──
+\node[world] (robot) at (14.8, -1.95) {Robot\\[-1pt]\modsub{sim or real, with resets}};
+\draw[arr] (V.east) -- node[sublbl, above=1pt, pos=0.62] {most visited $\mathbf{a}^\star$} (robot.west);
+\draw[arr, dashed] ([xshift=1.1cm]pi.north) -- ([xshift=1.1cm]pi.north |- 0, 2.85) -| node[sublbl, above=1pt, pos=0.3] {fast path: $\boldsymbol{\mu}$ if $\boldsymbol{\sigma}$ and surprise are low} ([xshift=-8pt]robot.north);
+\draw[arr] ([xshift=12pt]robot.north) -- ++(0, 4.9)
+    -| node[sublbl, above=1pt, pos=0.25] {$\mathbf{o}_{t+1}$} (obs.north);
+
+%% ── Surprise ──
+\node[op] (surp) at (17.3, -1.95) {$\ominus$};
+\node[sublbl, above=1pt of surp, align=center] {surprise\\$\lVert \hat{\mathbf{z}}_{t+1} - \mathbf{z}_{t+1} \rVert$};
+\draw[arr] (robot.east) -- node[sublbl, below=1pt] {$\mathbf{z}_{t+1}$} (surp.west);
+\draw[arr, dotted] (f.east) -- ++(0.3, 0) |- node[sublbl, below=1pt, pos=0.92] {$\hat{\mathbf{z}}_{t+1}$} (17.3, -3.55) -- (surp.south);
+
+%% ── Learning from real experience, between episodes ──
+\node[world] (buffer) at (14.8, -4.75) {Replay Buffer\\[-1pt]\modsub{real transitions, no rewards}};
+\node[module, fill=cgreen!15, draw=cgreen!50!black, text=cgreen!60!black, minimum width=10em]
+    (relabel) at (9.4, -4.75) {Hindsight Relabel\\[-1pt]\modsub{any reached $\mathbf{z}_{t+k}$ is a goal}};
+\node[learn] (learner) at (2.75, -4.75) {Train Between Episodes\\[-1pt]\modsub{$E, f$: pred.\ + SIGReg + SADL \;$V$: TRL \;$\pi$: HT}};
+
+\draw[arr] ([xshift=-12pt]robot.south) -- ([xshift=-12pt]buffer.north);
+\draw[arr] (buffer) -- (relabel);
+\draw[arr] (relabel) -- (learner);
+
+\draw[upd] (enc |- learner.north) -- (enc.south);
+\draw[upd] (4.5, 0 |- learner.north) |- (6.2, -3.85) -- node[sublbl, right=1pt, text=cred!70!black] {update $E, \pi, f, V$} (6.2, 0 |- search.south);
+
+\node[world, fill=white, dashed] (seed) at (18.6, -4.75) {Seed Data\\[-1pt]\modsub{demos, play, OXE}};
+\draw[arr, dashed] (seed.west) -- (buffer.east);
+
+\end{tikzpicture}

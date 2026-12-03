@@ -1,11 +1,14 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from omegaconf import OmegaConf
 
 from thesis.experiments.eval.ocbench import OCBenchEval, episode_seed, observation_to_frames
 
 MAX_STEPS = 6
+PIXELS = dict(pixel_cameras=["front", "ur5e/wrist"], pixel_size=4, pixel_interval=2,
+              cameras=["front", "wrist"])
 
 
 def _solves(seed):
@@ -100,6 +103,8 @@ def test_each_episode_is_scored_from_its_own_seed():
     assert result.metrics["success_rate"] == 100.0 * np.mean(expected)
     for row in result.episodes:
         assert row["steps"] == (3 if row["success"] else MAX_STEPS)
+    assert list(result.videos) == ["ep0"]
+    assert result.videos["ep0"].shape[1:] == (3, 4, 5)
 
 
 def test_scores_do_not_depend_on_the_batch_size():
@@ -127,13 +132,6 @@ def test_spare_worlds_of_a_short_wave_are_not_scored():
     assert env.closed
 
 
-def test_videos_are_frames_first_channels_second():
-    result, _, _ = _run()
-    assert list(result.videos) == ["ep0"]
-    video = result.videos["ep0"]
-    assert video.shape[1:] == (3, 4, 5)
-
-
 def test_visual_observations_split_into_camera_columns():
     pixels = np.zeros((2, 3, 4, 5, 3), dtype=np.uint8)
     pixels[:, 1] = 7
@@ -147,10 +145,7 @@ def test_visual_observations_split_into_camera_columns():
 
 def test_cameras_render_every_interval_and_hold_in_between():
     # no camera videos: their renders would interleave with the policy's
-    result, env, batch = _run(
-        episodes=4, num_envs=4, pixel_cameras=["front", "ur5e/wrist"], pixel_size=4,
-        pixel_interval=2, cameras=["front", "wrist"], video_cameras=[],
-    )
+    _, env, batch = _run(episodes=4, num_envs=4, video_cameras=[], **PIXELS)
     assert env.kwargs == {"width": 4, "height": 4, "pixel_cameras": ("front", "ur5e/wrist"),
                           "visualize_info": False}
     # rendered before steps 1, 3 and 5 (env time 0, 2, 4) -- the last only for worlds
@@ -166,27 +161,19 @@ def test_cameras_render_every_interval_and_hold_in_between():
 
 
 def test_policy_cameras_are_recorded_as_videos():
-    result, env, _ = _run(
-        episodes=2, num_envs=2, pixel_cameras=["front", "ur5e/wrist"], pixel_size=4,
-        pixel_interval=2, cameras=["front", "wrist"], video_cameras=["wrist"],
-    )
+    result, _, _ = _run(episodes=2, num_envs=2, video_cameras=["wrist"], **PIXELS)
     assert sorted(result.videos) == ["ep0", "ep0_wrist"]
     wrist = result.videos["ep0_wrist"]
-    # wrist pixels are the env time they were rendered at (FakeEnv), on the video stride
     assert wrist.shape[1:] == (3, 4, 5)
     assert len(wrist) == len(result.videos["ep0"])
 
 
 def test_video_cameras_default_to_every_policy_camera():
-    result, _, _ = _run(
-        episodes=1, num_envs=1, pixel_cameras=["front", "ur5e/wrist"], pixel_size=4,
-        pixel_interval=2, cameras=["front", "wrist"], video_cameras=None,
-    )
+    result, _, _ = _run(episodes=1, num_envs=1, video_cameras=None, **PIXELS)
     assert sorted(result.videos) == ["ep0", "ep0_front", "ep0_wrist"]
 
 
 def test_unknown_video_camera_is_refused():
-    import pytest
     with pytest.raises(ValueError, match="not policy cameras"):
         _run(episodes=1, num_envs=1, pixel_cameras=["front"], pixel_size=4,
              cameras=["front"], video_cameras=["side"])

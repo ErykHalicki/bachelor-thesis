@@ -1,10 +1,5 @@
 """A2A flow sources (per-stream `source:` blocks), the chunk_mlp codec, and the ae_recon
-term. The seed replaces the Gaussian x0 of a flow stream -- training interpolates from it,
-rollout integrates from it -- so the tests pin down (1) the seed is exactly the configured
-history window / context latent, (2) rollout consumes it instead of drawing noise, (3) a
-codec-latent action stream still hands eval a raw-space chunk, and (4) the config
-validation that keeps a seed from leaking the future.
-"""
+term. The seed replaces the Gaussian x0 of a flow stream in training and rollout."""
 
 import pytest
 import torch
@@ -14,26 +9,17 @@ from thesis.algorithms import build_algorithm
 from thesis.algorithms.encoders import build_encoder
 from thesis.utils.spec import flow_source_entries
 
-ROPE = {"time": {"share": 0.75, "period": "auto"},
-        "seq": {"share": 0.25, "period": "auto"}}
+from test_generic_vit_predictor import ENCODER, PROJ, ROPE
 
-ENCODER = {
-    "type": "vit", "pooling": "cls", "dim": 32, "patch_size": 14, "depth": 2,
-    "num_heads": 4, "mlp_ratio": 2.0, "img_size": 28,
-}
-PROJ = {"type": "mlp", "input": "vit", "in_dim": 32, "hidden_dim": 64, "out_dim": 32,
-        "norm": "batch"}
 MODEL = {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4, "dim_head": 16, "mlp_ratio": 2.0}
 
 
-def wam_cfg():
-    """Two seeded flow streams: the action chunk from its own previous chunk (field mode),
-    the future latents from the last context latent (stream mode, persistence init)."""
+def _cfg(predict, losses, **encoders):
     return OmegaConf.create({
         "name": "generic_vit_predictor",
         "model": dict(MODEL),
         "num_flow_steps": 2,
-        "encoders": {"vit": dict(ENCODER), "vit_proj": dict(PROJ)},
+        "encoders": {"vit": dict(ENCODER), "vit_proj": dict(PROJ), **encoders},
         "conditioning": {
             "video_context": {
                 "from": "observation.images.pixels", "encoder": "vit_proj", "via": "tokens",
@@ -41,60 +27,50 @@ def wam_cfg():
             },
             "prev_action": {"from": "action", "via": "tokens", "dim": 2, "index": "-1"},
         },
-        "predict": {
-            "future_video": {
-                "from": "observation.images.pixels", "encoder": "vit_proj", "type": "flow",
-                "dim": 32, "index": "1..2", "grid": [1, 1],
-                "source": {"stream": "video_context", "rows": "-1", "fill": "repeat_last",
-                           "noise_std": 0.0},
-            },
-            "action_chunk": {
-                "from": "action", "type": "flow", "dim": 2, "index": "0..3", "fps": 1.0,
-                "source": {"from": "action", "index": "-4..-1", "noise_std": 0.0},
-            },
-        },
-        "losses": [
-            {"type": "flow", "stream": "action_chunk", "weight": 1.0},
-            {"type": "flow", "stream": "future_video", "weight": 1.0},
-        ],
+        "predict": predict,
+        "losses": losses,
     })
+
+
+def wam_cfg():
+    """Action chunk seeded from its previous chunk (field mode), future latents from the
+    last context latent (stream mode, persistence init)."""
+    return _cfg({
+        "future_video": {
+            "from": "observation.images.pixels", "encoder": "vit_proj", "type": "flow",
+            "dim": 32, "index": "1..2", "grid": [1, 1],
+            "source": {"stream": "video_context", "rows": "-1", "fill": "repeat_last",
+                       "noise_std": 0.0},
+        },
+        "action_chunk": {
+            "from": "action", "type": "flow", "dim": 2, "index": "0..3", "fps": 1.0,
+            "source": {"from": "action", "index": "-4..-1", "noise_std": 0.0},
+        },
+    }, [
+        {"type": "flow", "stream": "action_chunk", "weight": 1.0},
+        {"type": "flow", "stream": "future_video", "weight": 1.0},
+    ])
 
 
 def ae_cfg():
-    """The action chunk flows in a chunk_mlp codec latent: encoder in, decoder out,
-    the previous chunk (through the same encoder) as the source, L1 recon grounding."""
-    return OmegaConf.create({
-        "name": "generic_vit_predictor",
-        "model": dict(MODEL),
-        "num_flow_steps": 2,
-        "encoders": {
-            "vit": dict(ENCODER), "vit_proj": dict(PROJ),
-            "act_enc": {"type": "chunk_mlp", "in_dim": 2, "in_steps": 4, "out_dim": 32,
-                        "out_steps": 1, "hidden_dim": 32, "depth": 1},
-            "act_dec": {"type": "chunk_mlp", "in_dim": 32, "in_steps": 1, "out_dim": 2,
-                        "out_steps": 4, "hidden_dim": 32, "depth": 1},
+    """The action chunk flows in a chunk_mlp codec latent, seeded from the encoded previous
+    chunk, with L1 recon grounding."""
+    return _cfg({
+        "action_chunk": {
+            "from": "action", "type": "flow", "encoder": "act_enc", "decoder": "act_dec",
+            "dim": 32, "index": "1", "raw_index": "0..3", "chunk_len": 4, "fps": 1.0,
+            "source": {"from": "action", "index": "-4..-1", "encoder": "act_enc",
+                       "noise_std": 0.0},
         },
-        "conditioning": {
-            "video_context": {
-                "from": "observation.images.pixels", "encoder": "vit_proj", "via": "tokens",
-                "dim": 32, "index": "-2..0", "grid": [1, 1],
-            },
-            "prev_action": {"from": "action", "via": "tokens", "dim": 2, "index": "-1"},
-        },
-        "predict": {
-            "action_chunk": {
-                "from": "action", "type": "flow", "encoder": "act_enc", "decoder": "act_dec",
-                "dim": 32, "index": "1", "raw_index": "0..3", "chunk_len": 4, "fps": 1.0,
-                "source": {"from": "action", "index": "-4..-1", "encoder": "act_enc",
-                           "noise_std": 0.0},
-            },
-        },
-        "losses": [
-            {"type": "flow", "stream": "action_chunk", "weight": 1.0},
-            {"type": "ae_recon", "stream": "action_chunk", "decoder": "act_dec",
-             "weight": 1.0, "norm": "l1"},
-        ],
-    })
+    }, [
+        {"type": "flow", "stream": "action_chunk", "weight": 1.0},
+        {"type": "ae_recon", "stream": "action_chunk", "decoder": "act_dec",
+         "weight": 1.0, "norm": "l1"},
+    ],
+        act_enc={"type": "chunk_mlp", "in_dim": 2, "in_steps": 4, "out_dim": 32,
+                 "out_steps": 1, "hidden_dim": 32, "depth": 1},
+        act_dec={"type": "chunk_mlp", "in_dim": 32, "in_steps": 1, "out_dim": 2,
+                 "out_steps": 4, "hidden_dim": 32, "depth": 1})
 
 
 def make_batch(b=4, pixel_rows=5, action_rows=8):
@@ -163,8 +139,7 @@ def test_source_noise():
     cfg.predict.action_chunk.source.noise_std = 0.5
     algo = build_algorithm(cfg)
     batch = make_batch()
-    enc = algo._condition(batch)
-    encoded = {**enc[0], **enc[1], **enc[2], **enc[3]}
+    encoded = {k: v for part in algo._condition(batch) for k, v in part.items()}
     a = algo.build_flow_seeds(batch, encoded, training=True)["action_chunk"]
     b = algo.build_flow_seeds(batch, encoded, training=True)["action_chunk"]
     assert not torch.equal(a, b)
@@ -211,9 +186,8 @@ def test_codec_latent_action_stream_decodes_to_raw_chunks():
 
 
 def test_flow_loss_reaches_a_jointly_trained_target_encoder():
-    """Nothing on this path is stop-gradded: the flow loss shapes the encoder that produces
-    its own target x1, and collapse is held off by ae_recon/sigreg rather than by cutting
-    the gradient."""
+    """Nothing is stop-gradded: collapse is held off by ae_recon/sigreg, not by cutting
+    the gradient to the encoder that produces x1."""
     cfg = wam_cfg()
     del cfg.predict.action_chunk
     cfg.losses = [{"type": "flow", "stream": "future_video", "weight": 1.0}]
@@ -244,9 +218,7 @@ def test_source_validation():
 
 
 def test_frozen_codec_stream_is_not_cache_eligible():
-    """freeze_world_model freezes every encoder, which must not turn the action codec
-    into an encoding-cache candidate: the cache holds visual windows, and the dataset
-    rejects a non-visual cache field."""
+    """The encoding cache holds visual windows only; the dataset rejects a non-visual field."""
     cfg = ae_cfg()
     cfg.encoders.act_enc.frozen = True
     cfg.encoders.vit.frozen = True
@@ -261,12 +233,9 @@ def test_dataset_union_covers_source_windows():
     assert entries == {"action_chunk.source": {"from": "action", "index": "-4..-1"}}
 
 
-
 def hidden_ae_cfg():
-    """ae_cfg with the seed moved to STREAM MODE through a `via: null` hidden conditioning
-    stream -- the b601 A2A layout in miniature. The hidden stream encodes the same
-    -4..-1 window through the same act_enc as ae_cfg's field-mode source, so the two
-    configs must build the identical seed."""
+    """ae_cfg with the same seed built in stream mode through a `via: null` hidden stream
+    (the b601 A2A layout in miniature)."""
     cfg = ae_cfg()
     cfg.conditioning.prev_action.role = "action"
     cfg.conditioning.action_history = {
@@ -289,10 +258,8 @@ def test_via_null_routes_to_hidden_and_lands_in_latent_but_not_the_trunk():
 
 
 def test_hidden_stream_changes_nothing_but_the_seed_provenance():
-    """The b601 requirement in miniature: the history latent enters ONLY as the x0 seed.
-    Same init seed, same batch -> the field-mode and hidden-stream configs must produce
-    the same seed, the same predictions, and trunks with identical parameter sets (the
-    hidden stream allocates no token slot)."""
+    """The history latent enters ONLY as the x0 seed: same parameters (no token slot) and
+    the same predictions as the field-mode config."""
     torch.manual_seed(0)
     field = build_algorithm(ae_cfg())
     torch.manual_seed(0)
@@ -310,8 +277,7 @@ def test_hidden_stream_changes_nothing_but_the_seed_provenance():
 
 
 def test_sigreg_bags_the_hidden_history_with_the_flow_latent():
-    """The sigact term: one pooled bag over [history latent, future latent], reading the
-    hidden stream from ctx["latent"] -- the wiring no field-mode source could offer."""
+    """The sigact term reads the hidden stream from ctx["latent"]."""
     cfg = hidden_ae_cfg()
     cfg.losses.append({"type": "sigreg", "weight": 0.1, "concat": "temporal",
                        "streams": ["action_history", "action_chunk"]})

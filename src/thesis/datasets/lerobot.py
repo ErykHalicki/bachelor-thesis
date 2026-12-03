@@ -49,8 +49,7 @@ def episodes_for_tasks(meta, tasks):
     dataset assigns a task is an artifact of how the dataset was packed and does not line
     up with the index the eval environment uses for the same task. The text is the one
     identifier both sides agree on, so a single list of instructions can drive training
-    and evaluation without either drifting (see experiments/eval/robocasa.py, whose config
-    interpolates this same list).
+    and evaluation without either drifting.
     """
     wanted = [str(task) for task in tasks]
     known = list(meta.tasks.index) if meta.tasks is not None else []

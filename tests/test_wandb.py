@@ -1,7 +1,9 @@
 import pytest
 from omegaconf import OmegaConf
 
+from thesis.algorithms import build_algorithm
 from thesis.experiments.eval.base import EvalResult
+from thesis.experiments.smoke import SmokeExperiment
 from thesis.utils.wandb import (
     finish_wandb,
     init_wandb,
@@ -10,6 +12,8 @@ from thesis.utils.wandb import (
     log_model_summary,
     wandb_enabled,
 )
+
+from test_smoke import _cfg
 
 
 @pytest.fixture(autouse=True)
@@ -41,10 +45,6 @@ def test_disabled_fallback(monkeypatch, capsys):
 
 def test_log_model_summary_disabled(monkeypatch, capsys):
     monkeypatch.setenv("WANDB_MODE", "disabled")
-    from omegaconf import OmegaConf
-
-    from thesis.algorithms import build_algorithm
-
     model = build_algorithm(
         OmegaConf.create({"name": "dummy", "obs_dim": 8, "target_dim": 2, "hidden": 16})
     )
@@ -56,6 +56,7 @@ def test_log_model_summary_disabled(monkeypatch, capsys):
 
 
 def _offline_env(monkeypatch, tmp_path):
+    pytest.importorskip("wandb")
     monkeypatch.setenv("WANDB_MODE", "offline")
     monkeypatch.setenv("WANDB_DIR", str(tmp_path))
     monkeypatch.setenv("WANDB_SILENT", "true")
@@ -93,7 +94,6 @@ def test_resumed_eval_reattaches_to_the_run_it_left(monkeypatch):
 
 
 def test_offline_logging(monkeypatch, tmp_path):
-    pytest.importorskip("wandb")
     _offline_env(monkeypatch, tmp_path)
     assert wandb_enabled() is True
 
@@ -107,7 +107,6 @@ def test_offline_logging(monkeypatch, tmp_path):
 
 
 def test_log_eval_with_video_and_episodes(monkeypatch, tmp_path):
-    pytest.importorskip("wandb")
     pytest.importorskip("moviepy")
     import numpy as np
 
@@ -126,41 +125,12 @@ def test_log_eval_with_video_and_episodes(monkeypatch, tmp_path):
 
 
 def test_experiment_logs_to_offline_wandb(monkeypatch, tmp_path):
-    pytest.importorskip("wandb")
     _offline_env(monkeypatch, tmp_path)
-
-    from thesis.experiments.smoke import SmokeExperiment
-
-    cfg = OmegaConf.create(
-        {
-            "algorithm": {
-                "name": "dummy",
-                "obs_dim": 8,
-                "target_dim": 2,
-                "hidden": 16,
-                "conditioning": ["observation"],
-                "predict": ["target"],
-            },
-            "dataset": {
-                "backend": "dummy",
-                "n": 128,
-                "obs_dim": 8,
-                "target_dim": 2,
-                "weight_seed": 0,
-                "seed": 0,
-            },
-            "experiment": {
-                "augment_on": "workers",
-                "tasks": ["training"],
-                "batch_size": 32,
-                "optimizer": {"name": "adamw", "lr": 1e-2},
-                "max_steps": 12,
-                "log_every": 5,
-                "mixed_precision": "no",
-            },
-            "wandb": {"entity": None, "project": "test", "mode": "offline"},
-        }
-    )
+    cfg = _cfg()
+    del cfg["eval"]
+    cfg.experiment.update({"tasks": ["training"], "optimizer": {"name": "adamw", "lr": 1e-2},
+                           "max_steps": 12})
+    cfg.wandb = {"entity": None, "project": "test", "mode": "offline"}
     init_wandb(cfg)
     SmokeExperiment(cfg, tmp_path / "runs").exec_task("training")
     finish_wandb()

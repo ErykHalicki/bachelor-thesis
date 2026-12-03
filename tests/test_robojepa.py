@@ -1,7 +1,5 @@
 """RoboJEPA's world model in the generic trunk (configs/algorithm/robojepa_levjepa_cls.yaml)
-and the mixture backend that feeds it: the local attention window, the view axis, padded
-camera slots, identity conditioning, the per-embodiment projection, the rollout loss, and
-the clip sampler on synthetic LeRobot v3.0 datasets."""
+and the mixture backend that feeds it, on synthetic LeRobot v3.0 datasets."""
 
 import json
 import math
@@ -16,8 +14,16 @@ from omegaconf import OmegaConf
 
 from thesis.algorithms.encoders import build_encoder
 from thesis.algorithms.generic_vit_predictor import GenericViTPredictor, GenericViTTrunk
+from thesis.algorithms.losses import SIGRegLoss
 from thesis.algorithms.masking import block_causal_mask, block_intervals
 from thesis.algorithms.rope import make_pos_ids
+from thesis.datasets import build_dataset
+from thesis.datasets.mixture.clips import MixtureSource, state_delta
+from thesis.datasets.mixture.clock import resample
+from thesis.datasets.mixture.embodiment import load_embodiment
+from thesis.datasets.mixture.manifest import build_manifest
+from thesis.utils.checkpoint import load_checkpoint, save_checkpoint
+from thesis.utils.normalize import Normalizer
 
 FPS = 5.0
 T_IN = 6
@@ -196,7 +202,6 @@ def batch(B=3, short=None):
 
 
 def test_model_trains_and_reports_rollout_steps():
-    pytest.importorskip("rotary_embedding_torch")
     model = GenericViTPredictor(algorithm_cfg())
     groups = model.optim_params()
     names = {id(p): n for n, p in model.named_parameters()}
@@ -238,10 +243,6 @@ def test_rollout_feeds_back_its_own_predictions():
     torch.testing.assert_close(fed[:, 1], tf[:, 0])
 
 
-SIGREG = {"type": "sigreg", "streams": ["frames", "frames_next"], "concat": "temporal",
-          "statistic": "per_timestep", "head": "mlp", "proj_hidden": 32, "weight": 0.09}
-
-
 def test_each_real_frame_is_encoded_once():
     """The context window and its shift-by-one target share one encoder pass, which skips
     padded steps and empty camera slots."""
@@ -270,7 +271,9 @@ def test_shared_encoding_matches_encoding_each_stream():
 
 def test_sigreg_fork_trains_without_touching_the_targets():
     cfg = algorithm_cfg()
-    cfg.losses.append(SIGREG)
+    cfg.losses.append({"type": "sigreg", "streams": ["frames", "frames_next"],
+                       "concat": "temporal", "statistic": "per_timestep", "head": "mlp",
+                       "proj_hidden": 32, "weight": 0.09})
     model = GenericViTPredictor(cfg)
     term = model.loss_terms[-1]
     assert isinstance(term.head[1], torch.nn.BatchNorm1d)
@@ -283,7 +286,6 @@ def test_sigreg_fork_trains_without_touching_the_targets():
 
 
 def test_sigreg_never_sees_padded_tokens():
-    from thesis.algorithms.losses import SIGRegLoss
     term = SIGRegLoss(["a"], 1.0, stream_dims={"a": 8}, stream_frames={"a": 5},
                       statistic="per_timestep", head="mlp", proj_hidden=16)
     term.train()
@@ -305,6 +307,27 @@ def test_sigreg_never_sees_padded_tokens():
 # ---- the mixture backend ----------------------------------------------------------------
 
 SIZE = 24
+
+
+@pytest.mark.parametrize("n,K", [(1, 4), (3, 2), (5, 3), (2, 7)])
+def test_delta_resampling_preserves_total_motion(n, K):
+    chunk = np.random.default_rng(n * 10 + K).normal(size=(n, 3))
+    out = resample(chunk, ["delta"] * 3, K)
+    assert out.shape == (K, 3)
+    np.testing.assert_allclose(out.sum(0), chunk.sum(0), atol=1e-9)
+
+
+def test_absolute_resampling_matches_source_at_native_times():
+    chunk = np.random.default_rng(1).normal(size=(3, 2))
+    out = resample(chunk, ["absolute"] * 2, 6)
+    np.testing.assert_allclose(out[::2], chunk)
+    np.testing.assert_allclose(out[1], (chunk[0] + chunk[1]) / 2)
+
+
+def test_discrete_resampling_holds_values():
+    chunk = np.array([[0.0], [1.0]])
+    assert resample(chunk, ["discrete"], 4)[:, 0].tolist() == [0, 0, 1, 1]
+    assert resample(chunk, ["discrete"], 1)[:, 0].tolist() == [0]
 
 
 def write_dataset(root, fps, lengths, state, cameras):
@@ -352,9 +375,6 @@ def write_dataset(root, fps, lengths, state, cameras):
 @pytest.fixture(scope="module")
 def mixture(tmp_path_factory):
     pytest.importorskip("torchcodec")
-    from thesis.datasets.mixture.embodiment import load_embodiment
-    from thesis.datasets.mixture.manifest import build_manifest
-
     root = tmp_path_factory.mktemp("mixture")
     lengths = [60, 80, 12, 70]
     t = np.arange(sum(lengths)) / 10.0
@@ -391,9 +411,11 @@ def source_cfg(root, emb, **kw):
         **kw})
 
 
-def test_clips_have_the_contract_shapes(mixture):
-    from thesis.datasets import build_dataset
+def mixture_source(mixture, split="train", **kw):
+    return MixtureSource(source_cfg(*mixture, **kw), split=split)
 
+
+def test_clips_have_the_contract_shapes(mixture):
     src = build_dataset(source_cfg(*mixture), split="train")
     for i in range(20):
         item = src[i]
@@ -409,9 +431,6 @@ def test_clips_have_the_contract_shapes(mixture):
 
 
 def test_state_delta_composes_rotations(mixture):
-    from thesis.datasets.mixture.clips import state_delta
-    from thesis.datasets.mixture.embodiment import load_embodiment
-
     proprio = load_embodiment(mixture[1] / "arm.yaml").proprio
     s = np.array([[0, 0, 0, 3.1, 0, 0, 0.0], [1, 2, 3, -3.1, 0, 0, 0.5]], np.float32)
     a = state_delta(s, proprio)
@@ -422,9 +441,7 @@ def test_state_delta_composes_rotations(mixture):
 
 
 def test_actions_and_frames_follow_the_stride(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
-    src = MixtureSource(source_cfg(*mixture, normalize_per_embodiment=False), split="train")
+    src = mixture_source(mixture, normalize_per_embodiment=False)
     arm = src.members[0]
     assert arm.stride == 2
     frame_idx, _, states = arm.window(1, 3, 8)
@@ -442,10 +459,8 @@ def test_actions_and_frames_follow_the_stride(mixture):
 
 
 def test_held_out_clips_are_fixed_and_disjoint(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
-    val = MixtureSource(source_cfg(*mixture), split="val")
-    train = MixtureSource(source_cfg(*mixture), split="train")
+    val = mixture_source(mixture, split="val")
+    train = mixture_source(mixture)
     assert len(val) == 8
     a, b = val[3], val[3]
     torch.testing.assert_close(a["observation.images"], b["observation.images"])
@@ -454,8 +469,6 @@ def test_held_out_clips_are_fixed_and_disjoint(mixture):
 
 
 def test_spec_windows_must_share_the_clip_origin(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
     cfg = source_cfg(*mixture)
     cfg.conditioning.action.index = "-5..0"
     with pytest.raises(ValueError, match="must start there"):
@@ -481,10 +494,8 @@ def test_unfrozen_levjepa_checkpoints_its_blocks():
 
 
 def test_actions_and_states_are_normalized_per_embodiment(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
-    raw = MixtureSource(source_cfg(*mixture, normalize_per_embodiment=False), split="train")
-    src = MixtureSource(source_cfg(*mixture), split="train")
+    raw = mixture_source(mixture, normalize_per_embodiment=False)
+    src = mixture_source(mixture)
     for m_raw, m in zip(raw.members, src.members):
         a = raw._clip(m_raw, 1, 0, [0], None)
         b = src._clip(m, 1, 0, [0], None)
@@ -503,12 +514,8 @@ def test_actions_and_states_are_normalized_per_embodiment(mixture):
 
 
 def test_time_clock_shows_the_nearest_frame(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
-    stride = MixtureSource(source_cfg(*mixture, fps=4, normalize_per_embodiment=False),
-                           split="train")
-    time = MixtureSource(source_cfg(*mixture, fps=4, clock="time",
-                                    normalize_per_embodiment=False), split="train")
+    stride = mixture_source(mixture, fps=4, normalize_per_embodiment=False)
+    time = mixture_source(mixture, fps=4, clock="time", normalize_per_embodiment=False)
     assert stride.members[0].stride == 3                       # 10 fps at 4 Hz
     frame_idx, _, _ = stride.members[0].window(1, 0, 8)
     np.testing.assert_array_equal(frame_idx, 3 * np.arange(8))
@@ -518,10 +525,7 @@ def test_time_clock_shows_the_nearest_frame(mixture):
 
 
 def test_commanded_actions_are_native_chunks(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
-    src = MixtureSource(source_cfg(*mixture, actions="commanded",
-                                   normalize_per_embodiment=False), split="train")
+    src = mixture_source(mixture, actions="commanded", normalize_per_embodiment=False)
     arm = src.members[0]
     assert arm.substeps == 2 and arm.action_width == 4         # K = 10 / 5, D = 2
     item = src._clip(arm, 1, 3, [0], None)
@@ -533,8 +537,8 @@ def test_commanded_actions_are_native_chunks(mixture):
     np.testing.assert_allclose(a[:, :, 1], (row + frames[:, None] + [0, 1]) % 2)
     assert torch.all(item["action"][:, 4:] == 0)
 
-    timed = MixtureSource(source_cfg(*mixture, fps=4, clock="time", actions="commanded",
-                                     normalize_per_embodiment=False), split="train")
+    timed = mixture_source(mixture, fps=4, clock="time", actions="commanded",
+                           normalize_per_embodiment=False)
     arm = timed.members[0]
     assert arm.substeps == 2                                   # round(2.5)
     item = timed._clip(arm, 1, 0, [0], None)
@@ -546,9 +550,7 @@ def test_commanded_actions_are_native_chunks(mixture):
 
 
 def test_camera_roles_choose_each_groups_pool(mixture):
-    from thesis.datasets.mixture.clips import MixtureSource
-
-    src = MixtureSource(source_cfg(*mixture, camera_roles={1: ["wrist"]}), split="train")
+    src = mixture_source(mixture, camera_roles={1: ["wrist"]})
     assert src.num_cameras == 3
     for i in range(30):
         item = src[i]
@@ -558,8 +560,7 @@ def test_camera_roles_choose_each_groups_pool(mixture):
         if int(item["embodiment_id"]) == 1:
             assert item["camera_uid"].tolist()[0] == 2
     with pytest.raises(ValueError, match="no member has 2 cameras"):
-        MixtureSource(source_cfg(*mixture, camera_roles={"default": ["exterior"]}),
-                      split="train")
+        mixture_source(mixture, camera_roles={"default": ["exterior"]})
 
 
 def test_camera_instance_separates_cameras_sharing_a_view():
@@ -579,7 +580,6 @@ def test_camera_instance_separates_cameras_sharing_a_view():
 
 
 def test_copy_baseline_is_logged_beside_the_losses():
-    pytest.importorskip("rotary_embedding_torch")
     model = GenericViTPredictor(algorithm_cfg()).eval()
     b = batch()
     with torch.no_grad():
@@ -597,7 +597,6 @@ def test_copy_baseline_is_logged_beside_the_losses():
 
 
 def test_lr_scale_gives_matching_parameters_their_own_group():
-    pytest.importorskip("rotary_embedding_torch")
     cfg = algorithm_cfg()
     cfg.optim_groups.lr_scale = {"encoders.pix.*": 0.1}
     model = GenericViTPredictor(cfg)
@@ -615,10 +614,6 @@ def test_lr_scale_gives_matching_parameters_their_own_group():
 
 
 def test_mixture_scales_travel_with_the_checkpoint(mixture, tmp_path):
-    from thesis.datasets import build_dataset
-    from thesis.utils.checkpoint import load_checkpoint, save_checkpoint
-    from thesis.utils.normalize import Normalizer
-
     src = build_dataset(source_cfg(*mixture), split="train")
     stats = src.stats
     model = torch.nn.Linear(2, 2)

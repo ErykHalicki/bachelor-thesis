@@ -3,7 +3,6 @@ expert whose parameters process it; one masked self-attention spans every token.
 the experts' weights tied the trunk is bit-for-bit the shared DiT; with them free, an
 expert's loss reaches another expert's weights only through the attention mask."""
 
-
 import pytest
 import torch
 
@@ -27,9 +26,15 @@ def mot_cfg(experts=EXPERTS, base=selfwam_cfg):
     return cfg
 
 
+def trunk_inputs():
+    torch.manual_seed(1)
+    tokens = {"video_context": torch.randn(2, 3, 32), "action_clean": torch.randn(2, 4, 2),
+              "action_chunk": torch.randn(2, 4, 2), "future_video": torch.randn(2, 1, 32)}
+    return tokens, torch.rand(2)
+
+
 def tie_experts(mot, shared):
-    """Copy the shared trunk's weights into EVERY expert of the MoT trunk (and its
-    encoders / projections / heads verbatim), so the two compute the same function."""
+    """Copy the shared trunk's weights into EVERY expert of the MoT trunk."""
     src = shared.state_dict()
     dst = {}
     for key in mot.state_dict():
@@ -53,7 +58,6 @@ def test_experts_build_mot_blocks_with_the_declared_table():
              for n in trunk.stream_order}
     assert owner == {"video_context": "state", "action_clean": "action",
                      "action_chunk": "action", "future_video": "state"}
-    # each stream's tokens all sit in one expert
     for n in trunk.stream_order:
         assert len(set(trunk.all_expert_ids[trunk.stream_slices[n]].tolist())) == 1
 
@@ -84,17 +88,12 @@ def test_group_aliases_resolve_like_attends():
 
 
 def test_tied_experts_reproduce_the_shared_trunk():
-    """The routing is an exact re-arrangement: with every expert holding the shared
-    weights, velocities agree with the shared DiT on the same tokens and timestep."""
     torch.manual_seed(0)
     shared = build_algorithm(selfwam_cfg())
     randomize(shared)
     mot = build_algorithm(mot_cfg())
     tie_experts(mot, shared)
-    torch.manual_seed(1)
-    tokens = {"video_context": torch.randn(2, 3, 32), "action_clean": torch.randn(2, 4, 2),
-              "action_chunk": torch.randn(2, 4, 2), "future_video": torch.randn(2, 1, 32)}
-    t = torch.rand(2)
+    tokens, t = trunk_inputs()
     with torch.no_grad():
         a = shared.predictor(dict(tokens), t)
         b = mot.predictor(dict(tokens), t)
@@ -103,8 +102,7 @@ def test_tied_experts_reproduce_the_shared_trunk():
 
 
 def test_tied_block_matches_dit_block_with_sources_rope_and_mask():
-    """Block-level twin of the above, covering the cross-attention branch, RoPE and a
-    mask -- the paths the trunk-level fixture has no source for."""
+    """Covers the cross-attention branch, RoPE and mask the trunk-level test lacks."""
     hidden, heads, n = 64, 4, 6
     torch.manual_seed(0)
     dit = DiTBlock(hidden, heads, source_dims=[4])
@@ -149,10 +147,7 @@ def test_losses_reach_experts_only_through_the_mask():
                                     "action": ["action_chunk"]}))
     trunk = algo.predictor
     randomize(trunk)
-    torch.manual_seed(1)
-    tokens = {"video_context": torch.randn(2, 3, 32), "action_clean": torch.randn(2, 4, 2),
-              "action_chunk": torch.randn(2, 4, 2), "future_video": torch.randn(2, 1, 32)}
-    t = torch.rand(2)
+    tokens, t = trunk_inputs()
 
     trunk.zero_grad()
     trunk(dict(tokens), t)["future_video"].square().sum().backward()
@@ -166,8 +161,6 @@ def test_losses_reach_experts_only_through_the_mask():
 
 
 def test_subset_integration_matches_full_pass_under_experts():
-    """The routes follow every subset layout: a policy-only pass and a futures-only
-    pass each reproduce the full pass bit-for-bit."""
     algo = build_algorithm(mot_cfg())
     randomize(algo.predictor)
     obs = make_batch()

@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Push-T (state) baselines</title>
+<style>
+body{font-family:"Roboto Mono",ui-monospace,monospace;max-width:1000px;margin:2rem auto;padding:0 1rem;color:#222}
+h1{font-size:1.2rem}h2{font-size:1rem;margin-top:2rem}
+img{width:100%;background:#fff}
+.v{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+video{width:100%;border:1px solid #ccc}
+p{font-size:.85rem;margin:.3rem 0}
+</style>
+<h1>State-based Push-T: baselines, 3 seeds, 13.9 robot hours</h1>
+<h2>Final success, random goals</h2>
+<img src="img/final_random.svg">
+<h2>Final success, demo goals</h2>
+<img src="img/final_demo.svg">
+<h2>Online practice</h2>
+<img src="img/curves.svg">
+<h2>Practice rollouts</h2>
+<div class="v">
+<div><p>SAC, UTD 250, seed 0</p><video src="videos/sac_utd250_seed0_random.mp4" controls loop muted autoplay playsinline></video></div>
+<div><p>GC-Search, seed 1</p><video src="videos/gcsearch_search_seed1_random.mp4" controls loop muted autoplay playsinline></video></div>
+</div>

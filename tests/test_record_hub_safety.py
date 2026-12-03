@@ -1,9 +1,7 @@
 """Upload-safety logic for the b601 recorder: how a local recording folder is classified
-against its Hub copy, and which classifications are allowed to push.
-
-The local and remote sides are both real lerobot-shaped meta/episodes parquet files, so
-the fingerprinting that decides "is the Hub a prefix of this?" is exercised for real; only
-the Hub round trip itself is stubbed."""
+against its Hub copy, and which classifications may push. Both sides are real
+meta/episodes parquet files, so fingerprinting runs for real; only the Hub round trip is
+stubbed."""
 
 import types
 
@@ -14,7 +12,6 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
 record = pytest.importorskip("thesis.scripts.b601.record")
-common = pytest.importorskip("thesis.scripts.b601.common")
 session = pytest.importorskip("thesis.utils.session")
 
 
@@ -48,11 +45,15 @@ def write_episodes(root, rows, *, chunk=0, file=0):
     return path
 
 
-def make_dataset(tmp_path, name, episodes):
-    """A dataset folder holding `episodes` as (length, content) pairs, plus the stand-in
-    for the LeRobotDataset object compare_with_hub is handed."""
-    root = tmp_path / name
+def write_takes(root, episodes):
+    """Write `episodes` given as (length, content) pairs."""
     write_episodes(root, [episode_row(i, length, content=c) for i, (length, c) in enumerate(episodes)])
+
+
+def make_dataset(tmp_path, name, episodes):
+    """A dataset folder plus the stand-in for the LeRobotDataset compare_with_hub is handed."""
+    root = tmp_path / name
+    write_takes(root, episodes)
     return types.SimpleNamespace(
         root=root,
         num_episodes=len(episodes),
@@ -65,8 +66,7 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 @pytest.fixture
 def hub(monkeypatch, tmp_path):
-    """Stub the Hub round trip, so classification is tested without network access. The
-    remote side is still fingerprinted from real parquet files."""
+    """Stub the Hub round trip; the remote side is still fingerprinted from real parquet files."""
 
     def set_remote(episodes=(), no_repo=False, unreachable=None):
         def fetch(_repo_id):
@@ -75,10 +75,7 @@ def hub(monkeypatch, tmp_path):
             if no_repo:
                 return None
             remote_root = tmp_path / "remote"
-            write_episodes(
-                remote_root,
-                [episode_row(i, length, content=c) for i, (length, c) in enumerate(episodes)],
-            )
+            write_takes(remote_root, episodes)
             fingerprints = record.episode_fingerprints(record.episode_metadata_files(remote_root))
             return record.RemoteEpisodes(REVISION, fingerprints)
 
@@ -87,11 +84,31 @@ def hub(monkeypatch, tmp_path):
     return set_remote
 
 
-def test_no_repo_on_hub_is_safe(hub, tmp_path):
-    hub(no_repo=True)
-    c = record.compare_with_hub(make_dataset(tmp_path, "ds", [(10, 1.0), (20, 2.0)]), "me/ds")
-    assert c.status == record.HUB_NO_REPO
-    assert c.safe_to_push
+TWO = [(10, 1.0), (20, 2.0)]
+
+
+@pytest.mark.parametrize(
+    "remote, local, status, divergent_at",
+    [
+        ({"no_repo": True}, TWO, record.HUB_NO_REPO, None),
+        ({"episodes": TWO}, TWO, record.HUB_IN_SYNC, None),
+        ({"episodes": TWO + [(30, 3.0), (40, 4.0)]}, TWO, record.HUB_AHEAD, None),
+        # what counting frames could never see: same episode count and lengths,
+        # different data
+        ({"episodes": TWO}, [(10, 1.0), (20, 9.0)], record.HUB_DIVERGED, 1),
+        # the trap the episode-count check fell into: local is bigger, so it looks
+        # like a clean append, but the shared episodes are different recordings
+        ({"episodes": TWO}, [(10, 7.0), (20, 8.0), (30, 3.0), (40, 4.0)], record.HUB_DIVERGED, 0),
+    ],
+    ids=["no_repo", "in_sync", "hub_ahead", "different_takes", "larger_but_divergent"],
+)
+def test_classification_and_push_safety(hub, tmp_path, remote, local, status, divergent_at):
+    hub(**remote)
+    c = record.compare_with_hub(make_dataset(tmp_path, "ds", local), "me/ds")
+    assert c.status == status
+    assert bool(c.safe_to_push) is (status in (record.HUB_NO_REPO, record.HUB_IN_SYNC))
+    if divergent_at is not None:
+        assert c.first_divergent_episode == divergent_at
 
 
 def test_hub_holding_an_exact_prefix_is_safe_to_append(hub, tmp_path):
@@ -102,41 +119,6 @@ def test_hub_holding_an_exact_prefix_is_safe_to_append(hub, tmp_path):
     assert c.safe_to_push
     assert (c.local_episodes, c.remote_episodes) == (6, 2)
     assert c.revision == REVISION
-
-
-def test_identical_dataset_is_in_sync(hub, tmp_path):
-    hub(episodes=[(10, 1.0), (20, 2.0)])
-    c = record.compare_with_hub(make_dataset(tmp_path, "ds", [(10, 1.0), (20, 2.0)]), "me/ds")
-    assert c.status == record.HUB_IN_SYNC
-    assert c.safe_to_push
-
-
-def test_hub_with_extra_episodes_is_unsafe(hub, tmp_path):
-    hub(episodes=[(10, 1.0), (20, 2.0), (30, 3.0), (40, 4.0)])
-    c = record.compare_with_hub(make_dataset(tmp_path, "ds", [(10, 1.0), (20, 2.0)]), "me/ds")
-    assert c.status == record.HUB_AHEAD
-    assert not c.safe_to_push
-
-
-def test_same_counts_and_lengths_but_different_takes_is_diverged(hub, tmp_path):
-    # what counting frames could never see: two sessions with the same episode
-    # count and lengths, of different data
-    hub(episodes=[(10, 1.0), (20, 2.0)])
-    c = record.compare_with_hub(make_dataset(tmp_path, "ds", [(10, 1.0), (20, 9.0)]), "me/ds")
-    assert c.status == record.HUB_DIVERGED
-    assert not c.safe_to_push
-    assert c.first_divergent_episode == 1
-
-
-def test_larger_local_but_divergent_prefix_is_not_treated_as_append(hub, tmp_path):
-    # the trap the episode-count check fell into: local is bigger, so it looks like
-    # a clean append, but the shared episodes are different recordings
-    hub(episodes=[(10, 1.0), (20, 2.0)])
-    local = [(10, 7.0), (20, 8.0), (30, 3.0), (40, 4.0)]
-    c = record.compare_with_hub(make_dataset(tmp_path, "ds", local), "me/ds")
-    assert c.status == record.HUB_DIVERGED
-    assert not c.safe_to_push
-    assert c.first_divergent_episode == 0
 
 
 def test_unreachable_hub_is_never_mistaken_for_an_empty_one(hub, tmp_path):
@@ -182,25 +164,17 @@ def test_fingerprints_are_ordered_by_episode_index_across_files(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "status",
-    [
-        record.HUB_NO_REPO,
-        record.HUB_IN_SYNC,
-        record.HUB_BEHIND,
-        record.HUB_AHEAD,
-        record.HUB_DIVERGED,
-        record.HUB_UNKNOWN,
-    ],
-)
+ALL_STATUSES = [
+    record.HUB_NO_REPO, record.HUB_IN_SYNC, record.HUB_BEHIND,
+    record.HUB_AHEAD, record.HUB_DIVERGED, record.HUB_UNKNOWN,
+]
+
+
+@pytest.mark.parametrize("status", ALL_STATUSES)
 def test_every_status_reports_all_three_counts_and_a_verdict(status):
     c = record.HubComparison(
-        status,
-        local_episodes=6,
-        remote_episodes=2,
-        revision=REVISION,
-        first_divergent_episode=1,
-        error="boom",
+        status, local_episodes=6, remote_episodes=2, revision=REVISION,
+        first_divergent_episode=1, error="boom",
     )
     lines = record.describe_hub_comparison(c, "me/ds", recorded_episodes=2)
     assert len(lines) >= 2, f"{status} produced no verdict line"
@@ -227,21 +201,21 @@ def test_behind_message_counts_the_gap_not_the_session():
     assert "for 6 total" in body
 
 
-# confirm/confirm_phrase live in common.py, so the stdin they read has to be
-# stubbed there
-def test_confirm_treats_anything_but_yes_as_no(monkeypatch):
+@pytest.mark.parametrize(
+    "ask, answers",
+    [
+        (lambda: record.confirm("go?"),
+         {"y": True, "yes": True, "YES": True, "": False, "n": False, "sure": False}),
+        (lambda: record.confirm_phrase("risky", "overwrite"),
+         {"overwrite": True, "y": False, "": False, "Overwrite": False}),
+    ],
+    ids=["confirm_anything_but_yes_is_no", "confirm_phrase_rejects_a_reflexive_yes"],
+)
+def test_confirmation_prompts(monkeypatch, ask, answers):
     monkeypatch.setattr(session, "flush_pending_stdin", lambda: None)
-    for answer, expected in [("y", True), ("yes", True), ("YES", True),
-                             ("", False), ("n", False), ("sure", False)]:
+    for answer, expected in answers.items():
         monkeypatch.setattr(session, "prompt", lambda _text, a=answer: a)
-        assert record.confirm("go?") is expected
-
-
-def test_confirm_phrase_rejects_a_reflexive_yes(monkeypatch):
-    monkeypatch.setattr(session, "flush_pending_stdin", lambda: None)
-    for answer, expected in [("overwrite", True), ("y", False), ("", False), ("Overwrite", False)]:
-        monkeypatch.setattr(session, "prompt", lambda _text, a=answer: a)
-        assert record.confirm_phrase("risky", "overwrite") is expected
+        assert ask() is expected
 
 
 def test_archive_moves_the_folder_aside_instead_of_deleting(tmp_path):

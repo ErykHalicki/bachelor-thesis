@@ -23,19 +23,12 @@ def test_group_key_splits_motor_from_field():
 
 def test_snapshot_transposes_rows_onto_a_shared_time_axis():
     m = TimeSeriesPanel()
-    m.push({"a/x": 1.0, "a/y": 2.0}, t=10.0)
+    m.push({"a/x": 1.0}, t=10.0)
     m.push({"a/x": 3.0, "a/y": 4.0}, t=10.1)
     snap = m.snapshot()
 
     assert snap["t"] == [0.0, 0.1]
-    assert snap["series"] == {"a/x": [1.0, 3.0], "a/y": [2.0, 4.0]}
-
-
-def test_series_appearing_late_is_padded_with_nulls():
-    m = TimeSeriesPanel()
-    m.push({"a/x": 1.0}, t=0.0)
-    m.push({"a/x": 2.0, "a/y": 9.0}, t=0.1)
-    assert m.snapshot()["series"] == {"a/x": [1.0, 2.0], "a/y": [None, 9.0]}
+    assert snap["series"] == {"a/x": [1.0, 3.0], "a/y": [None, 4.0]}, "late series pad with nulls"
 
 
 def test_non_finite_values_are_dropped_not_raised():
@@ -115,8 +108,15 @@ def test_dry_run_returns_before_the_dataset_root_is_touched(tmp_path, monkeypatc
     import thesis.scripts.b601.record as record
 
     called = {}
+
+    def forbidden(name):
+        def fail(*args, **kwargs):
+            called[name] = True
+            raise AssertionError(f"dry run reached {name}")
+        return fail
+
     for name in ("LeRobotDataset", "LeRobotDatasetMetadata", "archive_dataset_root"):
-        monkeypatch.setattr(record, name, _forbidden(name, called))
+        monkeypatch.setattr(record, name, forbidden(name))
     monkeypatch.setattr(record, "build_cameras", lambda cams: {})
     monkeypatch.setattr(record, "build_arms", lambda cfg, cams: ("robot", "teleop"))
     monkeypatch.setattr(record, "make_default_processors", lambda: (None, None, None))
@@ -131,13 +131,6 @@ def test_dry_run_returns_before_the_dataset_root_is_touched(tmp_path, monkeypatc
 
     assert called == {"teleop": True}
     assert not (tmp_path / "never").exists()
-
-
-def _forbidden(name, called):
-    def fail(*args, **kwargs):
-        called[name] = True
-        raise AssertionError(f"dry run reached {name}")
-    return fail
 
 
 def test_record_tap_passes_values_through_untouched():
@@ -176,11 +169,10 @@ class NotePanel(StreamPanel):
 
 @pytest.fixture
 def served():
-    """A server on an ephemeral port, torn down after the test."""
+    """A server on an ephemeral port, so tests never collide with a real stream."""
     servers = []
 
     def start(panels):
-        # port 0 lets the OS pick a free one, so tests never collide with a real stream
         server = start_stream(panels, port=0)
         servers.append(server)
         return server, f"http://127.0.0.1:{server.server.server_address[1]}"
@@ -210,22 +202,15 @@ def test_manifest_describes_every_panel_and_routes_to_it(served):
     assert get(f"{base}/")[1].startswith(b"<!doctype html>")
 
 
-def test_external_assets_are_served_and_nothing_else_is(served):
+def test_external_assets_are_served_and_unknown_routes_are_not(served):
     _, base = served([NotePanel("n")])
     status, body = get(f"{base}/external/uplot.js")
     assert status == 200 and b"uPlot" in body
     assert get(f"{base}/external/uplot.css")[0] == 200
-    for path in ("/external/../page.py", "/external/uplot.LICENSE", "/external/"):
+    for path in ("/external/../page.py", "/external/uplot.LICENSE", "/external/", "/panel/nope"):
         with pytest.raises(urllib.error.HTTPError) as e:
             get(f"{base}{path}")
         assert e.value.code == 404
-
-
-def test_unknown_route_is_404(served):
-    _, base = served([NotePanel("n")])
-    with pytest.raises(urllib.error.HTTPError) as e:
-        get(f"{base}/panel/nope")
-    assert e.value.code == 404
 
 
 def test_close_closes_every_panel(served):

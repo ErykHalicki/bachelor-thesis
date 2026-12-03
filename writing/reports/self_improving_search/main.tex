@@ -1,0 +1,185 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amssymb, bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, fit}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../../visuals/self_practice/}}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\title{Self-Improving Goal-Conditioned Search with a Learned World Model}
+\author{Proposal}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\section{Problem}
+Robot policies trained by imitation cannot learn from their own rollouts: a rollout is not a
+demonstration, failures carry no label, and reinforcement learning needs an engineered reward.
+DISCO~\cite{disco} shows that search distilled into a policy and value keeps improving, but it
+searches a physics simulator with known assets and an engineered progress score. We keep DISCO's
+search-and-distill loop, replace the simulator with a learned JEPA world model (LeWM~\cite{lewm} in
+simulation, RoboJEPA-style~\cite{robojepa} pretraining for the arm), and replace the reward with a
+transitive goal value (TRL~\cite{trl}) learned from hindsight-relabeled trajectories. Every real
+episode improves the world model, the value, and the policy, including on goals never seen in
+training.
+
+\section{Method}
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{\input{../../visuals/self_practice/architecture.tex}}
+\caption{An encoder maps observation and goal images to latents. MCTS in the latent space
+widens nodes with samples from the HT policy, expands them with the world model, and scores
+leaves with the goal value. The policy mean is executed directly when its scale and the
+world-model surprise are both low. Only real transitions are stored; hindsight relabeling turns
+them into goal-reaching data, and all modules are trained between episodes. No reward is used.}
+\end{figure}
+
+\paragraph{Notation.} Encoder $\mathbf{h} = E(\mathbf{o})$, projector $\mathbf{z} = P(\mathbf{h})$,
+predictor $f$, action chunks $\mathbf{a}_t$ of $k$ control steps, goal latent
+$\mathbf{z}_g = P(E(\mathbf{o}_g))$. Batches $H, Z$ stack $\mathbf{h}, \mathbf{z}$.
+
+\paragraph{World model} (LeWM~\cite{lewm} with SADL~\cite{sadl}). End to end, with SIGReg as the
+demand regularizer on the projector output and SADL's one-sided supply regularizer on the encoder:
+\begin{align}
+\mathcal{L}_{f} &= \sum_t \big\lVert f(\mathbf{z}_{t-h+1:t}, \mathbf{a}_{t-h+1:t}) - \mathbf{z}_{t+1} \big\rVert_2^2
+  + \lambda_D\, \mathrm{SIGReg}(Z) + \lambda_S\, S\big(H, \mathrm{sg}(Z)\big), \\
+S &= \Big[\log \tfrac{q + \varepsilon}{k + \varepsilon}\Big]_+^2, \quad
+q = \sqrt{q_{\text{reg}}\, q_{\text{exc}}}, \quad k = \min\{k_{\text{exc}}, k_{\text{tr}}\},
+\end{align}
+where $q$ is the variation the projector output demands (how well SIGReg is satisfied and the
+excitation of $Z$) and $k$ the variation the encoder supplies (excitation of $H$ and its
+transmission to $Z$). $S$ is zero unless supply falls short, so it only acts against collapse,
+which continual updates make likely (whole-encoder adaptation without it collapsed in our Push-T
+runs).
+
+\paragraph{Goal value} (TRL~\cite{trl}). Reward-free: $V(\mathbf{z}, \mathbf{z}_g) \approx \gamma^{d(\mathbf{z}, \mathbf{z}_g)}$,
+with $d$ the number of chunks to the goal. In deterministic environments $d$ obeys the triangle
+inequality $d(s, g) \le d(s, w) + d(w, g)$, so $V(s, g) \ge V(s, w)\,V(w, g)$ with equality for
+waypoints $w$ on a shortest path. TRL turns this into a divide-and-conquer update: for a stored
+trajectory $\mathbf{z}_{0:T}$, sample $i < j$ and a waypoint $k \sim \mathcal{U}\{i, \dots, j-1\}$ from
+the same trajectory, and regress with an expectile, which approximates the max over waypoints
+using only waypoints seen in the data:
+\begin{equation}
+\mathcal{L}_V = \mathbb{E}_{\tau,\, i<j,\, k}\Big[ w_{ij}\; \ell^\kappa\big(\bar V(\mathbf{z}_i, \mathbf{z}_k)\,\bar V(\mathbf{z}_k, \mathbf{z}_j) - V(\mathbf{z}_i, \mathbf{z}_j)\big) \Big],
+\qquad \ell^\kappa(u) = |\kappa - \mathbf{1}[u < 0]|\, u^2 ,
+\end{equation}
+with target network $\bar V$, base cases $\bar V(\mathbf{z}_a, \mathbf{z}_b) = \gamma^{b-a}$ when $b - a \le 1$, and
+$w_{ij} = (1 + \log_\gamma V(\mathbf{z}_i, \mathbf{z}_j))^{-\lambda}$ to fit short segments first. Value
+propagates in $O(\log T)$ backups instead of TD's $O(T)$, which matters for long goal distances.
+Expectile TD, $\ell^\kappa\big(\gamma\, \bar V(\mathbf{z}_{t+1}, \mathbf{z}_g) - V(\mathbf{z}_t, \mathbf{z}_g)\big)$ on relabeled goals, is the
+ablation.
+
+\paragraph{HT policy}~\cite{ht}. One forward pass gives the action chunk $\bm{\mu} \in \mathbb{R}^d$ and a
+single positive scale $\sigma$ shared by its $d$ coordinates, $\bm{\mu}, \sigma = \pi(\mathbf{z}_t, \mathbf{z}_g)$.
+It is trained by heteroscedastic Student-$t$ regression on executed chunks with relabeled goals:
+\begin{equation}
+\mathcal{L}_\pi = \mathbb{E}\Big[\, d \log \sigma
+  + \frac{\nu + d}{2} \log\Big(1 + \frac{\lVert \mathbf{a} - \bm{\mu} \rVert^2}{\nu\, \sigma^2}\Big)\Big],
+  \qquad \nu = 4d .
+\end{equation}
+Executed chunks come from search, so they are better than the policy's own proposals; this is
+the improvement step, as in expert iteration.
+
+\paragraph{Search} (DISCO). Progressive widening adds a child to node $v$ while
+$|\mathrm{children}(v)| < \kappa N(v)^\alpha$, with action $\hat{\mathbf{a}} \sim t_\nu(\bm{\mu}, \bm{\sigma})$
+from the policy at that node, and the world model predicts its latent. Selection is UCT,
+\begin{equation}
+b^\star = \argmax_{b} \; Q(b) + C \sqrt{\log(N(v) + 1) / (N(b) + 1)},
+\end{equation}
+with unvisited children initialized to $V(\hat{\mathbf{z}}_b, \mathbf{z}_g)$ and leaves evaluated by
+$V$, without rollouts. The robot executes the most visited root child. All search choices (selection rule, action
+choice, MCTS vs.\ MPPI) are ablations.
+
+\paragraph{Training data.} Only real transitions are distilled; imagined successes are never
+trained on. A model error that search exploits is executed, and its true outcome becomes training
+data, so exploitation turns into exploration.
+
+\section{Data}
+\begin{itemize}
+  \item \textbf{Seed (optional, offline, reward-free).} First experiments run online from scratch in simulation, with random-action warmup episodes. Push-T: the LeWM dataset and random or play rollouts from
+    stable-envs. OGBench: its standard datasets (navigate, stitch, play, noisy). Real arm: Open-X and DROID
+    (already converted to LeRobot) to pretrain encoder and world model, plus a few hours of
+    teleoperated play on our arm.
+  \item \textbf{Online.} The agent's own episodes, one at a time with resets: stable-envs in simulation,
+    the arm in the real world. Goals are images, from held-out data or given by the user.
+\end{itemize}
+
+\section{Evaluation}
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{p{2.1cm}p{6.6cm}p{6.3cm}}
+\toprule
+Domain & Tasks & Baselines \\
+\midrule
+Push-T (sim) & LeWM protocol (goal 25 steps, budget 50); goal distances 5--100; reversed
+  trajectories; mid-episode kicks; blur and noise shifts
+  & LeWM + CEM (frozen), AdaJEPA, HT policy only, GCSL (relabeling without search),
+  frozen-model DISCO \\
+OGBench (pixels) & Maze navigation (stitch datasets) and cube, scene, puzzle manipulation; the
+  standard five goals per environment
+  & GCBC, GCIQL, HIQL, QRL, CRL, LeWM + CEM \\
+Real arm & Pick and place; the reverse of a demonstrated task; recovery after a perturbation;
+  an unseen object & HT policy fine-tuned on the same data, LeWM + CEM \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Metrics.} Success against the number of the agent's own episodes (the learning curve); success on
+the first attempt at a new goal type and after $n$ attempts; world-model error on visited states;
+encoder effective rank.
+
+\paragraph{Hypotheses.}
+\textbf{H1.} With search, success on a fixed goal set rises with own episodes, while frozen and
+search-free variants stay flat.
+\textbf{H2.} The improvement transfers to unseen goal types (longer distances, reversed tasks,
+perturbations).
+\textbf{H3.} SIGReg + SADL keeps the encoder from collapsing under continual updates.
+
+\paragraph{Ablations.} Value (TRL / expectile TD / CRL, QRL); search (MCTS / MPPI / CEM, action
+choice); distillation (real only vs.\ plus imagined); SADL on/off; fast path on/off; seed data size,
+including no demonstrations.
+
+\section{Related work}
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{p{3.1cm}p{6.6cm}p{5.8cm}}
+\toprule
+Work & Has & Lacks \\
+\midrule
+DISCO~\cite{disco} & tree search distilled into policy and value; real-robot transfer & learned dynamics, reward-free signal, online learning \\
+TD-MPC2~\cite{tdmpc2} & learned latent model, value, policy prior, online learning & reward-free goals, long-horizon search \\
+LeWM~\cite{lewm}, AdaJEPA~\cite{adajepa} & JEPA model, planning to new goal images & learning from own rollouts across episodes \\
+RoboJEPA~\cite{robojepa} & action-conditioned JEPA world model pretrained on a large robot mixture & learning from own rollouts; frozen encoder \\
+TRL~\cite{trl} & reward-free goal value that scales to long horizons & a model, search, online data \\
+Act2Goal~\cite{act2goal} & reward-free online adaptation with hindsight relabeling & search as the improvement step \\
+GCSL~\cite{gcsl}, HER~\cite{her} & hindsight relabeling of own rollouts & a model and search; plateau at data quality \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{thebibliography}{9}\small
+\bibitem{disco} K.~Saha et al. DISCO: Distilled Tree Search over Continuous Actions. CoRL 2026, arXiv:2610.25785.
+\bibitem{lewm} L.~Maes et al. LeWorldModel: Stable End-to-End JEPA from Pixels. arXiv:2603.19312, 2026.
+\bibitem{sadl} J.~Sun et al. SADL: On the Demand-Supply Geometry of Representation Collapse. arXiv:2611.21596, 2026.
+\bibitem{ht} Y.~Zhou et al. Residual Modeling Closes the Regression and Generative Policy Gap in Robot Learning. 2026.
+\bibitem{adajepa} Y.~Wang et al. AdaJEPA: An Adaptive Latent World Model. arXiv:2606.32026, 2026.
+\bibitem{tdmpc2} N.~Hansen, H.~Su, X.~Wang. TD-MPC2: Scalable, Robust World Models for Continuous Control. ICLR 2024.
+\bibitem{act2goal} Act2Goal: From World Model To General Goal-conditioned Policy. arXiv:2512.23541.
+\bibitem{gcsl} D.~Ghosh et al. Learning to Reach Goals via Iterated Supervised Learning. ICLR 2021.
+\bibitem{her} M.~Andrychowicz et al. Hindsight Experience Replay. NeurIPS 2017.
+\bibitem{trl} S.~Park, A.~Oberai, P.~Atreya, S.~Levine. Transitive RL: Value Learning via Divide and Conquer. ICLR 2026, arXiv:2510.22512.
+\bibitem{robojepa} A.~Zholus et al. RoboJEPA: Scaling Robotic Latent World Models. arXiv:2610.10515, 2026.
+\end{thebibliography}
+
+\end{document}

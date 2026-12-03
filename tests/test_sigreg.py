@@ -1,34 +1,19 @@
 import pytest
 import torch
+from omegaconf import OmegaConf
 
-from thesis.algorithms.losses import SIGReg
+from thesis.algorithms import build_algorithm
+from thesis.algorithms.losses import SIGReg, SIGRegLoss, build_loss_term
+from thesis.utils.spec import LAST
 
-
-@pytest.fixture
-def sigreg():
-    return SIGReg(knots=17, num_proj=1024, dtype=torch.float32)
-
-
-def test_gaussian_loss_is_low(sigreg):
-    proj = torch.randn(256, 4, 768)
-    loss = sigreg(proj)
-    assert loss.item() < 5.0, f"Expected low loss for N(0,1) input, got {loss.item():.4f}"
+from test_spec import GRID_ROPE, ROPE
 
 
-def test_uniform_loss_is_high(sigreg):
-    proj = torch.rand(256, 4, 768) * 6 - 3
-    loss = sigreg(proj)
-    assert loss.item() > 20.0, f"Expected high loss for uniform input, got {loss.item():.4f}"
-
-
-def test_wide_gaussian_loss_is_high(sigreg):
-    proj = torch.randn(256, 4, 768) * 5.0
-    loss = sigreg(proj)
-    assert loss.item() > 100.0, f"Expected high loss for N(0,25) input, got {loss.item():.4f}"
-
-
-
-from thesis.algorithms.losses import SIGRegLoss, build_loss_term
+def test_sigreg_is_low_only_for_standard_gaussian_input():
+    sigreg = SIGReg(knots=17, num_proj=1024, dtype=torch.float32)
+    assert sigreg(torch.randn(256, 4, 768)).item() < 5.0
+    assert sigreg(torch.rand(256, 4, 768) * 6 - 3).item() > 20.0
+    assert sigreg(torch.randn(256, 4, 768) * 5.0).item() > 100.0
 
 
 def _ctx(z):
@@ -50,14 +35,9 @@ def test_per_timestep_equals_pooled_for_single_frame():
 
 
 def test_per_timestep_penalizes_frame_position_shift():
-    """Each frame's mean is offset along one direction, with the within-frame spread
-    shrunk so the mixture over frames is still N(0, I). Pooling therefore sees the target
-    exactly and is blind; only conditioning on the frame reveals the drift.
-
-    Confining the offset to a single direction of a 64-d space is what makes pooled blind:
-    spread over every dimension, the mixture's higher moments drift far enough for the
-    pooled statistic to catch it too.
-    """
+    """Per-frame means offset along ONE direction, spread shrunk so the mixture over frames
+    is still N(0, I): pooling is blind, only conditioning on the frame sees the drift.
+    Spread over every dimension, the higher moments would let pooled catch it too."""
     b, t, d, share = 256, 4, 64, 0.5
     torch.manual_seed(0)
     u = torch.randn(d)
@@ -79,34 +59,32 @@ def test_per_timestep_penalizes_frame_position_shift():
     assert lt > 1.7, f"per-timestep {lt:.2f} should price the per-frame drift"
 
 
-def test_per_timestep_requires_frame_count():
-    with pytest.raises(AssertionError):
-        SIGRegLoss(["s"], 1.0, statistic="per_timestep", stream_frames={})
+@pytest.mark.parametrize("streams, kw, exc, match", [
+    (["s"], dict(statistic="per_timestep", stream_frames={}), AssertionError, None),
+    (["a"], dict(concat="diagonal"), AssertionError, "unknown concat"),
+    (["a"], dict(concat="temporal", stream_frames={}), AssertionError, "frame count"),
+    (["a", "b"], dict(stream_dims={"a": 8}), ValueError, "latent dim of every stream"),
+    (["a", "b"], dict(stream_dims={"a": 8, "b": 16}), ValueError, "equal stream dims"),
+], ids=["per-timestep-frames", "unknown-concat", "concat-frames", "missing-dim", "unequal-dims"])
+def test_sigreg_loss_rejects_bad_options(streams, kw, exc, match):
+    with pytest.raises(exc, match=match):
+        SIGRegLoss(streams, 1.0, **kw)
 
 
-def test_build_loss_term_passes_statistic():
+def test_build_loss_term_passes_statistic_and_concat():
     term = build_loss_term(
         {"type": "sigreg", "streams": ["s"], "weight": 0.09, "statistic": "per_timestep"},
         [], stream_dims={"s": 32}, stream_frames={"s": 4},
     )
     assert term.statistic == "per_timestep"
-    loss = term(_ctx(torch.randn(32, 4, 32)))
-    assert torch.isfinite(loss)
-
-
-
-from omegaconf import OmegaConf
-
-from thesis.algorithms import build_algorithm
-
-GRID_ROPE = {"time": {"share": 0.5, "min_period": 4.0, "max_period": 256.0},
-             "height": {"share": 0.25, "period": "auto"},
-             "width": {"share": 0.25, "period": "auto"}}
-
-ROPE = {"time": {"share": 0.4, "period": "auto"},
-        "seq": {"share": 0.2, "period": "auto"},
-        "height": {"share": 0.2, "min_period": 4.0, "max_period": 64.0},
-        "width": {"share": 0.2, "min_period": 4.0, "max_period": 64.0}}
+    assert torch.isfinite(term(_ctx(torch.randn(32, 4, 32))))
+    term = build_loss_term(
+        {"type": "sigreg", "streams": ["a", "b"], "weight": 0.09,
+         "statistic": "per_timestep", "concat": "temporal"},
+        [], stream_dims={"a": 8, "b": 8}, stream_frames={"a": 2, "b": 3},
+    )
+    assert term.concat == "temporal"
+    assert term.label.endswith("_per_timestep_temporal")
 
 
 def _var_algo():
@@ -140,9 +118,8 @@ def test_variance_logs_reported_for_token_streams():
 
 
 def test_variance_measures_context_and_future_as_one_family():
-    """Streams sharing a `from:` field concatenate along time and are measured jointly
-    under the members' common prefix -- the estimate covers the full context+future
-    trajectory, not each half individually."""
+    """Streams sharing a `from:` field are measured jointly over the full context+future
+    trajectory, under the members' common prefix."""
     algo, (B, S, D) = _var_algo(), (64, 3, 16)
     algo._stream_axes = {"cam_context": (2, S), "cam_future": (4, S)}
     algo.conditioning = {"cam_context": {"from": "observation.images.cam"}}
@@ -160,8 +137,7 @@ def test_variance_measures_context_and_future_as_one_family():
 
 
 def test_variance_is_one_for_independent_tokens_and_zero_when_collapsed():
-    """The diagnostic exists to separate correlated-but-varying from constant, which a
-    SIGReg term cannot: both read as a reduced effective sample count there."""
+    """Separates correlated-but-varying from constant, which SIGReg cannot."""
     algo, (B, T, S, D) = _var_algo(), (256, 4, 9, 16)
     torch.manual_seed(0)
     g = torch.randn(B, T, S, D)
@@ -192,8 +168,6 @@ def test_variance_logs_skipped_for_scalar_grid_streams():
     assert _logs(algo, torch.randn(32, 1, 9, 8), 1, 9).keys() == {"var/x/spatial"}
 
 
-
-
 def _grid(b=384, t=4, s=4, d=48, seed=0):
     torch.manual_seed(seed)
     return torch.randn(b, t, s, d)
@@ -207,34 +181,27 @@ def _stat(statistic, z, t):
     return term(_ctx(z.reshape(b, -1, d))).item()
 
 
-def test_per_spatial_catches_temporal_collapse_that_per_timestep_misses():
-    """The two statistics are transposes: separating an axis prices drift along it,
-    pooling an axis prices dependence along it. Only per_spatial pools time, so only it
-    sees a stream that is constant over time."""
-    t, s = 4, 4
-    g = _grid(t=t, s=s)
-    frozen_in_time = g[:, :1].repeat(1, t, 1, 1)
-    assert _stat("per_spatial", frozen_in_time, t) > 2.5 * _stat("per_spatial", g, t)
-    assert _stat("per_timestep", frozen_in_time, t) < 1.5 * _stat("per_timestep", g, t)
-
-
-def test_per_timestep_catches_grid_collapse_that_per_spatial_misses():
-    t, s = 4, 4
-    g = _grid(t=t, s=s)
-    frozen_in_space = g[:, :, :1].repeat(1, 1, s, 1)
-    assert _stat("per_timestep", frozen_in_space, t) > 2.5 * _stat("per_timestep", g, t)
-    assert _stat("per_spatial", frozen_in_space, t) < 1.5 * _stat("per_spatial", g, t)
+@pytest.mark.parametrize("freeze, catches, misses", [
+    (lambda g: g[:, :1].repeat(1, 4, 1, 1), "per_spatial", "per_timestep"),
+    (lambda g: g[:, :, :1].repeat(1, 1, 4, 1), "per_timestep", "per_spatial"),
+], ids=["frozen-in-time", "frozen-in-space"])
+def test_each_statistic_catches_the_collapse_the_other_misses(freeze, catches, misses):
+    """The statistics are transposes: separating an axis prices drift along it, pooling an
+    axis prices dependence along it."""
+    t = 4
+    g = _grid(t=t, s=4)
+    frozen = freeze(g)
+    assert _stat(catches, frozen, t) > 2.5 * _stat(catches, g, t)
+    assert _stat(misses, frozen, t) < 1.5 * _stat(misses, g, t)
 
 
 def test_per_spatial_equals_pooled_for_a_single_grid_position():
-    """With one token per step there is no grid axis to separate, so the per-position bag
-    IS the pooled bag -- which is why a [1, 1] stream can use either name."""
+    """Why a [1, 1] stream can use either name."""
     z = _grid(t=4, s=1)
     assert _stat("per_spatial", z, 4) == pytest.approx(_stat("pooled", z, 4), rel=1e-9)
 
 
 def test_statistic_qualifies_the_label_so_terms_do_not_collide():
-    """Two terms regularizing one set of streams along different axes must log separately."""
     streams = ["a", "b"]
     kw = dict(stream_frames={"a": 2, "b": 2}, stream_dims={"a": 8, "b": 8})
     pooled = SIGRegLoss(streams, 1.0, stream_dims={"a": 8, "b": 8})
@@ -244,12 +211,9 @@ def test_statistic_qualifies_the_label_so_terms_do_not_collide():
     assert pooled.label == "sigreg_a_b", "the default statistic keeps the original name"
 
 
-
-
 def test_concat_temporal_matches_scoring_one_joined_stream():
-    """le-wm encodes the whole window at once and calls SIGReg once on it. Joining a
-    context and future stream on the time axis must reproduce that exactly, rather than
-    summing two separately-normalized terms."""
+    """le-wm calls SIGReg once on the whole window; joining context and future on time must
+    reproduce that exactly. No stream_times given, so no slice is dropped."""
     b, d = 256, 32
     torch.manual_seed(0)
     ctx_z, fut_z = torch.randn(b, 2, d), torch.randn(b, 3, d)
@@ -266,7 +230,6 @@ def test_concat_temporal_matches_scoring_one_joined_stream():
 
 
 def test_concat_none_is_the_sum_of_separate_terms():
-    """Default stays additive, so grouping streams into one term is purely cosmetic."""
     b, d, t = 256, 32, 3
     torch.manual_seed(0)
     za, zb = torch.randn(b, t, d), torch.randn(b, t, d)
@@ -290,8 +253,7 @@ def test_concat_none_is_the_sum_of_separate_terms():
 
 
 def test_concat_prices_streams_collapsing_onto_each_other():
-    """Summed terms never compare streams, so two identical cameras cost nothing. Joining
-    them puts both in one bag, where the duplication reads as a halved sample count."""
+    """Summed terms never compare streams; joined, duplication reads as a halved sample count."""
     b, d, t = 256, 32, 3
     torch.manual_seed(0)
     za, zb = torch.randn(b, t, d), torch.randn(b, t, d)
@@ -318,27 +280,9 @@ def test_concat_requires_the_other_axes_to_match():
         term({"latent": {"a": torch.randn(b, 2, d), "b": torch.randn(b, 3, d)}})
 
 
-def test_concat_is_rejected_when_unknown_and_needs_frame_counts():
-    with pytest.raises(AssertionError, match="unknown concat"):
-        SIGRegLoss(["a"], 1.0, concat="diagonal")
-    with pytest.raises(AssertionError, match="frame count"):
-        SIGRegLoss(["a"], 1.0, concat="temporal", stream_frames={})
-
-
-def test_build_loss_term_passes_concat():
-    term = build_loss_term(
-        {"type": "sigreg", "streams": ["a", "b"], "weight": 0.09,
-         "statistic": "per_timestep", "concat": "temporal"},
-        [], stream_dims={"a": 8, "b": 8}, stream_frames={"a": 2, "b": 3},
-    )
-    assert term.concat == "temporal"
-    assert term.label.endswith("_per_timestep_temporal")
-
-
 def test_concat_temporal_deduplicates_overlapping_windows():
-    """A shift-by-one target overlaps its own context (le-wm: frames -1, 0 of -2..0 and
-    -1..1). Those are one moment of one timestream, so joining must score the union of
-    distinct times, not the concatenation."""
+    """A shift-by-one target overlaps its own context (le-wm: -2..0 and -1..1); joining must
+    score the union of distinct times, not the concatenation."""
     b, d = 256, 32
     torch.manual_seed(0)
     ctx_z, fut_z = torch.randn(b, 3, d), torch.randn(b, 3, d)
@@ -358,27 +302,8 @@ def test_concat_temporal_deduplicates_overlapping_windows():
     assert got == pytest.approx(ref({"latent": {"w": union}}).item(), rel=1e-9)
 
 
-def test_concat_temporal_without_times_keeps_every_slice():
-    """Times are what identify a shared frame; with none supplied nothing is dropped."""
-    b, d = 128, 16
-    torch.manual_seed(0)
-    za, zb = torch.randn(b, 3, d), torch.randn(b, 3, d)
-    kw = dict(num_proj=128, statistic="per_timestep", stream_frames={"a": 3, "b": 3},
-              concat="temporal", stream_dims={"a": d, "b": d})
-    joined = SIGRegLoss(["a", "b"], 1.0, **kw)
-    ref = SIGRegLoss(["w"], 1.0, num_proj=128, statistic="per_timestep",
-                     stream_frames={"w": 6}, stream_dims={"w": d})
-    torch.manual_seed(1)
-    got = joined({"latent": {"a": za, "b": zb}}).item()
-    torch.manual_seed(1)
-    expected = ref({"latent": {"w": torch.cat([za, zb], 1)}}).item()
-    assert got == pytest.approx(expected, rel=1e-9)
-
-
 def test_stream_times_survive_the_last_sentinel():
-    """`index: "last"` parses to a string, not an offset; it must stay usable as a frame
-    identity so two streams sharing the goal frame still dedupe."""
-    from thesis.utils.spec import LAST
+    """`index: "last"` parses to a string; it must stay usable as a frame identity."""
     b, d = 64, 16
     torch.manual_seed(0)
     goal = torch.randn(b, 1, d)
@@ -390,12 +315,8 @@ def test_stream_times_survive_the_last_sentinel():
     assert torch.isfinite(out)
 
 
-
-
 def test_head_defaults_to_a_square_identity_projection():
-    """Omitting proj_dim now gives a square head rather than none, so the backbone is
-    always freed from making its raw features isotropic-Gaussian. Identity init keeps that
-    default numerically neutral until the head learns."""
+    """Identity init keeps the default head numerically neutral until it learns."""
     d = 24
     term = SIGRegLoss(["s"], 1.0, num_proj=64, stream_dims={"s": d})
     assert term.head.weight.shape == (d, d)
@@ -409,13 +330,6 @@ def test_proj_dim_still_narrows_and_is_randomly_initialized():
     term = SIGRegLoss(["s"], 1.0, num_proj=64, stream_dims={"s": d}, proj_dim=proj)
     assert term.head.weight.shape == (proj, d)
     assert not torch.equal(term.head.weight, torch.zeros(proj, d))
-
-
-def test_head_needs_every_stream_dim_and_rejects_mismatched_ones():
-    with pytest.raises(ValueError, match="latent dim of every stream"):
-        SIGRegLoss(["a", "b"], 1.0, stream_dims={"a": 8})
-    with pytest.raises(ValueError, match="equal stream dims"):
-        SIGRegLoss(["a", "b"], 1.0, stream_dims={"a": 8, "b": 16})
 
 
 def test_head_trains_and_is_the_only_thing_the_term_owns():

@@ -45,7 +45,6 @@ def test_a_nonzero_fraction_always_holds_out_at_least_one_episode():
 
 
 def test_split_never_holds_out_the_last_episode():
-    assert split_episodes(range(3), 0.99, "train") == split_episodes(range(3), 0.99, "train")
     assert len(split_episodes(range(3), 0.99, "train")) == 1
 
 
@@ -55,15 +54,15 @@ def test_zero_fraction_leaves_training_whole_and_refuses_a_val_split():
         split_episodes(range(10), 0.0, "val")
 
 
-def test_out_of_range_fraction_is_rejected():
-    for bad in (-0.1, 1.0, 2.0):
-        with pytest.raises(ValueError, match="validation_split"):
-            split_episodes(range(10), bad, "train")
-
-
-def test_unknown_split_name_is_rejected():
-    with pytest.raises(ValueError, match="split must be"):
-        split_episodes(range(10), 0.1, "test")
+@pytest.mark.parametrize(("fraction", "split", "message"), [
+    (-0.1, "train", "validation_split"),
+    (1.0, "train", "validation_split"),
+    (2.0, "train", "validation_split"),
+    (0.1, "test", "split must be"),
+])
+def test_bad_split_arguments_are_rejected(fraction, split, message):
+    with pytest.raises(ValueError, match=message):
+        split_episodes(range(10), fraction, split)
 
 
 def test_split_is_rejected_for_backends_without_episodes():
@@ -73,8 +72,6 @@ def test_split_is_rejected_for_backends_without_episodes():
 
 
 class _CountingModel(torch.nn.Module):
-    """Reports a per-item loss of 1.0 and counts the items it saw, so the eval's
-    averaging and its batch cap can both be checked."""
 
     def __init__(self):
         super().__init__()
@@ -105,17 +102,17 @@ class _FakeSource:
 def offline_cfg(monkeypatch):
     import thesis.datasets as datasets_mod
 
-    calls = {}
+    calls = {"n": 10}
 
     def fake_build(cfg, norm_stats_override=None, augment=True, split=None):
         calls.update(augment=augment, split=split, stats=norm_stats_override)
-        return _FakeSource()
+        return _FakeSource(calls["n"])
 
     monkeypatch.setattr(datasets_mod, "build_dataset", fake_build)
     return calls
 
 
-def test_offline_eval_averages_loss_over_the_held_out_split(offline_cfg):
+def test_offline_eval_averages_the_unaugmented_val_split_with_training_stats(offline_cfg):
     model = _CountingModel()
     model.norm_stats = {"x": {"mean": [0.0], "std": [1.0]}}
     cfg = OmegaConf.create({"backend": "offline", "dataset": {}, "batch_size": 4})
@@ -124,12 +121,6 @@ def test_offline_eval_averages_loss_over_the_held_out_split(offline_cfg):
     assert result.metrics["loss/term"] == pytest.approx(0.25)
     assert result.metrics["holdout_samples"] == 10
     assert "ignored" not in result.metrics
-
-
-def test_offline_eval_scores_the_val_split_unaugmented_with_training_stats(offline_cfg):
-    model = _CountingModel()
-    model.norm_stats = {"x": {"mean": [0.0], "std": [1.0]}}
-    OfflineEval(OmegaConf.create({"backend": "offline", "dataset": {}})).run(model)
     assert offline_cfg["split"] == "val"
     assert offline_cfg["augment"] is False
     assert offline_cfg["stats"] == model.norm_stats
@@ -146,8 +137,6 @@ def test_max_batches_caps_the_work(offline_cfg):
 
 
 def _capped_sample(offline_cfg, seed):
-    """Which dataset items a capped run actually scores. _FakeSource returns its index
-    as data, so the batch contents name them."""
     seen = []
 
     class _Recorder(_CountingModel):
@@ -162,13 +151,10 @@ def _capped_sample(offline_cfg, seed):
     return seen
 
 
-def test_a_capped_run_samples_the_split_rather_than_its_first_episodes(offline_cfg):
+def test_a_capped_run_samples_a_fixed_subset_rather_than_its_first_episodes(offline_cfg):
     # samples are laid out episode by episode, so scoring items 0..3 would score
     # the lowest-indexed held-out episode and nothing else
     assert _capped_sample(offline_cfg, seed=0) != [0.0, 1.0, 2.0, 3.0]
-
-
-def test_the_capped_subset_is_the_same_for_every_checkpoint(offline_cfg):
     assert _capped_sample(offline_cfg, seed=0) == _capped_sample(offline_cfg, seed=0)
     assert _capped_sample(offline_cfg, seed=0) != _capped_sample(offline_cfg, seed=7)
 
@@ -184,17 +170,11 @@ def test_eval_restores_training_mode_and_leaves_the_global_rng_alone(offline_cfg
     assert model.training
 
 
-def test_empty_holdout_is_an_error_not_a_zero(monkeypatch):
-    import thesis.datasets as datasets_mod
-
-    monkeypatch.setattr(
-        datasets_mod, "build_dataset",
-        lambda cfg, norm_stats_override=None, augment=True, split=None: _FakeSource(0),
-    )
+def test_empty_holdout_is_an_error_not_a_zero(offline_cfg):
+    offline_cfg["n"] = 0
     cfg = OmegaConf.create({"backend": "offline", "dataset": {"repo_id": "x/y"}})
     with pytest.raises(ValueError, match="no samples"):
         OfflineEval(cfg).run(_CountingModel())
-
 
 
 pytest.importorskip("lerobot")
@@ -202,8 +182,7 @@ pytest.importorskip("lerobot")
 
 @pytest.fixture
 def split_root(tmp_path):
-    """Ten single-frame-per-step episodes, each carrying its own episode index as data,
-    so a built split can be traced back to the episodes it actually opened."""
+    """Ten episodes, each carrying its own episode index as data."""
     from lerobot.datasets import LeRobotDataset
 
     root = tmp_path / "split_arm"
@@ -248,8 +227,4 @@ def test_train_and_val_sources_open_disjoint_episodes(split_root):
     assert len(val) == 2
     assert not train & val
     assert train | val == {float(e) for e in range(10)}
-
-
-def test_no_split_keeps_every_episode(split_root):
-    cfg = _split_cfg(split_root, validation_split=0.2)
     assert len(_episodes_in(build_dataset(cfg))) == 10

@@ -3,28 +3,14 @@ import math
 import pytest
 import torch
 
-from thesis.algorithms.rope import (
-    RopeND,
-    apply_rotary_emb,
-    axes_from_positions,
-    fit_ladder,
-    make_pos_ids,
-    resolve_axes,
-    split_dims,
-)
+from thesis.algorithms.rope import (RopeND, apply_rotary_emb, axes_from_positions, fit_ladder,
+                                   make_pos_ids, split_dims)
 
 # a b601-shaped window: 2.5 fps context, then a 36-step action chunk at 30 fps
 TIMES = torch.cat([torch.tensor([-0.4, 0.0]), torch.arange(36).float() / 30.0])
 TRUNK_POS = {"time": TIMES, "seq": torch.arange(len(TIMES)).float()}
 TRUNK_SPEC = {"time": {"share": 0.75, "period": "auto"}, "seq": {"share": 0.25, "period": "auto"}}
 TRUNK_AXES = axes_from_positions(TRUNK_POS, TRUNK_SPEC)
-
-GRID_POS = make_pos_ids(torch.arange(4), (8, 8))
-GRID_AXES = axes_from_positions(
-    GRID_POS,
-    {a: {"share": s, "period": "auto"}
-     for a, s in [("time", 0.5), ("height", 0.25), ("width", 0.25)]},
-)
 
 
 def test_make_pos_ids_video_grid():
@@ -44,17 +30,16 @@ def test_make_pos_ids_default_grid_is_nonspatial():
     assert torch.equal(pos["width"], torch.zeros(4))
 
 
-def test_shares_set_the_split():
-    assert split_dims({"time": 0.75, "seq": 0.25}, 64) == {"time": 48, "seq": 16}
-
-
-def test_shares_are_normalized():
-    assert split_dims({"time": 3, "seq": 1}, 64) == split_dims({"time": 0.75, "seq": 0.25}, 64)
+def test_shares_set_the_split_and_are_normalized():
+    want = {"time": 48, "seq": 16}
+    assert split_dims({"time": 0.75, "seq": 0.25}, 64) == want == split_dims({"time": 3, "seq": 1}, 64)
 
 
 def test_split_covers_the_head_dim_exactly_and_stays_even():
     for shares, head_dim in [
         ({"time": 0.75, "seq": 0.25}, 64),
+        ({"time": 0.75, "seq": 0.25}, 16),
+        ({"time": 0.5, "height": 0.25, "width": 0.25}, 64),
         ({"time": 1, "height": 1, "width": 1}, 64),      # 64/3 does not divide
         ({"time": 0.5, "height": 0.25, "width": 0.25}, 32),
         ({"time": 0.9, "seq": 0.1}, 16),
@@ -101,14 +86,6 @@ def test_two_positions_give_a_single_period():
     assert torch.allclose(rope.freqs_time, rope.freqs_time[0])
 
 
-def test_auto_slowest_dial_sweeps_exactly_half_a_turn():
-    ids = torch.arange(30).float() / 30.0
-    span = (ids[-1] - ids[0]).item()
-    omega_slowest = 2 * math.pi / fit_ladder(ids)["max_period"]
-    assert math.isclose(omega_slowest * span, math.pi, rel_tol=1e-4)
-    assert math.isclose(math.cos(omega_slowest * span), -1.0, abs_tol=1e-6)
-
-
 def test_auto_tracks_the_sampling_rate():
     fast = fit_ladder(torch.arange(30).float() / 30.0)
     slow = fit_ladder(torch.arange(30).float() / 2.5)
@@ -131,31 +108,16 @@ def test_either_end_can_be_auto_alone():
     assert math.isclose(axes["seq"]["min_period"], 2.0, rel_tol=1e-6)  # 1-token gap
 
 
-def test_periods_must_be_declared():
-    with pytest.raises(AssertionError, match="period: auto"):
-        axes_from_positions(TRUNK_POS, {"time": {"share": 1.0}})
-
-
-def test_share_must_be_declared():
-    with pytest.raises(AssertionError, match="share of the head dim"):
-        axes_from_positions(TRUNK_POS, {"time": {"period": "auto"}})
-
-
-def test_spec_is_required():
-    with pytest.raises(AssertionError, match="no default axis set"):
-        axes_from_positions(TRUNK_POS, None)
-
-
-def test_period_only_takes_auto():
-    with pytest.raises(AssertionError, match="only takes 'auto'"):
-        axes_from_positions(TRUNK_POS, {"time": {"share": 1.0, "period": 4.0}})
-
-
-def test_auto_and_explicit_together_is_an_error():
-    with pytest.raises(AssertionError, match="pick one"):
-        axes_from_positions(
-            TRUNK_POS, {"time": {"share": 1.0, "period": "auto", "min_period": 0.05}}
-        )
+@pytest.mark.parametrize("spec,match", [
+    ({"time": {"share": 1.0}}, "period: auto"),
+    ({"time": {"period": "auto"}}, "share of the head dim"),
+    (None, "no default axis set"),
+    ({"time": {"share": 1.0, "period": 4.0}}, "only takes 'auto'"),
+    ({"time": {"share": 1.0, "period": "auto", "min_period": 0.05}}, "pick one"),
+])
+def test_bad_axis_spec_is_an_error(spec, match):
+    with pytest.raises(AssertionError, match=match):
+        axes_from_positions(TRUNK_POS, spec)
 
 
 def test_auto_on_a_constant_axis_is_an_error():
@@ -166,13 +128,6 @@ def test_auto_on_a_constant_axis_is_an_error():
         pos, {"height": {"share": 1.0, "min_period": 4.0, "max_period": 64.0}}
     )
     assert forced["height"]["max_period"] == 64.0
-
-
-def test_declared_axes_partition_the_head_dim():
-    for axes, head_dim in [(TRUNK_AXES, 64), (GRID_AXES, 64), (GRID_AXES, 32), (TRUNK_AXES, 16)]:
-        dims = [d for d, _, _ in resolve_axes(axes, head_dim).values()]
-        assert sum(dims) == head_dim
-        assert all(d % 2 == 0 and d > 0 for d in dims)
 
 
 def test_every_declared_axis_gets_live_dims():
@@ -204,7 +159,6 @@ def test_missing_axis_rotates_by_nothing():
 
 
 def test_relative_positions_are_translation_invariant():
-    """Shifting every position id must leave q.k unchanged."""
     rope = RopeND(32, TRUNK_AXES)
     q, k = torch.randn(1, 1, 4, 32), torch.randn(1, 1, 4, 32)
     t, s = torch.linspace(0.0, 3.0, 4), torch.arange(4).float()

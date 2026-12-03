@@ -1,0 +1,8 @@
+\begin{tikzpicture}
+\begin{axis}[eryk bars, eryk nbars=3, eryk groups=8, ymax=60, ytick distance=10, ylabel={Success Rate (random goals)},
+             xticklabels={{GCBC/\\GCSL}, {GCBC\\flow}, HIQL, CRL, GC-IQL, Dreamer, SAC, {GC-\\Search}}]
+  \erykbar{data/final_random.csv}{offline}{eryklavender}{Offline}
+  \erykbar{data/final_random.csv}{online}{erykpink}{Online, UTD 10}
+  \erykbar{data/final_random.csv}{utd}{erykpink!50}{Online, UTD 250}
+\end{axis}
+\end{tikzpicture}

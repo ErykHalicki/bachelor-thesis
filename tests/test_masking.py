@@ -1,10 +1,6 @@
 import torch
 
-from thesis.algorithms.masking import (
-    block_causal_flex_mask,
-    block_causal_mask,
-    block_intervals,
-)
+from thesis.algorithms.masking import block_causal_flex_mask, block_causal_mask, block_intervals
 
 
 def make_mask(*modalities):
@@ -80,13 +76,6 @@ def test_always_visible_token_via_inf_start():
     assert torch.all(mask[3, :])
 
 
-def test_flex_mask_matches_dense():
-    start, end = block_intervals(torch.tensor([0, 0, 1, 1, 2, 2, 3, 3]), 2.0, 2)
-    dense = block_causal_mask(start, end)
-    flex = block_causal_flex_mask(start, end, flex_block_size=1)
-    assert torch.equal(flex.to_dense().squeeze().bool(), dense)
-
-
 def role_rule_masks():
     """Clean context [-1, 0] at 1 fps, noisy chunk [0, 1, 2] at 3 fps: the clean token
     at step 0 spans [0, 1)s and overlaps the whole chunk under the time predicate."""
@@ -108,8 +97,9 @@ def test_role_rule_blocks_clean_to_noisy_only():
     assert torch.equal(mask[2:], base[2:])
 
 
-def test_role_rule_flex_matches_dense():
-    start, end, blocked_q, noisy_kv = role_rule_masks()
-    dense = block_causal_mask(start, end, blocked_q, noisy_kv)
-    flex = block_causal_flex_mask(start, end, blocked_q, noisy_kv, flex_block_size=1)
-    assert torch.equal(flex.to_dense().squeeze().bool(), dense)
+def test_flex_mask_matches_dense():
+    plain = block_intervals(torch.tensor([0, 0, 1, 1, 2, 2, 3, 3]), 2.0, 2)
+    for args in (plain, role_rule_masks()):
+        dense = block_causal_mask(*args)
+        flex = block_causal_flex_mask(*args, flex_block_size=1)
+        assert torch.equal(flex.to_dense().squeeze().bool(), dense)

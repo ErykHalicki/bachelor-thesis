@@ -9,9 +9,8 @@ ROPE = {"time": {"share": 0.5, "period": "auto"},
 
 
 def _vit(**kw):
-    kw = {"in_channels": 3, "dim": 32, "patch_size": 8, "depth": 1, "num_heads": 4,
-          "rope": ROPE, "img_size": 16, "frames": 3, **kw}
-    return ViT(**kw)
+    return ViT(**{"in_channels": 3, "dim": 32, "patch_size": 8, "depth": 1, "num_heads": 4,
+                  "rope": ROPE, "img_size": 16, "frames": 3, **kw})
 
 
 def test_rope_ladder_is_fixed_at_build_time():
@@ -35,10 +34,9 @@ def test_output_shape_follows_the_frame_count():
 def test_geometry_beyond_the_declared_bound_is_an_error():
     """Silently rescaling would put the extra positions on a ladder never trained on."""
     vit = _vit()
-    with pytest.raises(AssertionError, match="RoPE ladder was built for at most"):
-        vit(torch.randn(1, 4, 3, 16, 16))               # more frames than declared
-    with pytest.raises(AssertionError, match="RoPE ladder was built for at most"):
-        vit(torch.randn(1, 2, 3, 32, 32))               # bigger grid than declared
+    for shape in ((1, 4, 3, 16, 16), (1, 2, 3, 32, 32)):
+        with pytest.raises(AssertionError, match="RoPE ladder was built for at most"):
+            vit(torch.randn(shape))
 
 
 def test_non_square_img_size_for_a_stitched_stream():
@@ -48,8 +46,6 @@ def test_non_square_img_size_for_a_stitched_stream():
 
 
 def test_geometry_and_rope_must_be_declared():
-    # `frames` moved to its own assertion when it became attend_across_time-conditional;
-    # a missing img_size now names img_size alone
     with pytest.raises(AssertionError, match="img_size"):
         _vit(img_size=None)
     with pytest.raises(AssertionError, match="`rope:` block"):

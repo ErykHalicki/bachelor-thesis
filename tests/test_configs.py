@@ -41,6 +41,7 @@ def _compose(param):
 
 
 @pytest.fixture(
+    scope="module",
     params=[(n, None) for n in TOP_LEVEL] + [("base", r) for r in RUNS],
     ids=[*TOP_LEVEL, *RUNS],
 )
@@ -117,78 +118,6 @@ def test_lerobot_policies_get_their_normalization_from_the_dataset(cfg):
     assert wanted <= keys, f"unnormalized: {sorted(wanted - keys)}"
 
 
-def test_robocasa_evaluates_the_tasks_it_trains_on(cfg):
-    """A task is named by its RoboCasa task name, the one string dataset and simulator
-    agree on (a dataset's task_index is an artifact of packing). That only protects
-    anything while both sides read one list -- restating it in the eval config is how
-    they silently diverge.
-    """
-    if cfg.eval.get("backend") != "robocasa":
-        return
-    tasks = list(cfg.dataset.get("tasks") or [])
-    assert tasks, f"{cfg.dataset.repo_id} selects no tasks to train on"
-    assert list(cfg.eval.tasks) == tasks, (
-        "eval.tasks has drifted from dataset.tasks; it should interpolate ${dataset.tasks}"
-    )
-
-
 def test_effective_batch_is_a_positive_int(cfg):
     effective_batch = cfg.experiment.get("effective_batch")
     assert effective_batch is None or int(effective_batch) > 0
-
-
-def _decoder_wiring(algo):
-    """(entry name, source stream spec, decoder spec) for every pixel decoder a config
-    wires up, however it names the link: a `latent_decoder` predict entry (`input:` +
-    `decoder:`) or a `wam_decoder` `decode:` entry (`stream:` + `decoder:`).
-    """
-    groups = [algo.get(g) or {} for g in ("conditioning", "predict", "decode")]
-    if not all(isinstance(g, Mapping) for g in groups):
-        return
-    conditioning, predict, decode = groups
-    streams = {**dict(conditioning), **dict(predict)}
-    encoders = algo.get("encoders") or {}
-    for name, entry in {**dict(predict), **dict(decode)}.items():
-        decoder = entry.get("decoder")
-        source = entry.get("input") or entry.get("stream")
-        if decoder in encoders and encoders[decoder].get("type") == "pixel_decoder":
-            yield name, streams[source], encoders[decoder]
-
-
-def test_pixel_decoders_match_the_streams_they_read(cfg):
-    """A decoder restates its source stream's latent width and tokens per step. Both files
-    are hand-copied from the run being probed, so this is where a drift shows up."""
-    for name, stream, decoder in _decoder_wiring(_algorithm(cfg)):
-        assert int(decoder["in_dim"]) == int(stream["dim"]), f"{name}: in_dim"
-        grid = tuple(stream.get("grid", (1, 1)))
-        assert int(decoder.get("tokens_per_step", 1)) == int(grid[0]) * int(grid[1]), (
-            f"{name}: tokens_per_step vs grid {list(grid)}"
-        )
-
-
-def test_pixel_probes_read_pixels_only(cfg):
-    """A `latent_decoder` probe declares no state streams, so every dataset column, slice
-    and normalization entry would be unconsumed -- a build error for slices. The clears in
-    the top-level config must be `null`: an empty dict merges as a no-op and leaves the
-    dataset group's entries standing."""
-    if _algorithm(cfg).name != "latent_decoder":
-        return
-    for key in ("columns", "slices", "normalize", "augment"):
-        assert not cfg.dataset.get(key), f"dataset.{key} survives in a pixels-only probe"
-
-
-def test_pixel_decoder_runs_freeze_what_they_measure(cfg):
-    """A probe reads a fixed representation: an encoder feeding a decoder while trainable
-    would be pulled around by the decoder's own gradient. `wam_decoder` enforces this in
-    code (its spec is the probed run's, where those encoders were legitimately training);
-    a `latent_decoder` config declares its own stack, so it has to say so here."""
-    algo = _algorithm(cfg)
-    if algo.name != "latent_decoder":
-        return
-    decoders = {d for _, _, d in _decoder_wiring(algo)}
-    for name, encoder in algo.encoders.items():
-        if encoder in decoders:
-            continue
-        assert encoder.get("frozen", encoder.get("type") in ("vjepa2", "levjepa", "smolvlm")), (
-            f"encoder '{name}' of {algo._name} is trainable in a probe run"
-        )

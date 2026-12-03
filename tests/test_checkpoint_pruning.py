@@ -1,7 +1,4 @@
-"""Checkpoint artifact pruning exercised against a fake wandb module: default saves keep
-the two newest committed versions, in-flight (uncommitted) uploads are
-never counted, the `best`-tagged version is never pruned, save_intermittent=True keeps
-everything, and pruning failures stay non-fatal."""
+"""Checkpoint saving and wandb artifact pruning, against a fake wandb module."""
 
 import sys
 import types
@@ -58,19 +55,13 @@ def make_fake_wandb(versions):
     return wandb
 
 
-@pytest.fixture
-def model_and_opt():
-    model = nn.Linear(2, 2)
-    return model, torch.optim.SGD(model.parameters(), lr=0.1)
-
-
-def run_save(tmp_path, monkeypatch, versions, **kwargs):
-    fake = make_fake_wandb(versions)
+def run_save(tmp_path, monkeypatch, versions, fake=None, **kwargs):
+    fake = fake or make_fake_wandb(versions)
     monkeypatch.setitem(sys.modules, "wandb", fake)
     monkeypatch.delenv("WANDB_MODE", raising=False)
-    model, opt = nn.Linear(2, 2), None
+    model = nn.Linear(2, 2)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    save_checkpoint(model, opt, tmp_path, step=5, **kwargs)
+    fake.path = save_checkpoint(model, opt, tmp_path, step=5, **kwargs)
     return fake
 
 
@@ -99,11 +90,14 @@ def test_non_model_artifacts_are_never_touched(tmp_path, monkeypatch):
     assert [v.version for v in versions if v.deleted] == ["v0", "v1"]
 
 
-def test_best_version_is_never_pruned(tmp_path, monkeypatch):
-    best = FakeVersion("v0", aliases=["best"])
-    versions = [best] + [FakeVersion(f"v{i}") for i in range(1, 5)]
+# a resumed run keeps saving after the original run's `final` checkpoint, which must
+# survive pruning exactly as `best` does
+@pytest.mark.parametrize("alias", ["best", "final"])
+def test_tagged_version_is_never_pruned(tmp_path, monkeypatch, alias):
+    tagged = FakeVersion("v0", aliases=[alias])
+    versions = [tagged] + [FakeVersion(f"v{i}") for i in range(1, 5)]
     run_save(tmp_path, monkeypatch, versions)
-    assert not best.deleted
+    assert not tagged.deleted
     assert [v.version for v in versions if v.deleted] == ["v1", "v2"]
 
 
@@ -114,26 +108,11 @@ def test_best_save_writes_best_pt_and_tags_the_alias(tmp_path, monkeypatch):
     assert fake.logged[0].aliases == ["best"]
 
 
-def test_final_save_tags_the_alias_and_writes_model_pt(tmp_path, monkeypatch):
-    fake = run_save(tmp_path, monkeypatch, [], final=True)
+@pytest.mark.parametrize(("kwargs", "aliases"), [({}, None), ({"final": True}, ["final"])])
+def test_model_pt_save_carries_its_alias(tmp_path, monkeypatch, kwargs, aliases):
+    fake = run_save(tmp_path, monkeypatch, [], **kwargs)
     assert (tmp_path / "model.pt").exists()
-    assert fake.logged[0].aliases == ["final"]
-
-
-def test_final_version_is_never_pruned(tmp_path, monkeypatch):
-    # a resumed run keeps saving after the original run's end-of-training checkpoint;
-    # that `final` version must survive pruning exactly as `best` does
-    final = FakeVersion("v0", aliases=["final"])
-    versions = [final] + [FakeVersion(f"v{i}") for i in range(1, 5)]
-    run_save(tmp_path, monkeypatch, versions)
-    assert not final.deleted
-    assert [v.version for v in versions if v.deleted] == ["v1", "v2"]
-
-
-def test_ordinary_save_carries_no_alias(tmp_path, monkeypatch):
-    fake = run_save(tmp_path, monkeypatch, [])
-    assert (tmp_path / "model.pt").exists()
-    assert fake.logged[0].aliases is None
+    assert fake.logged[0].aliases == aliases
 
 
 def test_previous_model_pt_is_kept_as_backup(tmp_path, monkeypatch):
@@ -161,10 +140,5 @@ def test_save_intermittent_keeps_every_version(tmp_path, monkeypatch):
 def test_pruning_failure_is_non_fatal(tmp_path, monkeypatch, capsys):
     fake = make_fake_wandb([])
     fake.Api = None
-    monkeypatch.setitem(sys.modules, "wandb", fake)
-    monkeypatch.delenv("WANDB_MODE", raising=False)
-    model = nn.Linear(2, 2)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    path = save_checkpoint(model, opt, tmp_path, step=5)
-    assert path.exists()
+    assert run_save(tmp_path, monkeypatch, [], fake=fake).path.exists()
     assert "non-fatal" in capsys.readouterr().out
