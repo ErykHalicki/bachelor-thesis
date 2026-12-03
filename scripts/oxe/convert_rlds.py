@@ -82,14 +82,27 @@ def _listing(prefix, delimiter=None):
 
 
 def find_version(name):
-    """(version prefix, shard objects) of the newest version of `name` that has shards."""
+    """(version prefix, shard objects) of the newest version of `name` that has shards.
+
+    Some version folders hold several TFDS builds side by side (`-of-00160` next to
+    `-of-00166`) plus `incomplete.*` leftovers; only the shard set `dataset_info.json`
+    describes is kept, so no episode is converted twice."""
     _, versions = _listing(f"robotics/{name}/", "/")
     key = lambda p: [int(x) if x.isdigit() else 0 for x in p.rstrip("/").split("/")[-1].split(".")]
     for ver in sorted(versions, key=key, reverse=True):
         items, _ = _listing(ver)
-        shards = [it for it in items if ".tfrecord-" in it["name"]]
-        if shards:
-            return ver, shards
+        if not any(".tfrecord-" in it["name"] for it in items):
+            continue
+        info = json.loads(_get(f"{GCS}/{BUCKET}/{ver}dataset_info.json"))
+        n_of = {s["name"]: len(s["shardLengths"]) for s in info["splits"]}
+        shards = [it for it in items if ".tfrecord-" in it["name"]
+                  and not it["name"].rsplit("/", 1)[-1].startswith("incomplete.")
+                  and it["name"].endswith(f"-of-{n_of.get(shard_split(it['name']), 0):05d}")]
+        missing = sum(n_of.values()) - len(shards)
+        if missing:
+            raise FileNotFoundError(f"gs://{BUCKET}/{ver}: {missing} shards in dataset_info.json "
+                                    f"are not in the bucket")
+        return ver, shards
     raise FileNotFoundError(f"gs://{BUCKET}/robotics/{name} has no version with shards")
 
 
