@@ -3,10 +3,10 @@
     python -m thesis.datasets.mixture.reencode --raw ~/data/oxe/raw --out ~/data/oxe/224 taco_play toto
     python -m thesis.datasets.mixture.reencode --fit 320x240 --raw ~/data/oxe/raw --out ~/data/oxe/fit320x240 ...
 
-`--size N` squashes every camera to N x N. `--fit WxH` keeps each camera's aspect ratio
-and shrinks it to fit inside W x H, never enlarging: a 640x480 camera becomes 320x240, a
-256x256 one 240x240, and an 84x84 one stays 84x84 (dimensions rounded down to even, as
-yuv420p needs).
+`--size N` squashes every camera to N x N and `--size WxH` stretches it to exactly W x H.
+`--fit WxH` keeps each camera's aspect ratio and shrinks it to fit inside W x H, never
+enlarging: a 640x480 camera becomes 320x240, a 256x256 one 240x240, and an 84x84 one stays
+84x84 (dimensions rounded down to even, as yuv420p needs).
 
 The sources are left untouched. Each dataset's `meta/` and `data/` are copied, every video
 is rewritten, and `meta/info.json` in the copy is updated to the new codec and shape. Frame
@@ -49,10 +49,12 @@ import pyarrow.parquet as pq
 
 
 def target_shape(shape, size=None, fit=None):
-    """A video feature's (height, width) after resizing: `size` squashes to a square, `fit`
-    (width, height) shrinks into that box keeping the aspect ratio, never enlarging."""
+    """A video feature's (height, width) after resizing: `size` (width, height) is stretched
+    to exactly, `fit` (width, height) shrinks into that box keeping the aspect ratio, never
+    enlarging."""
     if fit is None:
-        return size, size
+        w, h = (size, size) if isinstance(size, int) else size
+        return h, w
     h, w = int(shape[0]), int(shape[1])
     k = min(1.0, fit[0] / w, fit[1] / h)
     return max(2, int(h * k) // 2 * 2), max(2, int(w * k) // 2 * 2)
@@ -143,9 +145,11 @@ def repair_episode_table(root, frame_counts):
     return moved
 
 
-def update_info(dst, shapes):
+def update_info(dst, shapes, size=None, fit=None, encoder="h264_nvenc"):
     path = dst / "meta" / "info.json"
     info = json.loads(path.read_text())
+    if isinstance(info.get("rlds"), dict):
+        info["rlds"].update(fit=list(fit or size), stretch=fit is None, encoder=encoder)
     features = {}
     for key, feat in info["features"].items():
         if feat["dtype"] == "video":
@@ -161,7 +165,7 @@ def update_info(dst, shapes):
     path.write_text(json.dumps(info, indent=4))
 
 
-def prepare(src, dst, size=None, fit=None):
+def prepare(src, dst, size=None, fit=None, encoder="h264_nvenc"):
     """Copy the tables, rewrite info.json, and return (source, target, (h, w)) per video."""
     info = json.loads((src / "meta" / "info.json").read_text())
     if info["codebase_version"] != "v3.0":
@@ -173,7 +177,7 @@ def prepare(src, dst, size=None, fit=None):
         shutil.copytree(src / sub, dst / sub, dirs_exist_ok=True)
     # info.json's shape is height, width, channels (taco_play's static camera: 150, 200, 3)
     shapes = {k: target_shape(info["features"][k]["shape"], size, fit) for k in keep}
-    update_info(dst, shapes)
+    update_info(dst, shapes, size, fit, encoder)
     return [(f, dst / f.relative_to(src), shapes[key])
             for key in keep for f in sorted((src / "videos" / key).rglob("*.mp4"))]
 
@@ -183,7 +187,7 @@ def main():
     p.add_argument("datasets", nargs="+", help="directory names under --raw")
     p.add_argument("--raw", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--size", type=int, default=224)
+    p.add_argument("--size", default="224", help="N (square) or WxH, stretched to exactly")
     p.add_argument("--fit", default=None, help="WxH box to shrink into, keeping aspect")
     p.add_argument("--gop", type=int, default=2)
     p.add_argument("--cq", type=int, default=20, help="NVENC constant quality / x264 CRF")
@@ -193,8 +197,10 @@ def main():
     raw, out = args.raw.expanduser(), args.out.expanduser()
 
     fit = tuple(int(v) for v in args.fit.lower().split("x")) if args.fit else None
+    size = tuple(int(v) for v in args.size.lower().split("x"))
+    size = size * 2 if len(size) == 1 else size
     pairs = [pair for name in args.datasets
-             for pair in prepare(raw / name, out / name, args.size, fit)]
+             for pair in prepare(raw / name, out / name, size, fit, args.encoder)]
     pairs.sort(key=lambda pair: -pair[0].stat().st_size)
     start = time.time()
     with ThreadPoolExecutor(args.jobs) as pool:

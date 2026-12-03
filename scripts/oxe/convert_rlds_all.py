@@ -47,6 +47,7 @@ def main():
     ap.add_argument("--retries", type=int, default=2)
     ap.add_argument("--min-free-gb", type=float, default=40.0)
     ap.add_argument("--only", nargs="*", default=None, help="names to run, default all")
+    ap.add_argument("--stretch", action="store_true", help="resize frames to exactly 320x240")
     a = ap.parse_args()
     out_root, tmp_root = a.out.expanduser(), a.tmp.expanduser()
     a.logs.mkdir(parents=True, exist_ok=True)
@@ -75,7 +76,7 @@ def main():
                 time.sleep(300)
             cmd = [sys.executable, "-u", str(Path(__file__).with_name("convert_rlds.py")), name,
                    "--fps", str(entry["fps"]), "--out", str(out_root), "--tmp", str(tmp_root),
-                   "--decode-threads", str(a.decode_threads)]
+                   "--decode-threads", str(a.decode_threads)] + ["--stretch"] * a.stretch
             for attempt in range(a.retries + 1):
                 rec.update(status=f"running (attempt {attempt + 1})", started=time.ctime())
                 save()

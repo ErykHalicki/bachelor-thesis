@@ -10,7 +10,8 @@ stays at about two shards.
 
 What is kept, decided from the dataset's own features.json:
   - every encoded RGB image under steps/observation -> a video, `observation.images.<key>`,
-    shrunk to fit inside `--fit` (default 320x240) keeping its aspect ratio, never enlarged,
+    shrunk to fit inside `--fit` (default 320x240) keeping its aspect ratio, never enlarged
+    (`--stretch`: resized to exactly `--fit`, aspect ratio not kept),
     h264 at GOP 2 (as `reencode.py`; frames are sized from the decoded images, not the
     spec, which can be wrong: bc_z declares 640x512 and stores 213x171)
   - every numeric per-step field of at most `--max-dim` values (state, action, joint and
@@ -412,8 +413,8 @@ class Converter:
     def __init__(self, name, out, tmp, fps, fit=(320, 240), encoder="h264_nvenc", cq=20,
                  gop=2, max_dim=512, max_episodes=None, decode_threads=8,
                  video_mb=500, data_mb=100, chunks_size=1000, version=None, shards=None,
-                 checkpoint_gb=4.0):
-        self.name, self.fps, self.fit = name, float(fps), fit
+                 checkpoint_gb=4.0, stretch=False):
+        self.name, self.fps, self.fit, self.stretch = name, float(fps), fit, stretch
         short = name.removesuffix("_converted_externally_to_rlds")
         self.out, self.tmp = Path(out).expanduser() / short, Path(tmp).expanduser() / short
         self.encoder, self.cq, self.gop = encoder, cq, gop
@@ -430,7 +431,7 @@ class Converter:
         def one(blob):
             im = Image.open(io.BytesIO(blob)).convert("RGB")
             if writer.size is None:
-                writer.size = fit_size(*im.size, self.fit)
+                writer.size = tuple(self.fit) if self.stretch else fit_size(*im.size, self.fit)
             if im.size != writer.size:
                 im = im.resize(writer.size, Image.BICUBIC)
             return np.asarray(im)
@@ -680,7 +681,7 @@ class Converter:
             "features": features,
             "rlds": {"source": f"gs://{BUCKET}/{ver}", "description":
                      info_src.get("description", "")[:2000], "fit": list(self.fit),
-                     "encoder": self.encoder, "cq": self.cq, "gop": self.gop,
+                     "stretch": self.stretch, "encoder": self.encoder, "cq": self.cq, "gop": self.gop,
                      "dropped": p["dropped"], "task_fields": p["text"],
                      "partial": bool(self.max_episodes)},
         }
@@ -703,11 +704,12 @@ def main():
     ap.add_argument("--checkpoint-gb", type=float, default=4.0,
                     help="save resumable progress after this much downloaded data")
     ap.add_argument("--overwrite", action="store_true", help="start the dataset over")
+    ap.add_argument("--stretch", action="store_true", help="resize to exactly --fit")
     a = ap.parse_args()
     fit = tuple(int(v) for v in a.fit.lower().split("x"))
     out = Converter(a.name, a.out, a.tmp, a.fps, fit, a.encoder, a.cq, a.gop, a.max_dim,
                     a.max_episodes, a.decode_threads,
-                    checkpoint_gb=a.checkpoint_gb).run(a.overwrite)
+                    checkpoint_gb=a.checkpoint_gb, stretch=a.stretch).run(a.overwrite)
     print(f"wrote {out}")
 
 
