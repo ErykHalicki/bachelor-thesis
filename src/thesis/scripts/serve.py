@@ -75,18 +75,16 @@ def load_model(run_path, device, cache, overrides=()):
 
     from thesis.algorithms import build_algorithm
     from thesis.utils.checkpoint import load_checkpoint
-    from thesis.utils.ckpt_utils import (config_from_checkpoint, download_latest_checkpoint,
-                                        fetch_run_config, split_alias)
+    from thesis.utils.ckpt_utils import config_from_checkpoint, download_latest_checkpoint, split_alias
 
     print(f"loading {run_path} ...", flush=True)
     run, alias = split_alias(run_path)
     path = download_latest_checkpoint(run, CHECKPOINT_DIR, alias=alias)
-    # embedded config first: it preserves the declaration order the model's token and
-    # rope layouts were trained with; the wandb copy (alphabetized, reordered on fetch)
-    # covers checkpoints from before configs were embedded
+    # the embedded config preserves the declaration order the model's token and rope
+    # layouts were trained with
     stored = config_from_checkpoint(path)
     if stored is None:
-        stored = fetch_run_config(run)
+        raise ValueError(f"{path} embeds no run config; retrain or re-save it")
     stored = merge_model_overrides(stored, [*OVERRIDES, *overrides])
     model = build_algorithm(stored.algorithm)
     step = load_checkpoint(model, None, path)
@@ -107,24 +105,20 @@ def handle_init(msg, device, cache):
     sessions, so each client gets what it asked for and an omitted knob is restored to the
     value the run trained with rather than inherited from the previous client.
     """
-    from thesis.experiments.eval.chunking import SAMPLING_KNOBS, ChunkDriver, PlanDriver
+    from thesis.experiments.eval.chunking import SAMPLING_KNOBS, ChunkDriver
 
     keys = ("image_size", "columns", "slices", "action_filter", "execute_len", "task",
-            *SAMPLING_KNOBS)
+            "goal_state", *SAMPLING_KNOBS)
     model, step = load_model(msg["run"], device, cache,
                              overrides=msg.get("model_overrides") or ())
     cfg = {k: msg.get(k) for k in keys}
-    if model.action_stream is not None:
-        driver = ChunkDriver(model, cfg, msg["obs_features"])
-    else:
-        # a world model plans toward the goal image the client sent with the handshake
-        if not msg.get("goal"):
-            raise ValueError(
-                f"{msg['run']} is a world model and plans toward a goal: the client must "
-                f"set eval.goal_image"
-            )
-        driver = PlanDriver(model, cfg, msg["obs_features"], decode_jpeg(msg["goal"]),
-                            plan=msg.get("plan"), goal_state=msg.get("goal_state"))
+    cfg["goal_images"] = {f: decode_jpeg(j) for f, j in (msg.get("goal_images") or {}).items()}
+    if hasattr(model, "set_actor"):
+        # per handshake on the cached model: None restores the config's own actor
+        model.set_actor(msg.get("act"))
+    elif msg.get("act") is not None:
+        raise ValueError(f"{type(model).__name__} has one way to act; it takes no eval actor")
+    driver = ChunkDriver(model, cfg, msg["obs_features"])
     print(f"session: execute_len={driver.execute_len} "
           + " ".join(f"{k}={v}" for k, v in driver.sampling.items()), flush=True)
     return driver, {

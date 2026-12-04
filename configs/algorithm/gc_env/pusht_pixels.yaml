@@ -1,0 +1,13 @@
+# Push-T from its 224 px camera (the env's `image: true`, the pusht_goal_pixels dataset): a
+# frozen LeVJEPA ViT-L [cls] embedding per frame; a goal is the goal image's embedding.
+# Frozen end to end, as ocbench_pixels.
+action_dim: 2
+chunk: 10
+chunk_last: 9
+
+encoders:
+  levjepa: {type: levjepa, arch: vit_large, checkpoint: pretrained, crop_size: 224, pooling: cls, frozen: true}
+
+conditioning:
+  state: {from: observation.image, encoder: levjepa, dim: 1024, index: "0", fps: "${algorithm.fps}"}
+  goal:  {like: state, index: "@goal"}

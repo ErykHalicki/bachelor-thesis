@@ -43,6 +43,9 @@ def build_dataset(cfg, norm_stats_override=None, augment=True, split=None,
             f"split='val' needs episodes to hold out, which the '{backend}' backend does "
             f"not have; only {sorted(EPISODIC_BACKENDS)} support a held-out split"
         )
+    if backend == "replay":
+        from .replay import build_replay
+        return build_replay(cfg, norm_stats_override)
     if backend == "dummy":
         from .dummy import DummySource
         source = DummySource(cfg)

@@ -10,7 +10,7 @@
 #   action  8 steps at 5 Hz, each the K native commands behind it (dataset
 #           oxe_rlds_policy), `pad_size` wide; `action_valid` drops the padded dims and
 #           `step_valid` the steps past an episode end from every loss
-name: generic_vit_predictor
+name: generic_model
 
 pad_size: 160            # widest step: aloha_mobile, 10 commands x 16 dims at 50 fps
 num_embodiments: 48      # table size; the mixture's 40 ids stay below it

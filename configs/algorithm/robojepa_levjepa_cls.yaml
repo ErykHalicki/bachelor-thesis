@@ -34,7 +34,7 @@
 # channels with frequencies laid out half-split, which rotates a pair's two channels by
 # different angles -- reproduced in spirit (same frequencies, same axes), not bit for bit.
 
-name: generic_vit_predictor
+name: generic_model
 
 wm_fps: 5
 pad_size: 64

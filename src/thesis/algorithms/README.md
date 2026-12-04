@@ -1,35 +1,65 @@
 # algorithms
 
-The method layer: models, loss/step, and inference API. May import external packages
-(torch, encoders, backend libs) but never from `datasets/`, `experiments/`, or `eval/`.
+The method layer: models, losses and the inference API. It imports `planning`, `datasets`
+(the `samples` draws) and `utils` below it, never `envs` or `experiments`.
 
 The modality spec and the batch contract it implies are documented in
-[docs/.claude/config-spec.md](../../../docs/.claude/config-spec.md). In this layer, the `PredictiveModel`
-base is the only code that reads `from`/`encoder`; the `GenericViTTrunk` it feeds sees
-only geometry keys and tensors.
+[docs/.agents/config-spec.md](../../../docs/.agents/config-spec.md). In this layer, the
+`PredictiveModel` base is the only code that reads `from`/`encoder`; the trunks it feeds
+see only geometry keys and tensors.
 
-There is one predictor (`name: generic_vit_predictor`). Each predicted stream declares
-`type: flow | direct`, and `_forward_train` derives its seeding and target from that:
-`flow` seeds noise and targets `x1 - x0`; `direct` reads its `input` stream's tokens and
-targets the next latent. Adding a paradigm is a config change, not a subclass.
+## One model, every method in config
 
+There is one model class, `GenericModel` (`name: generic_model`). Every method is a config
+over it: VLA/WAM flow policies, LeWM and H-JEPA world models (`lewm_*`, `hjepa_*`), and the
+goal-reaching baselines and gcsearch (`gc_*`). Adding a method is a config change, not a
+subclass. The pieces:
 
-## World models (`name: hjepa`)
+- **Streams.** `conditioning:` entries are inputs; `predict:` entries are outputs, each
+  with a `type`:
+  - `flow`: seeds noise and targets `x1 - x0`.
+  - `direct`: reads its `input` stream's tokens and targets the next latent.
+  - `mse` / `ht`: learned-query regression.
+  - `value`: a targetless query head, with `link: sigmoid | identity`.
+  - `gaussian`: a policy head, with `squash: tanh | bounded | none`.
+- **`like: <entry>`** copies another entry (except its `type`, `via` and `residual`), so a
+  stream read at another row keeps one definition, e.g. `next_state: {like: state, index: 10}`.
+- **Composite streams.** `parts: {name: spec}` is one stream to the model: its parts'
+  tokens sit side by side per step, zero-padded to the widest `dim`. To the data, each part
+  is an ordinary entry `<stream>.<part>`. The B601's state is camera tokens plus joints this
+  way, so every net and world model reads and predicts both.
+- **Sampled rows.** An index of `@name` is drawn per sample by the `samples:` block, using
+  `datasets/samples.py`:
+  - kinds: final, hindsight, between, ahead;
+  - this is how hindsight goals, waypoints and subgoals are made;
+  - the batch carries the drawn offsets as `sample.<name>`;
+  - at act time the goal fills those rows (`model.goal_fields`).
+- **Nets.** `model:` is one trunk, `type: transformer | mlp`. `nets: {name: {streams, inputs,
+  model}}` splits the predict streams over separate trunks, each reading only its
+  `inputs`: a critic, a value, a policy and a world model that share nothing. A
+  `via: null` stream listed in `inputs` (the action chunk) is a token input of that net
+  alone.
+- **Targets.** `targets: {net: rate}` keeps EMA copies, updated by `after_step()`.
+  `evaluate(streams, latent, inputs=, params=live | target | frozen)` runs any net on any
+  latents. Frozen means live weights detached, so an actor's gradient reaches only its
+  input.
+- **Residual world models.** On an mse stream, `residual: <state stream>` regresses the
+  change in units of a running per-token, per-dim std (`delta_std_<stream>`) and returns
+  states at inference.
+- **Losses** (`losses:`):
+  - `prediction`, `flow`, `ht`, `sigreg`, ... in `losses.py`;
+  - the RL terms in `rl_losses.py`: `td`, `trl`, `awr`, `ddpg`, `sac`, `infonce`, `reach`,
+    `imagine` (Dreamer), `multistep`.
+- **Actors** (`actor:`, in `planning/actors.py`): `policy`, `chain` (HIQL), `rerank`, `mpc`
+  (CEM, value or latent-distance cost), `hierarchical` (H-JEPA), `mcts` (gcsearch).
+  `model.act(obs)` runs the configured actor; an eval may swap it with `set_actor`.
 
-`hjepa/` is H-JEPA (external/h-jepa) ported module for module: its `level1..levelN` config
-schema, its parameter names (released checkpoints load through
-`HJEPAWorldModel.load_reference_checkpoint`, without unpickling their code), and its
-numerics (`tests/test_hjepa_parity.py` runs the reference beside it). `num_levels: 1` is flat
-LeWorldModel. It predicts no actions (`action_stream = None`), so eval drives it with
-`PlanDriver` toward `eval.goal_image`; the planning itself lives in `thesis/planning/`
-and is chosen by the `plan:` section. The data windows it needs are documented at the
-top of `hjepa/world_model.py` and checked at build.
+`configs/algorithm/gc_common.yaml` and `lewm_common.yaml` explain each family. Each
+method file names an environment file (`gc_env/*`, `jepa_env/*`) for its observation
+streams, so one method runs on Push-T, OCBench or the B601 unchanged.
 
+## Other modules
 
-## Goal-conditioned search (`gcsearch/`)
-
-`gcsearch/` runs through `main.py` as its own experiment (`run=gcsearch_*`; its stages are
-the experiment's tasks and its knobs the `gcsearch:` section, configs/gcsearch/), and
-drives whichever goal-reaching env it is handed: a goal value, policy, Q and world model with
-progressive-widening MCTS, serial practice on Push-T and OCBench from state or pixels, and
-the offline/online baselines it is compared against. See the README inside.
+`lerobot_policy.py` wraps LeRobot's own policies (ACT, diffusion, pi0, SmolVLA) behind the
+same API. `latent_decoder.py`, `pixel_decoder.py` and `wam_decoder.py` decode latents back to
+pixels for probes and videos.

@@ -1,6 +1,6 @@
 # A state-based flow policy for OCBench: the 28-d state vector in, a 25-step chunk of
 # 7-d joint-delta actions out. 25 is OCBench's own action chunk length.
-name: generic_vit_predictor
+name: generic_model
 
 state_dim: 28
 action_dim: 7

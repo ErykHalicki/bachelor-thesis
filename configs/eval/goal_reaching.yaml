@@ -1,0 +1,17 @@
+# A fixed suite of random start/goal tasks in the experiment's goal env
+# (experiments/eval/goal_reaching.py), success by the simulator's check.
+backend: goal_reaching
+env: ${experiment.env}
+tasks: 200
+budget: 25               # decisions per task
+seed: 42
+success_threshold: 0.95  # a value above it counts as the actor claiming success
+# {name: actor config} to score several ways of driving one model (model.set_actor);
+# null scores the algorithm's own `actor:`
+actors: null
+# null: random start and goal states. {repo_id, root, column, goal_offset}: dataset rows and
+# the rows goal_offset steps later, drawn as LeWM's Push-T protocol draws them
+tasks_from: null
+# true: also report the held-out losses (then set eval=holdout's keys: dataset, batch_size,
+# max_batches, num_workers)
+holdout: false

@@ -32,14 +32,14 @@ whole world model is frozen, and only the eval pass integrates it.
 import torch
 
 from ..utils.spec import parse_index, raw_index, spec_fields
-from .generic_vit_predictor import GenericViTPredictor
+from .generic_model import GenericModel
 from .latent_decoder import PixelProbe, to_uint8
 
 __all__ = ["WAMPixelDecoder"]
 
 
-class WAMPixelDecoder(PixelProbe, GenericViTPredictor):
-    """A GenericViTPredictor kept frozen, plus one pixel decoder per `decode:` entry."""
+class WAMPixelDecoder(PixelProbe, GenericModel):
+    """A GenericModel kept frozen, plus one pixel decoder per `decode:` entry."""
 
     _frozen_trunk = False
 
@@ -142,7 +142,7 @@ class WAMPixelDecoder(PixelProbe, GenericViTPredictor):
         """{decode entry: {frame, decoded latent, decoded prediction}}, uint8 (B, steps, 3, H, W).
 
         The prediction column comes from one full rollout of the world model on this batch
-        (`GenericViTPredictor.predict`), so it is the same integration eval and the robot
+        (`GenericModel.predict`), so it is the same integration eval and the robot
         run on -- noise draw included, which is why the eval seeds it.
         """
         was_training = self.training

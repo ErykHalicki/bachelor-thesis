@@ -1,0 +1,18 @@
+# Flow-matching GCBC: the chunk integrated from noise in `num_flow_steps` Euler steps.
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+num_flow_steps: 10
+
+samples:
+  goal: {type: hindsight, future: 1.0, unit: "${algorithm.chunk}"}
+
+predict:
+  action: {from: action, type: flow, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+losses:
+  - {type: flow, stream: action}
+
+actor: {type: policy, policy: action}

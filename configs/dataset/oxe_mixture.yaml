@@ -1,6 +1,6 @@
 # Eight Open-X embodiments (the lerobot/* v3.0 conversions, re-encoded to 224x224 h264 by
 # thesis.datasets.mixture.reencode, manifests by thesis.datasets.mixture.manifest) as
-# RoboJEPA clips: datasets/mixture/clips.py, docs/multi_embodiment_data.md.
+# RoboJEPA clips: datasets/mixture/clips.py.
 backend: mixture
 data_root: ~/data/oxe/fit320x240   # native aspect, shrunk to fit 320x240, never enlarged
 embodiments_dir: configs/mixture/embodiments

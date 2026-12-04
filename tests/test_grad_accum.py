@@ -13,7 +13,7 @@ from thesis.algorithms.dummy import DummyAlgorithm
 from thesis.experiments.smoke import SmokeExperiment
 from thesis.experiments.training.base import TrainingMixin
 
-from test_generic_vit_predictor import lewm_cfg, make_batch
+from test_generic_model import lewm_cfg, make_batch
 from test_smoke import _cfg
 
 

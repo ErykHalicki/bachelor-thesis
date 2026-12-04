@@ -1,0 +1,11 @@
+# OCBench block from its state vector; a goal is the whole goal state.
+state_dim: 28
+action_dim: 7       # UR5e: 6 joint deltas + gripper
+chunk: 5
+chunk_last: 4
+wm_span: 20
+wm_rows: 19
+
+conditioning:
+  state: {from: observation.state, dim: "${algorithm.state_dim}", index: "0", fps: "${algorithm.fps}"}
+  goal:  {like: state, index: "@goal"}

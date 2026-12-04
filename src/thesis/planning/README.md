@@ -1,51 +1,31 @@
 # planning
 
-Model-predictive planning for world models, independent of any one model or search.
-Imported by `algorithms/` (a world model builds its planner here) and never imports from
-`datasets/`, `experiments/` or `eval/`.
+How a model picks an action at test time: the `actor:` block of an algorithm config
+(`actors.py`), built over a model and called by `model.act(obs)`. Sits below `algorithms/`
+in the layer order, so it never imports a model class: it drives the model only through
+`encode`, `evaluate`, `encode_input`, `policy_action`, `linked` and `required_inputs`
+(GenericModel's API).
 
-Three layers, each swappable on its own:
-
-| layer | what it is | ships |
+| actor | picks the action by | streams it reads |
 | --- | --- | --- |
-| `CostModel` | one level of a world model: `rollout`, differentiable `get_cost`, a latent-action prior | `hierarchical.LevelCostModel` (H-JEPA levels) |
-| `Solver` | searches one level's action space against a cost model | `gd` (gradient descent, the H-JEPA paper's), `cem` |
-| composition + MPC | how levels feed each other, how often to replan | `HierarchicalSolver`, `MPCPlanner` |
+| `policy` | the policy's output (sampled when exploring) | `policy` |
+| `chain` | HIQL: a subgoal head, then the low policy on it | `steps` |
+| `rerank` | the best of `samples` policy proposals by Q (or V after the world model) | `policy`, `q` or `value` + `model` |
+| `mpc` | CEM through the world model, scored by V at the end or the latent goal distance | `model`, `value` or `goal` |
+| `hierarchical` | an `mpc` over macro-actions picks a subgoal, an `mpc` below reaches it | `high`, `low` |
+| `mcts` | progressive-widening tree search (`mcts.py`, gcsearch) | `policy`, `model`, `value` |
 
-The contracts are spelled out in `base.py`. A new search is a class with `configure` and
-`solve`, registered by name:
-
-```python
-from thesis.planning import register_solver
-from thesis.planning.gd import PriorSolverMixin
-
-@register_solver("mcts")
-class MCTSSolver(PriorSolverMixin):
-    def __init__(self, model, device="cpu", **knobs): ...
-    def solve(self, info, init_action=None, planning_horizon=None, steps_taken=None,
-              eval_budget=None):
-        h = self._resolve_horizon(planning_horizon, steps_taken, eval_budget)
-        actions = ...                                   # (n_envs, h, self.action_dim)
-        return {"actions": actions, "predictions": self._rollout_final_actions(info, actions)}
-```
-
-and selected per level from config, with nothing else changing:
+Every actor leaves `model.last_value` (its own value estimate of the choice, or None), which
+the practice loop reads to claim success.
 
 ```yaml
-plan:
-  solvers:
-    level1: {name: cem, n_steps: 30, num_samples: 300, topk: 30}
-    level2: {name: mcts, ...}
+actor:
+  type: mcts
+  policy: action
+  model: next_state
+  value: value
+  state: state
+  action_input: chunk
+  noise: {sigma: 0.5}
+  search: {sims: 24, gamma: 0.95, c: 0.7, k: 1.0, alpha: 0.5, stop_value: 0.95, hit_value: 0.95}
 ```
-
-`predictions` must hold `predicted_embed_0`: a hierarchical planner hands the first
-prediction(s) of a level's plan down as the next level's goal.
-
-`gd` and `HierarchicalSolver` are numerically identical to the reference
-(external/h-jepa) under the same seeds: `tests/test_hjepa_parity.py`.
-
-## Horizons and budgets
-
-`eval_budget` (environment steps) makes horizons decay to 1 as an episode runs out, the
-paper's schedule. `null` keeps them fixed, which is what an open-ended robot episode wants.
-The driver passes the steps taken in the episode, including over the inference server.

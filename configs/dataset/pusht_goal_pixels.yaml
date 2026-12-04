@@ -1,0 +1,13 @@
+# Push-T goal-reaching demonstrations with camera frames (run=collect_pusht_expert_pixels),
+# read through the LeRobot loader: decoding every frame onto the GPU up front would not fit.
+defaults:
+  - lerobot_base
+  - _self_
+
+repo_id: local/pusht_goal_pixels
+root: /mnt/hdd/lerobot/pusht_goal_pixels
+validation_split: 0.01
+
+normalize:
+  keys: [action, observation.state]
+  method: mean_std

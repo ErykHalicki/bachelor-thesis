@@ -9,12 +9,12 @@ from thesis.algorithms import build_algorithm
 from thesis.algorithms.masking import (assert_no_attention_path,
                                       build_stream_visibility)
 
-from test_generic_vit_predictor import ENCODER, PROJ, ROPE, randomize
+from test_generic_model import ENCODER, PROJ, ROPE, randomize
 
 
 def selfwam_cfg():
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4,
                   "dim_head": 16, "mlp_ratio": 2.0,
                   "attention": {"no_path": [["action_clean", "action_chunk"]]}},

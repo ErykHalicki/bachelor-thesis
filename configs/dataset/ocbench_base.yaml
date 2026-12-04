@@ -21,3 +21,4 @@ augment: null
 
 conditioning: ${algorithm.conditioning}
 predict: ${algorithm.predict}
+samples: ${oc.select:algorithm.samples,null}

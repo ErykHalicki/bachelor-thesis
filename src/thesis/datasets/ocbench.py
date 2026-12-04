@@ -20,7 +20,7 @@ names the eval backend gives the same columns -- so `slices:` keeps some of them
 lerobot backend's glob patterns, e.g. the robot's joints without the cube's free joint.
 
 A visual shard may keep its frames beside it in `<shard>-pixels.npy` instead of inside the
-`.npz` (scripts/collect_ocbench_visual.py writes them that way). That file is memory-mapped
+`.npz` (src/thesis/scripts/data/collect_ocbench_visual.py writes them that way). That file is memory-mapped
 rather than loaded, since tens of GB of frames do not fit in RAM.
 """
 
@@ -30,7 +30,7 @@ import os
 import numpy as np
 import torch
 
-from ..utils.spec import flow_source_entries, raw_index, spec_fields, split_index
+from ..utils.spec import expand_spec, flow_source_entries, raw_index, spec_fields, split_index
 from .base import BaseSource
 from .lerobot import resolve_slice, split_episodes
 
@@ -113,11 +113,11 @@ class OCBenchSource(BaseSource):
     """OCBench demonstrations, windowed by the temporal index spec exactly like
     LeRobotSource: each spec entry reads the field its `from` names over a window of step
     offsets around a sampled decision point t=0, a field read by several entries carries
-    the sorted union of their windows, and `"last"` appends the episode's final row.
+    the sorted union of their windows, and `"@final"` appends the episode's final row.
 
     A decision point is a step t of an episode of L actions. A per-step column (action,
-    qpos, qvel) clamps its offsets into [0, L-1] and its `"last"` is step L-1; an
-    observation column clamps into [0, L] and its `"last"` is the observation the last
+    qpos, qvel) clamps its offsets into [0, L-1] and its `"@final"` is step L-1; an
+    observation column clamps into [0, L] and its `"@final"` is the observation the last
     action produced. A sparse visual dataset stores frames every K steps only, so when any
     field reads a camera, decision points are the multiples of K and every camera offset
     must be one too -- a window then lands on stored frames exactly.
@@ -197,14 +197,21 @@ class OCBenchSource(BaseSource):
 
         available = self._columns_of(paths[0], cameras)
         windows, has_last, field_to_col = {}, {}, {}
-        entries = {**cfg.conditioning, **cfg.predict, **flow_source_entries(cfg.predict)}
+        predict = expand_spec(cfg.predict, cfg.conditioning)
+        entries = {**expand_spec(cfg.conditioning), **predict, **flow_source_entries(predict)}
         for key, spec in entries.items():
+            if spec.get("type") in ("value", "gaussian"):
+                continue
             for field in spec_fields(key, spec):
                 col = self._columns.get(field, field)
                 if col in available and "index" in spec:
-                    relative, last = split_index(raw_index(spec))
+                    relative, sampled = split_index(raw_index(spec))
+                    if sampled and set(sampled) != {"final"}:
+                        raise ValueError(
+                            f"'{key}': the ocbench backend serves only the `@final` sampled "
+                            f"row (the episode's last step), not {sampled}")
                     windows.setdefault(field, set()).update(relative)
-                    has_last[field] = has_last.get(field, False) or last
+                    has_last[field] = has_last.get(field, False) or bool(sampled)
                     field_to_col[field] = col
         if not windows:
             raise ValueError(
@@ -339,7 +346,7 @@ class OCBenchSource(BaseSource):
         return len(self._index)
 
     def _offsets(self, field, ordinal, t):
-        """Episode-local steps of one field's window (plus its `"last"` step)."""
+        """Episode-local steps of one field's window (plus its `@final` step)."""
         length = int(self._lengths[ordinal])
         hi = length - 1 if self._field_to_col[field] in STEP_COLUMNS else length
         steps = np.clip(t + self._windows[field], 0, hi)

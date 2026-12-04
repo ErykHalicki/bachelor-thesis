@@ -1,0 +1,37 @@
+# DreamerV3's actor-critic in a learned model's imagination, goal-conditioned: a residual
+# world model trained over `wm_steps` decisions on its own predictions, a reach head
+# p(goal reached | state) for reward p - 1 and continuation 1 - p, a two-hot critic with a
+# slow copy, and a bounded-normal actor trained by REINFORCE on lambda-returns.
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+wm_steps: 4
+bins: 255
+
+conditioning:
+  rollout_states: {like: state, index: "0..${algorithm.wm_span}:${algorithm.chunk}", via: null}
+  rollout_chunks: {like: chunk, index: "0..${algorithm.wm_rows}", via: null}
+
+
+predict:
+  next_state_pred: {like: next_state, type: mse, residual: state}
+  reach: {type: value}
+  critic: {type: value, dim: "${algorithm.bins}"}
+  action: {type: gaussian, squash: bounded, bound: 5.0, min_std: 0.1, max_std: 1.0, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+nets:
+  wm:     {streams: [next_state_pred], inputs: [state, chunk]}
+  reach:  {streams: [reach], inputs: [state, goal]}
+  critic: {streams: [critic], inputs: [state, goal]}
+  actor:  {streams: [action], inputs: [state, goal]}
+
+targets: {critic: 0.02}
+
+losses:
+  - {type: multistep, stream: next_state_pred, steps: "${algorithm.wm_steps}", states: rollout_states, actions: rollout_chunks}
+  - {type: reach, stream: reach, inputs: {state: next_state}, unit: "${algorithm.chunk}"}
+  - {type: imagine, actor: action, critic: critic, dynamics: next_state_pred, reach: reach, horizon: 15, gamma: "${algorithm.gamma}", lam: 0.95, entropy: 3.0e-4, bins: "${algorithm.bins}"}
+
+actor: {type: policy, policy: action}

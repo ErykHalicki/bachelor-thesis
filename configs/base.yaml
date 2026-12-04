@@ -4,7 +4,6 @@ defaults:
   - dataset: null          # Hydra only overrides a group its defaults list already names
   - algorithm: null
   - eval: null
-  - gcsearch: null         # goal-conditioned search (experiment=gcsearch)
   - run: null
 
 name: ${hydra:runtime.choices.run}

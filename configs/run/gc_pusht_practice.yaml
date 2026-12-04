@@ -1,0 +1,14 @@
+# @package _global_
+# Practice on state Push-T: one world, uniformly random goals, each episode starting where
+# the last one ended, success claimed by the model's own value. Starts from a run=gc_pusht
+# checkpoint (load=) with its demonstrations in the buffer, or from scratch without load=.
+#
+#   python main.py run=gc_pusht_practice load=<gc_pusht checkpoint> [algorithm=gc_<method>]
+defaults:
+  - gc_pusht
+  - _self_
+experiment:
+  tasks: [practice]
+  practice:
+    decisions: 50000
+    demos: {repo_id: local/pusht_goal, root: /mnt/hdd/lerobot/pusht_goal}

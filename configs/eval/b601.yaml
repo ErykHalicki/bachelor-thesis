@@ -39,7 +39,7 @@ action_filter:
   poly_order: 3        # clamped below the effective window
 
 home_between_episodes: true
-quiet: false
+speak: false           # say episode boundaries and prompts aloud (text to speech)
 
 # A robot that drops out mid-episode (a CAN bridge that stops answering past the arm's
 # own can_error_grace_s) is reconnected this many times, the partial episode discarded
@@ -60,12 +60,13 @@ stream_metrics_window: 300
 
 stream_latency: true
 
-# world models only (a model exposing `make_planner`): an RGB image of the task's end
-# state to plan toward. `plan` is merged over the model's own `plan:` section: the solver
-# per level (gd, cem, or any thesis.planning.register_solver name), horizons, budget
-goal_image: null
-goal_state: null       # raw goal proprio, for a world model that encodes it with the image
-plan: {}
+# goals, for a goal-conditioned model (one reading `model.goal_fields`): an RGB image file
+# per camera field it reads a goal from, and the raw goal `observation.state` if it reads
+# one. A simulated rig that renders `privileged.goal_image.<cam>` (Genesis) supplies the
+# camera goals itself, per episode. The model's own `actor:` is overridden with
+# `actor: {type: model, act: {...}}`.
+goal_images: {}
+goal_state: null
 
 server: null           # e.g. eryk-pc:8080
 run: null              # <entity>/<project>/<run_id> to serve; defaults to load=

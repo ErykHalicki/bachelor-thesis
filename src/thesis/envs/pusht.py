@@ -1,7 +1,11 @@
 """State Push-T on the GPU: batched PyTorch physics (`pusht_physics`), one 7-d row per world.
 
-A row is agent x, y, block x, y, block angle, agent vx, vy. Every env step is recorded
-(`obs_stride` 1), so training windows can start at any of them.
+A row (the snapshot) is agent x, y, block x, y, block angle, agent vx, vy. The observation
+`observation.state` is its 8-d feature vector (`state_features`: centred positions, the
+angle as sin/cos, scaled velocities). With `image: true` every row also carries
+`observation.image`, the (3, 224, 224) uint8 camera frame drawn as LeWM's Push-T dataset
+draws it (pusht_render.py), so image models trained on that dataset act here. Every env step
+is a row, so training windows can start at any of them.
 """
 
 import numpy as np
@@ -9,6 +13,7 @@ import torch
 import torch._inductor.config as inductor_config
 
 from . import pusht_physics as pt
+from .pusht_render import PushTRenderer
 
 SYMMETRY = 2 * np.pi
 POS_TOL, ANGLE_TOL = 20.0, np.pi / 9
@@ -107,16 +112,23 @@ class PushTEnv:
     action_dim = 2
     action_scale = 0.2
     action_clip = None
-    feature_dim = 8
-    goal_dims = list(range(6))
+    state_dim = 8
 
     # the state row is the full simulator state (agent and block pose), not a sensor reading
-    provides = frozenset({"privileged.state", "privileged.set_state", "privileged.success"})
+    STATE_KEYS = frozenset({"observation.state", "privileged.state", "privileged.set_state",
+                            "privileged.success"})
+    IMAGE = "observation.image"
 
-    def __init__(self, num_envs, chunk=10, control_hz=10.0, device="cuda", compile=True, seed=0):
+    @classmethod
+    def keys(cls, image=False):
+        return cls.STATE_KEYS | ({cls.IMAGE} if image else set())
+
+    def __init__(self, num_envs, chunk=10, control_hz=10.0, device="cuda", compile=True, seed=0,
+                 image=False, image_size=224):
         self.num_envs, self.chunk, self.control_hz = num_envs, chunk, float(control_hz)
-        self.obs_stride = 1
         self.device = torch.device(device)
+        self.provides = self.keys(image)
+        self.renderer = PushTRenderer(image_size, self.device) if image else None
         self.physics = Physics(chunk, num_envs, device, compile and self.device.type == "cuda")
         self.rows = self.random_states(num_envs, np.random.default_rng(seed))
 
@@ -132,27 +144,26 @@ class PushTEnv:
     def snapshot(self):
         return self.rows.clone()
 
+    def _frames(self, rows):
+        out = {"observation.state": state_features(rows)}
+        if self.renderer is not None:
+            out[self.IMAGE] = self.renderer(rows).view(*rows.shape[:-1], 3, self.renderer.size,
+                                                       self.renderer.size)
+        return out
+
     def observe(self):
-        return {"state": self.rows.clone()}
+        return self._frames(self.rows)
 
     def observe_states(self, snaps):
-        return {"state": snaps.to(self.device, torch.float32)}
+        return self._frames(snaps.to(self.device, torch.float32))
 
     def step(self, actions):
-        """Raw actions (B, chunk, 2) -> the rows after every env step as {"state", "snap"} (B, chunk, 7), healthy (B,)."""
+        """Raw actions (B, chunk, 2) -> {"observation.state" (B, chunk, 8), "snap" (B, chunk, 7)}
+        after every env step, healthy (B,)."""
         frames = self.physics(self.rows, actions)
         self.rows = frames[:, -1].clone()
-        return {"state": frames, "snap": frames}, torch.ones(len(frames), dtype=torch.bool, device=self.device)
+        obs = {**self._frames(frames), "snap": frames}
+        return obs, torch.ones(len(frames), dtype=torch.bool, device=self.device)
 
     def success(self, snaps, goal_snaps):
         return success(snaps, goal_snaps)
-
-    def features(self, obs):
-        return state_features(obs["state"])
-
-    def feature_success(self, z, g):
-        """Success on features: z (B, 8) predicted, g (B, 6) goal features."""
-        pos = (z[:, :4] - g[:, :4]).norm(dim=1) * POS_SCALE < POS_TOL
-        dth = torch.atan2(z[:, 4] * g[:, 5] - z[:, 5] * g[:, 4], z[:, 5] * g[:, 5] + z[:, 4] * g[:, 4])
-        d = dth.abs() % SYMMETRY
-        return pos & (torch.minimum(d, SYMMETRY - d) < ANGLE_TOL)

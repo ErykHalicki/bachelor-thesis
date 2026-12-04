@@ -72,7 +72,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ...utils.spec import raw_index, spec_fields, split_index
+from ...utils.spec import expand_spec, raw_index, spec_fields, split_index
 from ..base import BaseSource
 from .clock import resample
 from .embodiment import load_embodiment
@@ -363,14 +363,14 @@ class MixtureSource(BaseSource):
     def _field_rows(self, cfg):
         """Rows per field, from the spec windows the dataset config interpolates; each
         field's union must be contiguous and start at the clip's first frame."""
-        entries = {**dict(cfg.get("conditioning") or {}), **dict(cfg.get("predict") or {})}
+        entries = {**expand_spec(cfg.get("conditioning")), **expand_spec(cfg.get("predict"), cfg.get("conditioning"))}
         unions = {}
         for name, spec in entries.items():
             if "index" not in spec:
                 continue
-            rel, has_last = split_index(raw_index(spec))
-            if has_last:
-                raise ValueError(f"'{name}': the mixture backend has no `last` frame")
+            rel, sampled = split_index(raw_index(spec))
+            if sampled:
+                raise ValueError(f"'{name}': the mixture backend serves no sampled rows")
             for field in spec_fields(name, spec):
                 unions.setdefault(field, set()).update(rel)
         if not unions:

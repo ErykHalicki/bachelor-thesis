@@ -1,0 +1,44 @@
+# HIQL: an action-free expectile V; a high policy regresses the goal-space subgoal
+# `subgoal_steps` decisions ahead, a low policy reaches it, both AWR-weighted by V's
+# advantage. Acting chains them.
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+expectile: 0.9
+subgoal_steps: 3
+
+samples:
+  subgoal: {type: ahead, steps: "${algorithm.subgoal_steps}", end: goal, unit: "${algorithm.chunk}"}
+
+conditioning:
+  subgoal_state: {like: state, index: "@subgoal", via: null}
+  subgoal:       {like: goal, index: "@subgoal", via: null}
+
+predict:
+  v: {type: value}
+  subgoal_pred: {like: subgoal, type: mse}
+  action: {from: action, type: mse, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+nets:
+  value:  {streams: [v], inputs: [state, goal]}
+  high:   {streams: [subgoal_pred], inputs: [state, goal]}
+  low:    {streams: [action], inputs: [state, subgoal]}
+
+targets: {value: 0.005}
+
+losses:
+  - {type: td, stream: v, reward: additive, gamma: "${algorithm.gamma}", unit: "${algorithm.chunk}", expectile: "${algorithm.expectile}", next: {stream: v, params: target, inputs: {state: next_state}}}
+  - type: awr
+    stream: subgoal_pred
+    inner: {type: prediction, stream: subgoal_pred}
+    advantage: {plus: {stream: v, inputs: {state: subgoal_state}}, minus: {stream: v}}
+  - type: awr
+    stream: action
+    inner: {type: prediction, stream: action}
+    advantage: {plus: {stream: v, inputs: {state: next_state, goal: subgoal}}, minus: {stream: v, inputs: {goal: subgoal}}}
+
+actor:
+  type: chain
+  steps: [{stream: subgoal_pred, into: subgoal}, {stream: action}]

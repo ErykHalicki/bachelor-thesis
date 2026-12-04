@@ -71,7 +71,7 @@ def tubelet_encoder(monkeypatch):
 
 def _algo(**overrides):
     cfg = OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4, "mlp_ratio": 2.0, "dropout": 0.0},
         "num_flow_steps": 2,
         "encoders": {"vid": {"type": "vit", "rope": GRID_ROPE, "img_size": 32, "frames": 10, "patch_size": 16,
@@ -120,7 +120,7 @@ def test_a_raw_index_equal_to_index_changes_nothing():
 def test_grid_fanout_still_expands_rows_without_a_raw_index():
     # grid-area rows per step are a SPATIAL fan-out, not extra time steps
     cfg = OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 1, "num_heads": 2, "mlp_ratio": 2.0, "dropout": 0.0},
         "num_flow_steps": 2,
         "conditioning": {"latents": {"from": "observation.latents", "dim": 8,

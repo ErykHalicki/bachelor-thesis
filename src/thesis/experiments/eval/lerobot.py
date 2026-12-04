@@ -8,8 +8,10 @@ lerobot's feature helpers, so frames carry the dataset-column names training saw
 (`observation.state`, `observation.images.<cam>`, `action`) on any embodiment.
 
 What acts is `actor:` -- `{type: model}` (the default: the loaded checkpoint, in-process or
-on `server:`), `{type: scripted, name: ..., ...}` (thesis.envs.scripted) or `{type: teleop,
-...}` (thesis.envs.teleop). Every actor declares the keys it reads (`requires`), and the
+on `server:`), `{type: scripted, name: ..., ...}` (thesis.envs.scripted), `{type: teleop,
+...}` (thesis.envs.teleop). A model's own `actor:` (how it picks a chunk: its policy, MPC,
+tree search) is overridden by `{type: model, act: {...}}`. Every actor declares the keys it
+reads (`requires`), and the
 session refuses to start unless the robot provides them all (thesis.utils.spec): a scripted
 expert reading privileged simulator state cannot be pointed at the real arm. Privileged
 values reach the actor's frames only; nothing privileged is recorded.
@@ -17,7 +19,9 @@ values reach the actor's frames only; nothing privileged is recorded.
 `success:` is `human` (tagged from the terminal after each episode), `env` (the
 simulator's own check, which only a simulator provides) or `none` (a demonstration session:
 every kept episode counts). A robot that resets its own scene (a simulator) is not waited on
-between episodes.
+between episodes. With `success: env`, `end_on_success` ends an episode the moment the
+simulator calls it solved, and `record_failures: false` discards a failed episode and redoes
+it, so a demonstration dataset holds successes only.
 
 Offline-first: main.py attaches the returned EvalResult afterwards, and the only wandb this
 module touches is the active run's id, parked in the rollout dir so `eval.resume` can
@@ -27,7 +31,7 @@ episode.
 Inference runs in-process by default; `server:` points it at scripts/serve.py instead, and
 only the driver differs (see chunking.py).
 
-Every eval key, and the session controls: docs/.claude/lerobot-eval-knobs.md
+Every eval key, and the session controls: docs/.agents/lerobot-eval-knobs.md
 """
 
 import contextlib
@@ -165,6 +169,12 @@ class LeRobotEval:
         kind = spec.pop("type", "model")
         features = observation_features(robot)
         if kind == "model":
+            act = spec.pop("act", None)
+            if act is not None:
+                if not hasattr(model, "set_actor"):
+                    raise ValueError(f"{type(model).__name__} has one way to act; it takes no "
+                                     f"eval.actor.act")
+                model.set_actor(act)
             actor = self._make_driver(model, features)
         elif kind == "scripted":
             from thesis.envs.scripted import make_scripted
@@ -188,8 +198,29 @@ class LeRobotEval:
             raise ValueError(f"eval.success={mode!r}: human, env or none")
         return mode
 
-    def run(self, model):
+    def _connected_robot(self):
+        """The robot for this run, connected. A simulator kept from the previous run (see
+        `run`) is reseeded, so every run scores the same scenes."""
+        kept, self._kept = getattr(self, "_kept", None), None
+        if kept is not None:
+            if hasattr(kept, "reseed"):
+                kept.reseed()
+            return kept
         robot = self._make_robot()
+        robot.connect()
+        return robot
+
+    def close(self):
+        """Disconnect a simulator kept between runs."""
+        kept, self._kept = getattr(self, "_kept", None), None
+        if kept is not None:
+            kept.disconnect()
+
+    def run(self, model):
+        """One rollout session. A simulator (a robot that resets its own scene) stays
+        connected afterwards, so an eval repeated during training builds its scene once;
+        `keep_sim: false` disconnects it, and a real robot is always disconnected."""
+        robot = self._connected_robot()
         # a camera slower than the control loop can't feed every step; caught here
         # rather than as duplicated frames mid-episode
         cameras = getattr(getattr(robot, "config", None), "cameras", None) or {}
@@ -213,7 +244,6 @@ class LeRobotEval:
             start_stream,
         )
 
-        robot.connect()
         panels = []
         live_cameras = getattr(robot, "cameras", None) or {}
         if live_cameras and self.cfg.get("stream_cameras", True):
@@ -256,7 +286,11 @@ class LeRobotEval:
                     except Exception as err:  # noqa: BLE001 - never mask what ended the rollout
                         announce(f"actor did not close cleanly: {err}", YELLOW)
                 try:
-                    robot.disconnect()
+                    if (self.cfg.get("keep_sim", True)
+                            and "privileged.reset_scene" in provides(robot)):
+                        self._kept = robot
+                    else:
+                        robot.disconnect()
                 except Exception as err:  # noqa: BLE001 - never mask what ended the rollout
                     announce(f"robot did not disconnect cleanly: {err}", YELLOW)
             finally:
@@ -509,7 +543,12 @@ class LeRobotEval:
         episodes = int(cfg.get("episodes", 10))
         max_steps = cfg.get("max_episode_steps", 600)
         max_steps = None if max_steps is None else int(max_steps)
-        play_sounds = not cfg.get("quiet", False)
+        play_sounds = bool(cfg.get("speak", False))
+        # a simulator advances by exactly one control period per action, whatever the wall
+        # clock did, so pacing it to real time only waits; `realtime` forces either way
+        realtime = cfg.get("realtime")
+        if realtime is None:
+            realtime = not any(k.startswith("privileged.") for k in provides(robot))
         can_home = bool(cfg.get("home_between_episodes", True)) and hasattr(robot, "go_home")
         profile = open(cfg.profile_log, "w") if cfg.get("profile_log") else None
 
@@ -600,8 +639,11 @@ class LeRobotEval:
                 events["exit_early"] = False
                 steps, slow, ticks, t_start = 0, 0, 0, time.perf_counter()
                 fault, frame = None, None
+                end_on_success = success_mode == "env" and bool(cfg.get("end_on_success", False))
                 while not (events["exit_early"] or events["rerecord_episode"] or events["stop_recording"]):
                     if getattr(actor, "done", False):
+                        break
+                    if end_on_success and steps and robot.task_success():
                         break
                     records = ticks % every == 0
                     if records and max_steps is not None and steps >= max_steps:
@@ -639,8 +681,9 @@ class LeRobotEval:
                             f"step={steps} obs={t_obs - t0:.4f} "
                             f"predict={t_pred - t_obs:.4f} tick={elapsed:.4f}\n"
                         )
-                    slow += elapsed > 1 / control_fps
-                    precise_sleep(max(0.0, 1 / control_fps - elapsed))
+                    slow += realtime and elapsed > 1 / control_fps
+                    if realtime:
+                        precise_sleep(max(0.0, 1 / control_fps - elapsed))
                 events["exit_early"] = False
                 if fault is not None:
                     # The arm stopped being commanded part-way through, so the episode is
@@ -670,6 +713,7 @@ class LeRobotEval:
 
                 # judged before homing: a simulator puts its scene back on the next observation
                 succeeded = robot.task_success() if success_mode == "env" else None
+                report = robot.episode_report() if hasattr(robot, "episode_report") else None
                 if (operator_resets and recorder is not None and not events["stop_recording"]
                         and (ep + 1 < episodes or events["rerecord_episode"])):
                     # the operator puts the scene back with the arm itself; nothing is recorded
@@ -683,6 +727,9 @@ class LeRobotEval:
                 finish_homing = home() if can_home and not events["stop_recording"] else None
                 discard = events["rerecord_episode"]
                 events["rerecord_episode"] = False
+                if succeeded is False and not cfg.get("record_failures", True) and not discard:
+                    announce(f"  episode {ep + 1} failed; redoing it (record_failures is off)", YELLOW)
+                    discard = True
                 tag = ""
                 if not discard and success_mode == "human":
                     tag = self._ask(listener, robot,
@@ -700,7 +747,7 @@ class LeRobotEval:
                         "success": succeeded,
                         "steps": steps,
                         "seconds": round(time.perf_counter() - t_start, 1),
-                    })
+                    } | ({"report": report} if report else {}))
                     if recorder is not None and recorder.has_pending_frames():
                         # encoding runs now, while the arm homes and the operator resets the scene
                         recorder.save_episode()
@@ -713,7 +760,8 @@ class LeRobotEval:
                                  f"{recorded_duration(recorder)} recorded", GREEN)
                     elif success_mode != "human":
                         announce(f"  episode {ep + 1}: "
-                                 + ("success" if succeeded else "failure" if succeeded is not None else "kept"), CYAN)
+                                 + ("success" if succeeded else "failure" if succeeded is not None else "kept")
+                                 + (f"  {report}" if report else ""), CYAN)
                     if tag == "q":
                         events["stop_recording"] = True
                     ep += 1

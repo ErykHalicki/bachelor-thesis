@@ -20,8 +20,21 @@ class EvalMixin:
     requested checkpoint is loaded first.
     """
 
+    def eval_backend(self):
+        """This run's eval backend, built once: an eval repeated during training and the
+        final validation share its environment (a goal env, a simulator scene)."""
+        if getattr(self, "_eval_backend", None) is None:
+            from . import build_eval
+
+            self._eval_backend = build_eval(self.root_cfg.eval)
+        return self._eval_backend
+
+    def close_eval(self):
+        backend, self._eval_backend = getattr(self, "_eval_backend", None), None
+        if backend is not None and hasattr(backend, "close"):
+            backend.close()
+
     def validation(self):
-        from . import build_eval
         from ...utils.wandb import log_eval
 
         eval_cfg = self.root_cfg.eval
@@ -45,8 +58,11 @@ class EvalMixin:
                 # prepared, so move it or the whole eval runs on CPU
                 model = Accelerator().prepare(model)
 
-        backend = build_eval(eval_cfg)
-        result = backend.run(model)
+        backend = self.eval_backend()
+        try:
+            result = backend.run(model)
+        finally:
+            self.close_eval()
         # under remote inference the served checkpoint's step is known only once the
         # server answers the handshake
         step = step if step is not None else getattr(backend, "checkpoint_step", None)

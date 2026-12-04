@@ -1,0 +1,28 @@
+# @package _global_
+# Practice on OCBench single-block from the front camera, from scratch: one world, random
+# goal states given as their rendered frames, success claimed by the model's value. The
+# camera renders once per 5-step chunk and holds its frame in between, the way the OCBench
+# visual datasets store frames, so every control step is a row; the replay buffer keeps
+# each rendered frame once.
+#
+#   python main.py run=gc_ocbench_pixels [algorithm=gc_<method>]
+defaults:
+  - override /experiment: goal
+  - override /algorithm: gc_gcsearch
+  - override /algorithm/gc_env@algorithm: ocbench_pixels
+  - override /eval: goal_reaching
+experiment:
+  tasks: [practice]
+  env: {name: ocbench, env_name: block-lite-single-task1-v0, observation: pixels, cameras: [front],
+        image_size: 224, chunk: 5, tolerance: 0.04}
+  practice:
+    decisions: 50000
+    budget: 40
+    # rows; at one frame per 5 rows that is 20k frames (3 GB on the GPU)
+    buffer_cap: 100000
+eval:
+  tasks: 50
+  budget: 40
+seed: 0
+wandb:
+  project: thesis-goal

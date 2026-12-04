@@ -1,0 +1,31 @@
+# Goal-conditioned IQL: twin Q with EMA targets, an expectile V from their minimum, and an
+# AWR policy weighted by exp(temperature * (Q - V)). Reward reached - 1 (OGBench).
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+expectile: 0.9
+
+predict:
+  q: {type: value, dim: 2}
+  v: {type: value}
+  action: {from: action, type: mse, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+nets:
+  critic: {streams: [q], inputs: [state, goal, chunk]}
+  value:  {streams: [v], inputs: [state, goal]}
+  policy: {streams: [action], inputs: [state, goal]}
+
+targets: {critic: 0.005}
+
+losses:
+  - {type: td, stream: v, reward: none, expectile: "${algorithm.expectile}", next: {stream: q, params: target, reduce: min}}
+  - {type: td, stream: q, reward: additive, gamma: "${algorithm.gamma}", unit: "${algorithm.chunk}", next: {stream: v, inputs: {state: next_state}}}
+  - type: awr
+    stream: action
+    temperature: 3.0
+    inner: {type: prediction, stream: action}
+    advantage: {plus: {stream: q, params: target, reduce: min}, minus: {stream: v}}
+
+actor: {type: policy, policy: action}

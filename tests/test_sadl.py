@@ -6,7 +6,7 @@ import torch
 
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.sadl import SupplyRegularizer, excitation, transmission
-from test_generic_vit_predictor import lewm_cfg, make_batch
+from test_generic_model import lewm_cfg, make_batch
 
 
 def test_excitation_scores_isotropic_high_and_shared_mean_low():

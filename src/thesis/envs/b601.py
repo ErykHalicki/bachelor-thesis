@@ -20,7 +20,7 @@ import genesis as gs
 import numpy as np
 from lerobot.robots.rebot_b601_follower.gravity_model import gravity_torque
 
-URDF = Path(__file__).resolve().parents[3] / "external/rebot_urdf/urdf/ReBot_Arm_DM.urdf"
+URDF = Path(__file__).resolve().parents[3] / "assets/rebot_urdf/urdf/ReBot_Arm_DM.urdf"
 ARM = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
 MOTORS = (*ARM, "gripper")
 JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "finger_left", "finger_right")

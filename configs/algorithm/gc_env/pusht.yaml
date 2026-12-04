@@ -1,0 +1,12 @@
+# Push-T from its simulator state: observation.state is the env's state features, and a
+# goal is the block's pose (the first `goal_dim` of them), selected with no network.
+state_dim: 8
+goal_dim: 6
+action_dim: 2
+
+encoders:
+  goal_dims: {type: select, dims: "0..5"}
+
+conditioning:
+  state: {from: observation.state, dim: "${algorithm.state_dim}", index: "0", fps: "${algorithm.fps}"}
+  goal:  {from: observation.state, encoder: goal_dims, dim: "${algorithm.goal_dim}", index: "@goal", fps: "${algorithm.fps}"}

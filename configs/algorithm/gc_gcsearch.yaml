@@ -1,0 +1,61 @@
+# gcsearch (the thesis method): a transitive (TRL) value V(s, g) = gamma ** decisions
+# learned through sampled waypoints, an HT policy, a Q-function, and a residual world model
+# fed its own predictions for `wm_steps` decisions; actions come from progressive-widening
+# MCTS over policy proposals, world-model predictions and the value. Swap `actor` for
+# {type: rerank, q: q} (q_rerank) or {type: policy} to drop the search.
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+expectile: 0.7
+lam: 0.5
+wm_steps: 4
+
+samples:
+  goal: {type: hindsight, future: 1.0, unit: "${algorithm.chunk}"}
+  waypoint: {type: between, start: 0, end: goal, unit: "${algorithm.chunk}"}
+
+conditioning:
+  waypoint_state: {like: state, index: "@waypoint", via: null}
+  waypoint_goal:  {like: goal, index: "@waypoint", via: null}
+  rollout_states: {like: state, index: "0..${algorithm.wm_span}:${algorithm.chunk}", via: null}
+  rollout_chunks: {like: chunk, index: "0..${algorithm.wm_rows}", via: null}
+
+predict:
+  value: {type: value, link: sigmoid}
+  q: {type: value, link: sigmoid}
+  action: {from: action, type: mse, scale: token, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+  next_state_pred: {like: next_state, type: mse, residual: state}
+
+nets:
+  value:  {streams: [value], inputs: [state, goal]}
+  q:      {streams: [q], inputs: [state, goal, chunk]}
+  policy: {streams: [action], inputs: [state, goal]}
+  wm:     {streams: [next_state_pred], inputs: [state, chunk]}
+
+targets: {value: 0.005}
+
+losses:
+  - type: trl
+    stream: value
+    goal: goal
+    waypoint: waypoint
+    via: {state: waypoint_state, goal: waypoint_goal}
+    unit: "${algorithm.chunk}"
+    gamma: "${algorithm.gamma}"
+    expectile: "${algorithm.expectile}"
+    lam: "${algorithm.lam}"
+  - {type: td, stream: q, reward: discount, loss: bce, gamma: "${algorithm.gamma}", unit: "${algorithm.chunk}", next: {stream: value, params: target, inputs: {state: next_state}}}
+  - {type: ht, stream: action}
+  - {type: multistep, stream: next_state_pred, steps: "${algorithm.wm_steps}", states: rollout_states, actions: rollout_chunks}
+
+actor:
+  type: mcts
+  policy: action
+  model: next_state_pred
+  value: value
+  q: null
+  noise: {sigma: 0.5}
+  budget: 25
+  search: {sims: 24, gamma: "${algorithm.gamma}", c: 0.7, k: 1.0, alpha: 0.5, max_depth: null, mean_first: true, stop_value: 0.95, hit_value: 0.95}

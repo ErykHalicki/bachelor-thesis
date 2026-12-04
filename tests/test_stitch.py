@@ -56,7 +56,7 @@ def test_a_stitched_state_history_is_one_conditioning_token():
     """The A2A state stream: 36 steps of two 7-dim columns -> one token. No decoder and no
     reconstruction term, so the encoder is trained only by the losses reading it."""
     cfg = OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": dict(MODEL),
         "num_flow_steps": 2,
         "encoders": {"state_enc": {"type": "chunk_mlp", "in_dim": 14, "in_steps": 36,
@@ -120,7 +120,7 @@ def test_spec_fields_reads_one_or_many():
 
 def _cfg(**conditioning):
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": dict(MODEL),
         "num_flow_steps": 2,
         "encoders": {"vid": {"type": "vit", "rope": GRID_ROPE, "patch_size": 16, "dim": 64, "depth": 1,

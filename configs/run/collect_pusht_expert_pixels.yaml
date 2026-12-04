@@ -1,0 +1,14 @@
+# @package _global_
+# run=collect_pusht_expert with the camera on: every row also stores `observation.image`,
+# drawn as LeWM's Push-T dataset draws it, for pixel goal-conditioned models
+# (run=gc_pusht_pixels). Frames are written as PNGs, so this is slower than the state run.
+#
+#   python main.py run=collect_pusht_expert_pixels
+defaults:
+  - collect_pusht_expert
+  - _self_
+experiment:
+  env: {name: pusht, chunk: 10, control_hz: 10.0, image: true}
+  collect:
+    root: /mnt/hdd/lerobot/pusht_goal_pixels
+    batch: 64

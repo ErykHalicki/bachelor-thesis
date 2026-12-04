@@ -1,0 +1,26 @@
+# The Genesis B601 pick-and-place scored by the simulator: 50 fixed scenes (seed 1000), each
+# ended on success or after 450 steps, nothing streamed. As a mid-training eval it is one
+# knob on any B601 training run:
+#
+#   python main.py run=ht_b601_genesis eval=b601_genesis_scored experiment.eval_every=2000 \
+#       best_metric=success_rate best_mode=max
+#
+# The scene is built once and kept between evals (keep_sim), reseeded so every eval scores
+# the same 50 scenes; the model is the training weights (EMA when on), never reloaded.
+defaults:
+  - b601_genesis_small
+  - _self_
+
+success: env
+end_on_success: true
+episodes: 50
+max_episode_steps: 450
+execute_len: 10
+record_task: put the red cube on the green square
+stream_cameras: false
+stream_metrics: false
+stream_latency: false
+keep_sim: true
+robot:
+  scene:
+    seed: 1000

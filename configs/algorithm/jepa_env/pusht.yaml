@@ -1,0 +1,13 @@
+# Push-T from its 224 px camera (quentinll/lewm-pusht), frameskip 5 at 10 Hz.
+pixels: observation.image
+action_dim: 2
+frameskip: 5
+fps: 2
+action_block: 10
+frames_raw: "-10..0:5"
+next_raw: "-5..5:5"
+actions_raw: "-10..4"
+frames2_raw: "-20..0:10"
+next2_raw: "-10..10:10"
+actions2_raw: "-20..9"
+stride_rows: 10

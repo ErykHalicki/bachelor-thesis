@@ -1,0 +1,13 @@
+# OCBench block-single from the front camera, one step per stored frame (25 control steps).
+pixels: observation.images.front
+action_dim: 7
+frameskip: 25
+fps: 2
+action_block: 175
+frames_raw: "-50..0:25"
+next_raw: "-25..25:25"
+actions_raw: "-50..24"
+frames2_raw: "-100..0:50"
+next2_raw: "-50..50:50"
+actions2_raw: "-100..49"
+stride_rows: 50

@@ -1,0 +1,61 @@
+# Goal reaching in a batched simulator (experiment=goal; experiments/goal/, envs/goal_env.py).
+# Besides training/validation it runs two tasks:
+#
+#   collect   demonstrations from an expert or a model into a LeRobot dataset (`collect:`)
+#   practice  the model acting toward proposed goals and training online on it (`practice:`)
+#
+# Offline training is the ordinary `training` task on a recorded dataset; `validation` with
+# eval=goal_reaching scores the model in `env`. The method is the algorithm config
+# (algorithm=gc_<method>, gc_env picks the env's streams).
+defaults:
+  - base
+  - _self_
+
+tasks: [training, validation]
+
+# the goal env (envs/goal_env.py make_env): {name: pusht|ocbench, ...}
+env: null
+
+batch_size: 256
+effective_batch: null
+mixed_precision: "no"
+max_steps: 20000
+lr_warmup_steps: 1000
+log_every: 100
+eval_every: 5000
+save_every: 5000
+optimizer:
+  name: adamw
+  lr: 3.0e-4
+  weight_decay: 0.0
+
+collect:
+  root: ???                # the LeRobot dataset to write
+  repo_id: null            # default local/<root's name>
+  resume: false
+  episodes: 5000           # kept episodes to stop at
+  batch: 128               # worlds per wave
+  budget: 25               # decisions per episode
+  keep_failures: false
+  task: reach the goal
+  actor: {type: model}     # or an expert: {type: pusht_cem, ...}
+
+practice:
+  init: null               # a checkpoint to start from (default: load=)
+  num_envs: 1              # worlds practising at once (1 = one robot)
+  decisions: 50000
+  budget: 25               # decisions per episode
+  goals: uniform
+  success: value           # value: the actor's own claim; env: the simulator's check
+  success_threshold: 0.95
+  explore: true
+  steps_between_episodes: 10
+  batch: 256
+  lr_warmup: 1000
+  grad_clip: 1.0
+  buffer_cap: null         # frames; oldest episodes are evicted past it
+  demos: null              # {repo_id, root, episodes}: a LeRobot dataset to seed the buffer with
+  eval_every: 2500         # decisions
+  best_metric: success
+  window: 50               # episodes the practice/* rates average over
+  save_buffer: false

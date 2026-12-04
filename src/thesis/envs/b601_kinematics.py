@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-URDF = Path(__file__).resolve().parents[3] / "external/rebot_urdf/urdf/ReBot_Arm_DM.urdf"
+URDF = Path(__file__).resolve().parents[3] / "assets/rebot_urdf/urdf/ReBot_Arm_DM.urdf"
 JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
 TOOL = "end_link"
 

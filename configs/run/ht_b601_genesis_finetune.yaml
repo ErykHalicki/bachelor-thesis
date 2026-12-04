@@ -1,0 +1,19 @@
+# @package _global_
+# ht_b601_genesis with the ResNet-18 trained along with the policy (from ImageNet), the
+# Diffusion Policy recipe: what the frozen features cost.
+#
+#   THESIS_SKIP_ARTIFACTS=1 python main.py run=ht_b601_genesis_finetune
+#   ... run=ht_b601_genesis_finetune eval=b601_genesis_scored best_metric=success_rate best_mode=max
+defaults:
+  - ht_b601_genesis
+  - _self_
+
+algorithm:
+  encoders:
+    resnet: {frozen: false}
+
+experiment:
+  batch_size: 128
+  max_steps: 15000
+  optimizer:
+    lr: 1.0e-4

@@ -11,7 +11,7 @@
 # Frames are predicted as frozen ImageNet ResNet18 latents -- an 8x8 grid of 512-d features
 # per 256 px frame -- never pixels. Frozen, so the targets cannot collapse and need no
 # sigreg; measured on 128 px frames they sat near unit scale (std ~1.2-1.4 per dim).
-name: generic_vit_predictor
+name: generic_model
 
 action_dim: 7
 chunk_len: 25

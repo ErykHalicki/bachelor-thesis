@@ -24,7 +24,7 @@ def save_checkpoint(model, optimizer, out_dir, step, save_intermittent=False, be
 
     `config` (the run's root OmegaConf) is embedded as `config_yaml`, a YAML string, so
     the checkpoint alone can rebuild the exact model. This exists because KEY ORDER is
-    semantic (GenericViTPredictor's token and rope layouts follow declaration order) and
+    semantic (GenericModel's token and rope layouts follow declaration order) and
     wandb's config storage alphabetizes keys -- every rebuild through the wandb config ran
     a silently scrambled model until ckpt_utils learned to reorder it. YAML preserves
     order; loaders prefer this over the wandb round trip (ckpt_utils.config_from_checkpoint).

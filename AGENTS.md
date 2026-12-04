@@ -3,15 +3,21 @@
 `src/thesis` is split into layers:
 
 ```
-scripts | debug      entry points: operator CLIs, the policy server, plots | hardware checks
-experiments          the Hydra runs main.py builds: training, evaluation, rollouts and recording, gcsearch
-algorithms | envs    models, losses, policies, gcsearch and its baselines | environments, scripted experts, teleoperators
+scripts | debug      scripts, job files and one-off tools | hardware checks
+experiments          the Hydra runs main.py builds: training, evaluation, rollouts and recording, goal practice and collection
+algorithms | envs    models, losses, policies | environments, scripted experts, teleoperators
 planning             CEM, MPC, gradient and hierarchical planners
 datasets             recorded data: LeRobot, OCBench, Push-T states
 utils                checkpoints, normalization, cameras, streaming, sessions
 ```
 
-A package may import only from the packages below it, never from one above it or on its own row. `scripts` and `debug` can import anything below them, and `utils` imports nothing else from the project. Packages on the same row don't import each other (`scripts`/`debug`, `algorithms`/`envs`). If code needs something from a higher layer, it belongs in a different package: move it down, or pass the value in as an argument. `main.py`, the top-level `scripts/` folder and `tests/` sit outside the layers and can import anything.
+A package may import only from the packages below it, never from one above it or on its own row. `scripts` and `debug` can import anything below them, and `utils` imports nothing else from the project. Packages on the same row don't import each other (`scripts`/`debug`, `algorithms`/`envs`). If code needs something from a higher layer, it belongs in a different package: move it down, or pass the value in as an argument. `main.py` and `tests/` sit outside the layers and can import anything.
+
+Where a new script goes:
+- `src/thesis/scripts/`: every script, job file and one-off tool: operator tools for the rig, the policy server, dataset maintenance, external-data conversions (`data/`, `oxe/`), asset fetching (`sim/`) and Slurm job files (`slurm/local` for eryk-pc, `slurm/sockeye`). There is no top-level `scripts/` folder.
+- `src/thesis/debug/`: hardware checks and bring-up tools, such as camera streams and the standalone tiered teleop driver.
+
+`src/thesis/scripts/README.md` lists every script; update it when you add or remove one.
 
 `algorithms` and `envs` share a row on purpose, so the environment a model trains or runs in can be swapped. An algorithm never imports an environment; it is handed one. An entry point or an experiment builds the environment from the config and passes it in:
 - for goal-reaching envs, through `thesis.envs.make_env`;
@@ -30,8 +36,12 @@ So a scripted expert that reads the cube pose from Genesis is refused on the rea
 
 Where it is declared:
 - LeRobot robots: `thesis.envs.robots.provides`, from sensor features plus a sim robot's `privileged_features` and `privileged_capabilities`. Rollouts and recording check it in `experiments/eval/lerobot.py`.
-- Goal envs: `provides` on the env and `thesis.envs.goal_env.env_provides(cfg)`. The `gcsearch` experiment checks it against `algorithms.gcsearch.build.requirements`.
+- Goal envs: `provides` on the env and `thesis.envs.goal_env.env_provides(cfg)`. Practice, collection and the `goal_reaching` eval check a model's fields against it (`experiments/goal/practice.py` `model_requires`).
 
 A new environment declares what it provides, and a new actor or task declares what it requires.
 
 CI checks the layer rule with lint-imports.
+
+# Reference docs
+
+`docs/.agents/` holds agent-facing references for specific parts of the system: the config and modality spec, the rollout (`backend: lerobot`) eval keys, running on a V100, the B601 operator scripts, B601 hardware lessons (motor, leader and recording failure modes and their fixes), and working plans. Read the relevant one when you need detail on that part; you don't need to read them all up front.

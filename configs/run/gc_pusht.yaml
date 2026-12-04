@@ -1,0 +1,19 @@
+# @package _global_
+# Goal-conditioned control on state Push-T: offline training on the expert demonstrations
+# (dataset=pusht_goal, run=collect_pusht_expert), scored on 200 random start/goal tasks in
+# the simulator. The method is the algorithm (default gcsearch); every gc_<method> reads the
+# same data:
+#
+#   python main.py run=gc_pusht [algorithm=gc_gcbc|gc_flow_gcbc|gc_gciql|gc_hiql|gc_crl|gc_sac|gc_dreamer]
+defaults:
+  - override /experiment: goal
+  - override /dataset: pusht_goal
+  - override /algorithm: gc_gcsearch
+  - override /eval: goal_reaching
+experiment:
+  env: {name: pusht, chunk: 10, control_hz: 10.0}
+best_metric: success
+best_mode: max
+seed: 0
+wandb:
+  project: thesis-goal

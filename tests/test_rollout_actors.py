@@ -110,7 +110,7 @@ class FakeLeader:
 def _cfg(**over):
     return OmegaConf.create({
         "backend": "lerobot", "robot": {"type": "fake"}, "episodes": 2, "fps": 200,
-        "max_episode_steps": 6, "record_dataset": False, "quiet": True,
+        "max_episode_steps": 6, "record_dataset": False,
         "stream_cameras": False, "stream_metrics": False, "stream_latency": False, **over,
     })
 
@@ -282,7 +282,7 @@ def test_the_shipped_record_config_runs_end_to_end(tmp_path, monkeypatch):
     with initialize_config_dir(config_dir=config_dir, version_base=None):
         cfg = compose(config_name="base", overrides=[
             "run=b601_record", "eval.repo_id=me/shipped", f"eval.record_root={tmp_path / 'ds'}",
-            "eval.episodes=2", "eval.quiet=true", "eval.push_to_hub=never",
+            "eval.episodes=2", "eval.push_to_hub=never",
             "eval.stream_cameras=false", "eval.stream_metrics=false",
         ])
     ev_cfg = cfg.eval

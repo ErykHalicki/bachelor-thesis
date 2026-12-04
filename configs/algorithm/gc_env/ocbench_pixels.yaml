@@ -1,0 +1,15 @@
+# OCBench block from its front camera: a frozen LeVJEPA ViT-L [cls] embedding per frame;
+# a goal is the goal image's embedding. Frozen end to end: a learned layer under a residual
+# world model's targets could shrink toward a constant to make them easy to predict.
+action_dim: 7       # UR5e: 6 joint deltas + gripper
+chunk: 5
+chunk_last: 4
+wm_span: 20
+wm_rows: 19
+
+encoders:
+  levjepa: {type: levjepa, arch: vit_large, checkpoint: pretrained, crop_size: 224, pooling: cls, frozen: true}
+
+conditioning:
+  state: {from: observation.images.front, encoder: levjepa, dim: 1024, index: "0", fps: "${algorithm.fps}"}
+  goal:  {like: state, index: "@goal"}

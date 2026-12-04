@@ -1,0 +1,64 @@
+# LeWorldModel (and H-JEPA's level 1): a from-scratch ViT-tiny [cls] per frame through a
+# BatchNorm projector (192 d), a causal transformer predicting each next frame's latent
+# from the last `history` frames and their action blocks (AdaLN), SIGReg on the latents
+# against collapse. One step is `frameskip` rows. Planning: CEM in latent space toward the
+# goal image's latent. An env file (jepa_env/<env>) sets the camera, the action width and
+# the raw-row windows.
+name: generic_model
+
+pixels: ???
+action_dim: ???
+frameskip: 5
+fps: 2
+embed_dim: 192
+frames_raw: ???       # the history frames' raw rows, e.g. "-10..0:5"
+next_raw: ???         # one step later, e.g. "-5..5:5"
+actions_raw: ???      # every action row driving the history, e.g. "-10..4"
+action_block: ???     # frameskip * action_dim
+
+execute_len: ${algorithm.frameskip}
+
+encoders:
+  vit: {type: vit, dim: 192, patch_size: 14, depth: 12, num_heads: 3, pooling: cls, img_size: 224}
+  proj: {type: mlp, input: vit, in_dim: 192, out_dim: "${algorithm.embed_dim}", hidden_dim: 2048, norm: batch, activation: gelu}
+  action_block: {type: reshape, in_dim: "${algorithm.action_dim}", in_steps: "${algorithm.frameskip}", out_dim: "${algorithm.action_block}", out_steps: 1}
+
+samples:
+  goal: {type: final}
+
+conditioning:
+  frames:  {from: "${algorithm.pixels}", encoder: proj, dim: "${algorithm.embed_dim}", index: "-2..0", raw_index: "${algorithm.frames_raw}", fps: "${algorithm.fps}"}
+  actions: {from: action, role: action, encoder: action_block, via: cond, dim: "${algorithm.action_block}", index: "-2..0", raw_index: "${algorithm.actions_raw}", fps: "${algorithm.fps}"}
+  goal:    {like: frames, index: "@goal", raw_index: "@goal", act_only: true}
+
+predict:
+  frames_next: {like: frames, type: direct, input: frames, index: "-1..1", raw_index: "${algorithm.next_raw}"}
+
+model:
+  model_dim: 192
+  depth: 4
+  num_heads: 8
+  dim_head: 64
+  mlp_dim: 1024
+  dropout: 0.1
+  causal: true
+  rope:
+    time: {share: 0.75, period: auto}
+    seq:  {share: 0.25, period: auto}
+
+losses:
+  - {type: prediction, stream: frames_next}
+  - {type: sigreg, streams: [frames], weight: 0.09}
+
+actor:
+  type: mpc
+  cost: distance
+  state: frames
+  model: frames_next
+  action_input: actions
+  goal: goal
+  action_shape: ["${algorithm.frameskip}", "${algorithm.action_dim}"]
+  horizon: 5
+  samples: 300
+  iterations: 30
+  topk: 30

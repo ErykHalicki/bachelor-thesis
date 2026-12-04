@@ -3,7 +3,7 @@ from pathlib import Path
 
 from ..algorithms import build_algorithm
 from ..datasets import build_dataset
-from ..utils.spec import spec_fields
+from ..utils.spec import expand_spec, spec_fields
 
 
 class BaseExperiment(ABC):
@@ -41,15 +41,18 @@ class BaseExperiment(ABC):
         return self.dataset
 
     def _check_modalities(self):
-        def fields(group):
+        def fields(group, *others):
             # list form: entries are the batch fields themselves; dict form: each entry
-            # reads the field(s) named by `from` (default: the entry name)
+            # reads the field(s) named by `from` (default: the entry name), except the
+            # heads a loss scores with no data target
             if hasattr(group, "items"):
-                return {f for name, spec in group.items() for f in spec_fields(name, spec)}
+                return {f for name, spec in expand_spec(group, *others).items()
+                        if spec.get("type") not in ("value", "gaussian")
+                        for f in spec_fields(name, spec)}
             return set(group)
 
         algo = self.root_cfg.algorithm
-        required = fields(algo.conditioning) | fields(algo.predict)
+        required = fields(algo.conditioning) | fields(algo.predict, algo.conditioning)
         missing = required - set(self._build_dataset().provided_modalities)
         if missing:
             raise ValueError(

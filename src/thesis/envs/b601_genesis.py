@@ -9,12 +9,18 @@ The task: put the cube on the green square. What only the sim knows stays out of
 the observation and is declared separately, so the environment contract
 (thesis.utils.spec) can keep it from anything that will meet a real robot:
 `privileged_features` (the cube's pose and the place target, in the arm's base
-frame, read with privileged_observation()) and `privileged_capabilities` (it
-resets its own scene, and it judges success with task_success()).
+frame, and `privileged.goal_image.<camera>`, each camera's view of the solved
+scene: the cube on the target, the arm at home; all read with
+privileged_observation()) and `privileged_capabilities` (it resets its own
+scene, and it judges success with task_success()).
 
 Time is the control loop's, not the wall clock's: each send_action advances
 the sim by exactly 1/fps, however long rendering or inference took, so a slow
 policy sees the world it would at the right rate, only later.
+
+episode_report() says how far an episode got, in numbers (closest the fingertips came to
+the cube, how high it was lifted, how close it came to the target), which the rollout
+session keeps beside each episode's score.
 
 go_home() is the episode reset. The real follower ramps home and the operator
 puts the scene back; here the arm is put at zero, the cube at a random spot in
@@ -122,7 +128,7 @@ class _View:
 class B601Genesis(Robot):
     config_class = B601GenesisConfig
     name = "b601_genesis"
-    privileged_features = {
+    state_features = {
         "privileged.cube_pose": {"dtype": "float32", "shape": (7,), "names": ["x", "y", "z", "qw", "qx", "qy", "qz"]},
         "privileged.place_target": {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
     }
@@ -134,6 +140,13 @@ class B601Genesis(Robot):
         self.cameras: dict[str, _View] = {}
         self.scene = None
         self.rng = np.random.default_rng(config.scene.seed)
+
+    @property
+    def privileged_features(self) -> dict:
+        goals = {f"privileged.goal_image.{name}": {"dtype": "image", "shape": (v.height, v.width, 3),
+                                                   "names": ["height", "width", "channels"]}
+                 for name, v in self.config.all_views.items()}
+        return self.state_features | goals
 
     @property
     def observation_features(self) -> dict:
@@ -157,6 +170,10 @@ class B601Genesis(Robot):
 
     def configure(self) -> None:
         pass
+
+    def reseed(self) -> None:
+        """Start the scene draw over, so a kept-connected sim scores the same scenes again."""
+        self.rng = np.random.default_rng(self.config.scene.seed)
 
     def connect(self, calibrate: bool = True) -> None:
         c = self.config
@@ -199,11 +216,17 @@ class B601Genesis(Robot):
             target = np.array([self.rng.uniform(*c.scene.place_x), self.rng.uniform(*c.scene.place_y)])
             if np.linalg.norm(target - cube) >= c.scene.place_clearance:
                 break
-        place_cube(self.cube, *cube, self.rng.uniform(-np.pi, np.pi))
+        yaw = self.rng.uniform(-np.pi, np.pi)
         self.target = np.array([*target, CUBE / 2])
         self.target_marker.set_pos(np.array([*target, 0.0005]))
         self.goal = self.smoothed = np.array([HOME[f"{m}.pos"] for m in MOTORS])
+        # the solved scene, rendered before the cube goes to its start: on the target, same yaw
+        place_cube(self.cube, *target, yaw)
         self.scene.visualizer.update()
+        self.goal_images = {name: view.render().copy() for name, view in self.cameras.items()}
+        place_cube(self.cube, *cube, yaw)
+        self.scene.visualizer.update()
+        self._report = {"min_tcp_to_cube_m": np.inf, "max_cube_lift_m": 0.0, "min_cube_to_target_m": np.inf}
         self._reset_pending = False
 
     def get_observation(self) -> dict:
@@ -216,7 +239,7 @@ class B601Genesis(Robot):
         return {
             "privileged.cube_pose": np.concatenate([self.cube.get_pos().cpu().numpy(), self.cube.get_quat().cpu().numpy()]).astype(np.float32),
             "privileged.place_target": self.target.astype(np.float32),
-        }
+        } | {f"privileged.goal_image.{name}": frame for name, frame in self.goal_images.items()}
 
     def task_success(self) -> bool:
         """The cube rests on the target and the gripper has let go of it."""
@@ -232,7 +255,23 @@ class B601Genesis(Robot):
             self.smoothed = self.smoothed + alpha * (self.goal - self.smoothed)
             self.arm.send_action({f"{m}.pos": x for m, x in zip(MOTORS, self.smoothed)})
             self.scene.step()
+        self._track()
         return {f"{m}.pos": float(x) for m, x in zip(MOTORS, self.goal)}
+
+    def _track(self):
+        cube = self.cube.get_pos().cpu().numpy()
+        tcp = self.arm.tcp.get_pos().cpu().numpy()
+        r = self._report
+        r["min_tcp_to_cube_m"] = min(r["min_tcp_to_cube_m"], float(np.linalg.norm(tcp - cube)))
+        r["max_cube_lift_m"] = max(r["max_cube_lift_m"], float(cube[2] - CUBE / 2))
+        r["min_cube_to_target_m"] = min(r["min_cube_to_target_m"], float(np.linalg.norm(cube[:2] - self.target[:2])))
+
+    def episode_report(self) -> dict:
+        """How far the episode got: the closest the fingertips came to the cube, the cube's
+        highest lift off the floor, and its closest and final distance to the target (m)."""
+        cube = self.cube.get_pos().cpu().numpy()
+        out = {k: round(v, 4) for k, v in self._report.items()}
+        return out | {"final_cube_to_target_m": round(float(np.linalg.norm(cube[:2] - self.target[:2])), 4)}
 
     def disconnect(self) -> None:
         self.scene = None

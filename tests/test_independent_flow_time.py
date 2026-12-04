@@ -12,7 +12,7 @@ ROPE = {"time": {"share": 0.6, "period": "auto"}, "seq": {"share": 0.2, "period"
 
 def uwm_cfg(**flow_time):
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4, "mlp_ratio": 2.0},
         "num_flow_steps": 3,
         "flow_time": {"independent": True, **flow_time},

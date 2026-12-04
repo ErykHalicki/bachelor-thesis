@@ -82,7 +82,6 @@ def _cfg(**over):
         "max_episode_steps": 6,
         "image_size": [32, 32],
         "record_dataset": False,
-        "quiet": True,
         **over,
     })
 

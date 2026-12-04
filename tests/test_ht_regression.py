@@ -9,10 +9,10 @@ import torch.nn.functional as F
 from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
-from thesis.algorithms.generic_vit_predictor import scale_token_name
+from thesis.algorithms.generic_model import scale_token_name
 from thesis.algorithms.losses import HTLoss, PredictionLoss
 
-from test_generic_vit_predictor import ENCODER, PROJ, ROPE
+from test_generic_model import ENCODER, PROJ, ROPE
 
 
 def policy_cfg(scale="token", query="learned", action_type="mse", losses=None):
@@ -24,7 +24,7 @@ def policy_cfg(scale="token", query="learned", action_type="mse", losses=None):
         if scale is not None:
             action["scale"] = scale
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4,
                   "dim_head": 16, "mlp_ratio": 2.0},
         "encoders": {"vit": dict(ENCODER), "vit_proj": dict(PROJ)},

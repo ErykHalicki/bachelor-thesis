@@ -25,7 +25,7 @@ def _reorder_like(stored, template, path=""):
     """`stored`'s VALUES in `template`'s KEY ORDER, recursively.
 
     wandb hands configs back with alphabetically sorted keys, but the model derives its
-    token layout and rope band layout from dict declaration order (GenericViTTrunk:
+    token layout and rope band layout from dict declaration order (TransformerTrunk:
     "reordering `conditioning:` moves every token position") -- a checkpoint still
     load_state_dicts strictly into the scrambled build, because every weight is
     name-keyed, and the model silently computes a systematically wrong function. This
@@ -51,7 +51,7 @@ def _reorder_like(stored, template, path=""):
 
 def config_from_checkpoint(ckpt_path):
     """The run config a checkpoint embedded at save time (`config_yaml`, an ORDERED yaml
-    string), as OmegaConf -- or None for checkpoints from before configs were embedded.
+    string), as OmegaConf -- or None when it has none.
 
     This is the preferred config source for a rebuild: it never round-trips through
     wandb's alphabetized storage, so declaration order (which the model's token and rope
@@ -62,14 +62,6 @@ def config_from_checkpoint(ckpt_path):
 
     yaml_str = torch.load(ckpt_path, map_location="cpu", weights_only=False).get("config_yaml")
     return OmegaConf.create(yaml_str) if yaml_str else None
-
-
-# Arms pruned from configs/algorithm since a run trained, mapped to the local config that
-# declares the same keys in the same order. Only the ORDER is read off the template (values
-# always come from the stored run), so an entry is correct iff the two arms compose the same
-# key layout -- not iff they train the same model. Arms with no such twin are deliberately
-# absent: reordering against a mismatched template is the exact bug _reorder_like prevents.
-_RETIRED_ALGORITHMS = {}
 
 
 def fetch_run_config(run_path):
@@ -95,10 +87,6 @@ def fetch_run_config(run_path):
         name = (stored.get(group) or {}).get("_name")
         if not name:
             continue
-        if group == "algorithm" and name in _RETIRED_ALGORITHMS:
-            name = _RETIRED_ALGORITHMS[name]
-            print(f"fetch_run_config: algorithm '{stored[group]['_name']}' is retired; "
-                  f"taking key order from '{name}', which composes the same layout")
         overrides.append(f"{group}={name}")
     if overrides:
         from hydra.core.global_hydra import GlobalHydra
@@ -120,16 +108,14 @@ def fetch_run_config(run_path):
         except Exception as err:  # noqa: BLE001 - hydra raises many flavors
             raise ValueError(
                 f"{run_path} trained under config(s) that no longer exist locally "
-                f"({' '.join(overrides)}): {err}\nIf a current arm composes the same key "
-                f"layout, map the retired name to it in _RETIRED_ALGORITHMS "
-                f"({Path(__file__).name}); otherwise restore the deleted yaml from git."
+                f"({' '.join(overrides)}): {err}"
             ) from err
         stored = _reorder_like(stored, template)
     else:
         print(
             "fetch_run_config: stored config carries no _name entries, so its "
             "alphabetized key order cannot be restored -- a model whose layout depends "
-            "on declaration order (GenericViTPredictor) will rebuild WRONG. Prefer a "
+            "on declaration order (GenericModel) will rebuild WRONG. Prefer a "
             "local rebuild from configs/run/ for such checkpoints."
         )
     return OmegaConf.create(stored)

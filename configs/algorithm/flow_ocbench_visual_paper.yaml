@@ -6,7 +6,7 @@
 # What stays ours: an ImageNet ResNet18 (theirs: ConvNeXt V2-N from scratch), and the
 # transformer trunk over 3 camera tokens + 25 action tokens (theirs: a [4096]x8 ResMLP on
 # the concatenated features).
-name: generic_vit_predictor
+name: generic_model
 
 action_dim: 7
 chunk_len: 25

@@ -17,7 +17,7 @@ def make_cfg():
     # camera_tokens plays the role of an already-encoded video field: two entries
     # share it, union window -2..1, 4 spatial tokens per step
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4},
         "num_flow_steps": 3,
         "conditioning": {
@@ -102,7 +102,7 @@ def make_wm_cfg():
     # patch 8 on 16x16 frames -> 2x2 grid = 4 patch tokens per frame; head_dim
     # 64/4 = 16 still splits across RopeND's four axes
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4},
         "num_flow_steps": 2,
         "encoders": {"vit": {"type": "vit", "rope": GRID_ROPE, "patch_size": 8, "img_size": 16, "frames": 2,
@@ -149,16 +149,17 @@ def test_rollout_latent_shape_and_autoregression():
 
 
 def make_goal_cfg():
-    # the episode-final ("last") step enters as a cross source; the union window
-    # becomes -2..1 plus the appended final step
+    # the sampled goal row enters as a cross source; the union window becomes -2..1 plus
+    # the appended goal row
     cfg = make_cfg()
+    cfg.samples = {"goal": {"type": "final"}}
     cfg.conditioning.goal = {
-        "via": "cross", "from": "camera_tokens", "dim": 16, "index": "last", "grid": [2, 2],
+        "via": "cross", "from": "camera_tokens", "dim": 16, "index": "@goal", "grid": [2, 2],
     }
     return cfg
 
 
-def test_goal_last_slices_final_rows_in_training_and_eval_layouts():
+def test_goal_row_slices_from_the_end_in_training_and_eval_layouts():
     algo = build_algorithm(make_goal_cfg())
     batch = make_batch()
     batch["camera_tokens"] = torch.randn(2, 5 * 4, 16)

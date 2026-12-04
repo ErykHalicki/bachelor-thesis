@@ -13,7 +13,7 @@ import torch
 from omegaconf import OmegaConf
 
 from thesis.algorithms.encoders import build_encoder
-from thesis.algorithms.generic_vit_predictor import GenericViTPredictor, GenericViTTrunk
+from thesis.algorithms.generic_model import GenericModel, TransformerTrunk
 from thesis.algorithms.losses import SIGRegLoss
 from thesis.algorithms.masking import block_causal_mask, block_intervals
 from thesis.algorithms.rope import make_pos_ids
@@ -79,7 +79,7 @@ def trunk_inputs(B=3, views=2, seed=0):
 
 def make_trunk(**kw):
     conditioning, predict, model = spec(**kw)
-    trunk = GenericViTTrunk(conditioning, predict, **model)
+    trunk = TransformerTrunk(conditioning, predict, **model)
     # the zero-init identity tables would hide every effect the tests look for
     with torch.no_grad():
         trunk.embodiment_embed.weight.normal_()
@@ -138,7 +138,7 @@ def test_embodiment_and_camera_ids_condition_the_prediction():
 
 
 def test_robojepa_init_rescales_residual_outputs():
-    trunk = GenericViTTrunk(*spec()[:2], **spec()[2])
+    trunk = TransformerTrunk(*spec()[:2], **spec()[2])
     std = [blk.mlp[-1].weight.std().item() for blk in trunk.blocks]
     assert std[1] < std[0]
     assert torch.all(trunk.embodiment_embed.weight == 0)
@@ -157,7 +157,7 @@ def test_embodiment_linear_picks_per_sample_weights():
 def algorithm_cfg(steps_eval=4):
     conditioning, predict, model = spec()
     cfg = {
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "encoders": {
             "pix": {"type": "vit", "in_channels": 3, "dim": 8, "patch_size": 8, "depth": 1,
                     "num_heads": 2, "img_size": 16, "pooling": "cls"},
@@ -202,7 +202,7 @@ def batch(B=3, short=None):
 
 
 def test_model_trains_and_reports_rollout_steps():
-    model = GenericViTPredictor(algorithm_cfg())
+    model = GenericModel(algorithm_cfg())
     groups = model.optim_params()
     names = {id(p): n for n, p in model.named_parameters()}
     assert all(not names[id(p)].startswith("encoders.act") for p in groups[0]["params"])
@@ -224,7 +224,7 @@ def test_model_trains_and_reports_rollout_steps():
 def test_rollout_feeds_back_its_own_predictions():
     """The eval rollout's first autoregressive pass reads the teacher-forced prediction of
     step 1 in input position 1, where the true latent was."""
-    model = GenericViTPredictor(algorithm_cfg())
+    model = GenericModel(algorithm_cfg())
     model.eval()
     b = batch()
     calls = []
@@ -246,7 +246,7 @@ def test_rollout_feeds_back_its_own_predictions():
 def test_each_real_frame_is_encoded_once():
     """The context window and its shift-by-one target share one encoder pass, which skips
     padded steps and empty camera slots."""
-    model = GenericViTPredictor(algorithm_cfg())
+    model = GenericModel(algorithm_cfg())
     model.train()
     seen = []
     model.encoders["pix"].register_forward_hook(lambda m, i, o: seen.append(i[0].shape))
@@ -256,7 +256,7 @@ def test_each_real_frame_is_encoded_once():
 
 
 def test_shared_encoding_matches_encoding_each_stream():
-    model = GenericViTPredictor(algorithm_cfg())
+    model = GenericModel(algorithm_cfg())
     model.eval()
     b = batch(short=4)
     with torch.no_grad():
@@ -274,7 +274,7 @@ def test_sigreg_fork_trains_without_touching_the_targets():
     cfg.losses.append({"type": "sigreg", "streams": ["frames", "frames_next"],
                        "concat": "temporal", "statistic": "per_timestep", "head": "mlp",
                        "proj_hidden": 32, "weight": 0.09})
-    model = GenericViTPredictor(cfg)
+    model = GenericModel(cfg)
     term = model.loss_terms[-1]
     assert isinstance(term.head[1], torch.nn.BatchNorm1d)
     model.train()
@@ -566,7 +566,7 @@ def test_camera_roles_choose_each_groups_pool(mixture):
 def test_camera_instance_separates_cameras_sharing_a_view():
     conditioning, predict, model = spec()
     model["camera"] = {**model["camera"], "instance": {"field": "camera_uid", "num": 8}}
-    trunk = GenericViTTrunk(conditioning, predict, **model).eval()
+    trunk = TransformerTrunk(conditioning, predict, **model).eval()
     assert torch.all(trunk.camera_instance_embed.weight == 0)
     with torch.no_grad():
         trunk.camera_instance_embed.weight.normal_()
@@ -580,7 +580,7 @@ def test_camera_instance_separates_cameras_sharing_a_view():
 
 
 def test_copy_baseline_is_logged_beside_the_losses():
-    model = GenericViTPredictor(algorithm_cfg()).eval()
+    model = GenericModel(algorithm_cfg()).eval()
     b = batch()
     with torch.no_grad():
         out = model.loss(b)
@@ -599,7 +599,7 @@ def test_copy_baseline_is_logged_beside_the_losses():
 def test_lr_scale_gives_matching_parameters_their_own_group():
     cfg = algorithm_cfg()
     cfg.optim_groups.lr_scale = {"encoders.pix.*": 0.1}
-    model = GenericViTPredictor(cfg)
+    model = GenericModel(cfg)
     groups = model.optim_params(lr=1e-3)
     names = {id(p): n for n, p in model.named_parameters()}
     for g in groups:
@@ -610,7 +610,7 @@ def test_lr_scale_gives_matching_parameters_their_own_group():
         1 for p in model.parameters() if p.requires_grad)
     cfg.optim_groups.lr_scale = {"encoders.nope.*": 0.1}
     with pytest.raises(ValueError, match="match no parameter"):
-        GenericViTPredictor(cfg).optim_params(lr=1e-3)
+        GenericModel(cfg).optim_params(lr=1e-3)
 
 
 def test_mixture_scales_travel_with_the_checkpoint(mixture, tmp_path):

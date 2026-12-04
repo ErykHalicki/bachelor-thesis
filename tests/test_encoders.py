@@ -250,7 +250,7 @@ def test_mlp_rejects_unknown_activation():
 
 def chain_cfg():
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 1, "num_heads": 4, "mlp_ratio": 2.0},
         "num_flow_steps": 2,
         "encoders": {

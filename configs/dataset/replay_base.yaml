@@ -1,0 +1,16 @@
+# A recorded LeRobot dataset loaded whole into an on-device replay buffer
+# (datasets/replay.py): batches are gathered on the GPU, no DataLoader. For state datasets
+# and small pixel ones; video columns are decoded once, frame by frame, at startup.
+backend: replay
+repo_id: ???
+root: null
+revision: null
+episodes: null
+device: null          # null = cuda when available
+capacity: null        # frames kept, oldest episodes evicted first; null = all
+seed: 0
+normalize: null
+
+conditioning: ${algorithm.conditioning}
+predict: ${algorithm.predict}
+samples: ${oc.select:algorithm.samples,null}

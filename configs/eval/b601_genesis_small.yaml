@@ -1,0 +1,11 @@
+# The Genesis B601 with the real rig's two cameras (zed_left, wrist_cam) at 224x126, for
+# datasets and policies that should train in minutes rather than hours.
+defaults:
+  - b601
+  - /embodiment@robot: b601_genesis_wrist
+  - /sim_scene@robot.scene: cube_zed_small
+  - _self_
+
+robot:
+  views:
+    wrist_cam: {width: 224, height: 126}

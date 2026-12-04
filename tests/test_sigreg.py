@@ -4,7 +4,6 @@ from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.losses import SIGReg, SIGRegLoss, build_loss_term
-from thesis.utils.spec import LAST
 
 from test_spec import GRID_ROPE, ROPE
 
@@ -89,7 +88,7 @@ def test_build_loss_term_passes_statistic_and_concat():
 
 def _var_algo():
     return build_algorithm(OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 1, "num_heads": 4, "mlp_ratio": 2.0},
         "num_flow_steps": 2,
         "encoders": {"enc": {"type": "vit", "rope": GRID_ROPE, "pooling": "grid", "dim": 32, "depth": 1,
@@ -302,12 +301,12 @@ def test_concat_temporal_deduplicates_overlapping_windows():
     assert got == pytest.approx(ref({"latent": {"w": union}}).item(), rel=1e-9)
 
 
-def test_stream_times_survive_the_last_sentinel():
-    """`index: "last"` parses to a string; it must stay usable as a frame identity."""
+def test_stream_times_survive_a_sampled_row():
+    """`index: "@goal"` parses to a string; it must stay usable as a frame identity."""
     b, d = 64, 16
     torch.manual_seed(0)
     goal = torch.randn(b, 1, d)
-    times = {"a": (0.0, LAST), "b": (LAST,)}
+    times = {"a": (0.0, "@goal"), "b": ("@goal",)}
     term = SIGRegLoss(["a", "b"], 1.0, num_proj=64, statistic="per_timestep",
                       stream_frames={"a": 2, "b": 1}, concat="temporal", stream_times=times,
                       stream_dims={"a": d, "b": d})

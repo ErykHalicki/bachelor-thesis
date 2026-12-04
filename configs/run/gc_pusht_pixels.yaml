@@ -1,0 +1,20 @@
+# @package _global_
+# Goal-conditioned control on Push-T from the camera: offline training on the expert
+# demonstrations with frames (run=collect_pusht_expert_pixels), the goal given as its frame,
+# scored on 200 random start/goal tasks in the simulator rendering the same frames.
+#
+#   python main.py run=gc_pusht_pixels [algorithm=gc_gcbc|gc_flow_gcbc|gc_gciql|gc_hiql|gc_crl|gc_sac|gc_dreamer]
+defaults:
+  - override /experiment: goal
+  - override /dataset: pusht_goal_pixels
+  - override /algorithm: gc_gcsearch
+  - override /algorithm/gc_env@algorithm: pusht_pixels
+  - override /eval: goal_reaching
+experiment:
+  env: {name: pusht, chunk: 10, control_hz: 10.0, image: true}
+  num_workers: 8
+best_metric: success
+best_mode: max
+seed: 0
+wandb:
+  project: thesis-goal

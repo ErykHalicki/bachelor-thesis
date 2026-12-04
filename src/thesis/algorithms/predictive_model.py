@@ -1,9 +1,9 @@
-"""Shared base for the predictor algorithms (dit_predictor, vit_predictor).
+"""Shared base for the spec-driven algorithms (GenericModel and the pixel probes on it).
 
 Builds the encoders, reads the modality spec (`conditioning`/`predict`), slices each entry's
 window out of its raw batch field, routes conditioning streams by `via`, and runs the
 `losses:` terms. A subclass supplies the predictor, `_forward_train` and the eval rollouts.
-The batch contract is documented in docs/.claude/config-spec.md.
+The batch contract is documented in docs/.agents/config-spec.md.
 """
 
 import fnmatch
@@ -14,7 +14,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..utils.spec import (
-    LAST, action_entry, flow_source_entries, parse_index, raw_index, spec_fields, split_index,
+    action_entry, expand_spec, flow_source_entries, is_sampled, parse_index, raw_index,
+    spec_fields, split_index, tokens_per_step as spec_tokens_per_step,
 )
 from .base import BaseAlgorithm
 from .encoders import build_encoder, resolve_chains
@@ -58,11 +59,42 @@ def stitch_views(views, mode="horizontal"):
     return torch.cat(out, dim=dim)
 
 
+# predicted streams whose target is not a batch field: a loss term computes it
+TARGETLESS = ("value", "gaussian")
+
+
+def has_data(spec):
+    """Whether a spec entry reads rows of a batch field (a value head reads none)."""
+    return spec.get("type") not in TARGETLESS and "index" in spec
+
+
+def plain_spec(spec, *others):
+    """A `conditioning`/`predict` block as plain nested dicts (`like:` expanded, see
+    utils/spec.expand_spec), with a head's defaults filled in: a `value` or `gaussian`
+    stream is one learned query token at time 0 by default."""
+    out = {}
+    for name, entry in expand_spec(spec, *others).items():
+        if entry.get("act_only"):
+            # a planner's goal: encoded when acting, an input of no net
+            entry["via"] = None
+        if entry.get("type") in TARGETLESS:
+            entry.setdefault("index", "0")
+            entry.setdefault("dim", 1)
+        out[str(name)] = entry
+    return out
+
+
 class PredictiveModel(BaseAlgorithm):
     def __init__(self, cfg):
         super().__init__()
-        self.conditioning = cfg.conditioning
-        self.predict_spec = cfg.predict
+        conditioning = plain_spec(cfg.conditioning)
+        predict = plain_spec(cfg.predict, cfg.conditioning)
+        # a composite stream's parts are data entries (rows of a field), never streams
+        self._parts = {n: e for n, e in {**conditioning, **predict}.items() if "part_of" in e}
+        self.conditioning = {n: e for n, e in conditioning.items() if "part_of" not in e}
+        self.predict_spec = {n: e for n, e in predict.items() if "part_of" not in e}
+        from ..datasets.samples import check as check_samples
+        self.samples = check_samples(cfg.get("samples"))
 
         self.encoder_specs = {
             name: dict(spec) for name, spec in (cfg.get("encoders") or {}).items()
@@ -74,14 +106,14 @@ class PredictiveModel(BaseAlgorithm):
 
         # a field-mode source is registered as a pseudo entry so the dataset loads its rows
         self._flow_sources = {}
-        for name, spec in cfg.predict.items():
+        for name, spec in self.predict_spec.items():
             src = spec.get("source")
             if not src:
                 continue
             if spec.get("type", "flow") != "flow":
                 raise ValueError(f"stream '{name}' declares a `source:` but is not flow")
             if src.get("stream"):
-                if src["stream"] not in cfg.conditioning:
+                if src["stream"] not in self.conditioning:
                     raise ValueError(
                         f"stream '{name}' seeds from '{src['stream']}', which is not a "
                         f"conditioning stream (a seed is history; targets would leak)"
@@ -90,7 +122,7 @@ class PredictiveModel(BaseAlgorithm):
                 if enc is not None and enc not in self.encoders:
                     raise ValueError(f"source of '{name}' names unknown encoder '{enc}'")
             self._flow_sources[name] = src
-        self._source_entries = flow_source_entries(cfg.predict)
+        self._source_entries = flow_source_entries(self.predict_spec)
         self.source_fields = {
             f for spec in self._source_entries.values() for f in spec_fields("", spec)
         }
@@ -101,26 +133,35 @@ class PredictiveModel(BaseAlgorithm):
 
         # entries sharing a batch field are served one tensor covering the UNION of their
         # windows, past first; each slices its own window back out before encoding
-        entries = {**cfg.conditioning, **cfg.predict, **self._source_entries}
-        field_union, field_has_last = {}, {}
+        entries = {**self.conditioning, **self.predict_spec, **self._parts, **self._source_entries}
+        entries = {n: e for n, e in entries.items()
+                   if e.get("type") not in TARGETLESS and "parts" not in e}
+        field_union, field_sampled = {}, {}
         for name, spec in entries.items():
             enc = spec.get("encoder")
             assert enc is None or enc in self.encoders, f"'{name}' names unknown encoder '{enc}'"
             if "index" in spec:
                 # raw rows, not index steps: a tubelet step spans several rows
-                rel, has_last = split_index(raw_index(spec))
+                rel, sampled = split_index(raw_index(spec))
                 for field in spec_fields(name, spec):
                     field_union.setdefault(field, set()).update(rel)
-                    field_has_last[field] = field_has_last.get(field, False) or has_last
-        # "last" is appended after the relative offsets, so it is always the final row
+                    field_sampled.setdefault(field, set()).update(sampled)
+        unknown = sorted({n for v in field_sampled.values() for n in v} - set(self.samples))
+        if unknown:
+            raise ValueError(f"the spec reads sampled rows {unknown}, which `samples:` does not define")
+        # sampled rows follow the relative offsets, in name order, as the dataset serves them
         field_union = {
-            field: sorted(steps) + ([LAST] if field_has_last.get(field) else [])
+            field: sorted(steps) + [f"@{n}" for n in sorted(field_sampled.get(field, ()))]
             for field, steps in field_union.items()
         }
-        self._last_fields = {f for f, hl in field_has_last.items() if hl}
+        # {field: rows} -- the rows a batch carries per field: relative offsets, then
+        # `@name` sampled rows (what a dataset serves)
+        self.field_rows = field_union
+        # {field: [sampled row names]} -- the fields an actor fills with the goal it is given
+        self.goal_fields = {f: sorted(v) for f, v in field_sampled.items() if v}
 
         # An index step spans multiple rows in TIME (`raw_index`, e.g. 2 per VJEPA2 tubelet)
-        # and in SPACE (grid area), and the two compose. "last" rows are addressed from the
+        # and in SPACE (grid area), and the two compose. Sampled rows are addressed from the
         # END so the same selectors work at rollout, where the field lacks the future rows.
         self._selectors = {}
         self._raw_per_step = {}
@@ -161,27 +202,39 @@ class PredictiveModel(BaseAlgorithm):
                     f"layouts ({unions}); every stitched view must be read with one window"
                 )
             union = field_union[fields[0]]
-            n_last = raw.count(LAST)
-            seen_last = 0
             entry_rows = []
             for i in raw:
-                if i == LAST:
-                    seen_last += 1
-                    entry_rows.append(seen_last - n_last - 1)
+                if is_sampled(i):
+                    entry_rows.append(union.index(i) - len(union))
                 else:
                     entry_rows.append(union.index(i))
+            if any(r < 0 for r in entry_rows) and any(r >= 0 for r in entry_rows):
+                raise ValueError(f"stream '{name}' mixes sampled rows with relative ones")
             rows = [e * span + j for e in entry_rows for j in range(span)]
             contiguous = rows == list(range(rows[0], rows[0] + len(rows)))
             stop = rows[0] + len(rows)
             self._selectors[name] = slice(rows[0], stop or None) if contiguous else rows
+        for name, spec in {**self.conditioning, **self.predict_spec}.items():
+            if spec.get("type") in TARGETLESS or "parts" in spec:
+                self._selectors[name] = None
 
         # eval rollout geometry: obs_len is the SPAN back to the earliest conditioning
         # offset, and a window may be sparse, so drivers sample `field_offsets` out of a
         # dense obs_len history. Source seeds are history too, and must be buffered alike.
         cond_union = {}
-        for name, spec in {**dict(cfg.conditioning), **self._source_entries}.items():
-            if "index" in spec:
-                rel, _ = split_index(raw_index(spec))          # "last" is not history
+        seeded = {src.get("stream") for src in self._flow_sources.values()}
+        history = {n: s for n, s in self.conditioning.items()
+                   if s.get("via", "tokens") is not None or n in seeded}
+        history.update({p: e for n, s in history.items() for p, e in s.get("parts", {}).items()})
+        for name, spec in {**history, **self._source_entries}.items():
+            if has_data(spec):
+                rel, _ = split_index(raw_index(spec))          # a sampled row is not history
+                if name not in self._source_entries and rel:
+                    # history is the steps wholly in the past: a LeWM action block that
+                    # starts at row 0 is the one being chosen, not one the driver keeps
+                    per = max(1, len(rel) // max(1, len(split_index(spec["index"])[0])))
+                    rel = [r for i in range(0, len(rel), per) if max(rel[i:i + per]) <= 0
+                           for r in rel[i:i + per]]
                 for field in spec_fields(name, spec):
                     cond_union.setdefault(field, set()).update(rel)
         self.field_offsets = {f: sorted(steps) for f, steps in cond_union.items() if steps}
@@ -189,10 +242,10 @@ class PredictiveModel(BaseAlgorithm):
             (1 - min(steps) for steps in self.field_offsets.values()), default=1
         )
         # both stay None for a model that predicts no actions, e.g. a world model
-        action = action_entry(cfg.predict)
+        action = action_entry(self.predict_spec)
         self.action_stream, self.action_field = action or (None, None)
         if self.action_stream is not None:
-            spec = cfg.predict[self.action_stream]
+            spec = self.predict_spec[self.action_stream]
             # a codec-latent stream indexes latent steps, not actions: `chunk_len` and the
             # decoder's `out_dim` restore the executed length and raw action width
             self.chunk_len = int(spec.get("chunk_len") or len(parse_index(spec["index"])))
@@ -212,7 +265,7 @@ class PredictiveModel(BaseAlgorithm):
                 )
 
         default_streams = [
-            name for name, spec in cfg.predict.items()
+            name for name, spec in self.predict_spec.items()
             if spec.get("type", "flow") in ("flow", "prediction")
         ]
         loss_cfg = cfg.get("losses") or [
@@ -220,28 +273,27 @@ class PredictiveModel(BaseAlgorithm):
         ]
         stream_dims = {
             name: int(spec["dim"])
-            for name, spec in {**dict(cfg.conditioning), **dict(cfg.predict)}.items()
+            for name, spec in {**dict(self.conditioning), **dict(self.predict_spec)}.items()
             if "dim" in spec
         }
         stream_frames = {
             name: len(parse_index(spec["index"]))
-            for name, spec in {**dict(cfg.conditioning), **dict(cfg.predict)}.items()
+            for name, spec in {**dict(self.conditioning), **dict(self.predict_spec)}.items()
             if "index" in spec
         }
         # seconds, so streams at different rates land on identical floats for one moment
         tokens_per_step = {
-            name: int(spec.get("views", 1)) * int(tuple(spec.get("grid", (1, 1)))[0])
-            * int(tuple(spec.get("grid", (1, 1)))[1])
-            for name, spec in {**dict(cfg.conditioning), **dict(cfg.predict)}.items()
+            name: spec_tokens_per_step(spec)
+            for name, spec in {**dict(self.conditioning), **dict(self.predict_spec)}.items()
             if "index" in spec
         }
         self._tokens_per_step = tokens_per_step
         stream_times = {
             name: tuple(
-                LAST if isinstance(i, str) else i / float(spec.get("fps", 1.0))
+                i if is_sampled(i) else i / float(spec.get("fps", 1.0))
                 for i in parse_index(spec["index"])
             )
-            for name, spec in {**dict(cfg.conditioning), **dict(cfg.predict)}.items()
+            for name, spec in {**dict(self.conditioning), **dict(self.predict_spec)}.items()
             if "index" in spec
         }
         self.loss_terms = nn.ModuleList(
@@ -262,10 +314,10 @@ class PredictiveModel(BaseAlgorithm):
             for term, t in zip(self.loss_terms, loss_cfg) if t.get("type") == "rollout"
         ]
         for term, _ in self._rollout_terms:
-            if cfg.predict.get(term.stream, {}).get("type") != "direct":
+            if self.predict_spec.get(term.stream, {}).get("type") != "direct":
                 raise ValueError(f"rollout term names '{term.stream}', not a direct stream")
         for t in loss_cfg:
-            if t.get("type") == "ht" and not cfg.predict.get(t["stream"], {}).get("scale"):
+            if t.get("type") == "ht" and not self.predict_spec.get(t["stream"], {}).get("scale"):
                 raise ValueError(
                     f"ht term names '{t['stream']}', which declares no `scale:` head "
                     f"(token | pool | step) for its residual scale"
@@ -294,7 +346,7 @@ class PredictiveModel(BaseAlgorithm):
         self._raw_loss_streams_scored = _raw_streams(
             [term for term, keep in zip(loss_cfg, scored) if keep]
         )
-        unknown = self._raw_loss_streams - set(cfg.predict)
+        unknown = self._raw_loss_streams - set(self.predict_spec)
         if unknown:
             raise ValueError(f"ae_recon names {sorted(unknown)}, not predict streams")
 
@@ -302,11 +354,11 @@ class PredictiveModel(BaseAlgorithm):
         self._integration = None
         int_terms = [term for term in loss_cfg if term.get("type") == "integration"]
         if int_terms:
-            unknown = {t["stream"] for t in int_terms} - set(cfg.predict)
+            unknown = {t["stream"] for t in int_terms} - set(self.predict_spec)
             if unknown:
                 raise ValueError(f"integration names {sorted(unknown)}, not predict streams")
             not_flow = [t["stream"] for t in int_terms
-                        if cfg.predict[t["stream"]].get("type", "flow") != "flow"]
+                        if self.predict_spec[t["stream"]].get("type", "flow") != "flow"]
             if not_flow:
                 raise ValueError(
                     f"integration names {sorted(not_flow)}, which are not flow streams: "
@@ -331,7 +383,7 @@ class PredictiveModel(BaseAlgorithm):
 
         self._stream_axes = {}
         for name, spec in entries.items():
-            if "index" not in spec:
+            if not has_data(spec):
                 continue
             grid = tuple(spec.get("grid", (1, 1)))
             self._stream_axes[name] = (
@@ -428,20 +480,20 @@ class PredictiveModel(BaseAlgorithm):
     def cacheable_streams(self):
         """The spec entries whose frozen-root encoder output can be precomputed, as
         `{stream: {field, offsets, encoder}}`. A stream qualifies when its encoder chain
-        starts frozen and it reads one un-stitched visual field with no `"last"` row.
+        starts frozen and it reads one un-stitched visual field with no sampled row.
         """
-        entries = {**dict(self.conditioning), **dict(self.predict_spec)}
+        entries = {**dict(self.conditioning), **dict(self.predict_spec), **self._parts}
         out = {}
         for name, spec in entries.items():
-            if "index" not in spec:
+            if not has_data(spec) or "parts" in spec:
                 continue
             fields = spec_fields(name, spec)
             enc = spec.get("encoder")
-            rel, has_last = split_index(raw_index(spec))
+            rel, sampled = split_index(raw_index(spec))
             root = self.encoders[self._encoder_chains[enc][0]] if enc is not None else None
             # frozen alone is not enough: a probe run freezes everything, and the cache
             # holds visual windows only (supports_encoding_cache is per encoder type)
-            if (root is not None and len(fields) == 1 and not has_last
+            if (root is not None and len(fields) == 1 and not sampled
                     and root.frozen and root.supports_encoding_cache):
                 out[name] = {
                     "field": fields[0],
@@ -458,9 +510,10 @@ class PredictiveModel(BaseAlgorithm):
         """
         cacheable = set(self.cacheable_streams())
         needed = set()
-        entries = {**dict(self.conditioning), **dict(self.predict_spec), **self._source_entries}
+        entries = {**dict(self.conditioning), **dict(self.predict_spec), **self._parts,
+                   **self._source_entries}
         for name, spec in entries.items():
-            if "index" in spec and name not in cacheable:
+            if has_data(spec) and name not in cacheable:
                 needed.update(spec_fields(name, spec))
         return needed
 
@@ -485,6 +538,8 @@ class PredictiveModel(BaseAlgorithm):
         return views[0] if len(views) == 1 else stitch_views(views, spec.get("stitch", "horizontal"))
 
     def _encode(self, name, spec, batch):
+        if "parts" in spec:
+            return self._encode_parts(spec, batch)
         fields = spec_fields(name, spec)
         key_field = f"enc_cache/{fields[0]}"
         cache = getattr(self, "_enc_cache", None)
@@ -508,6 +563,21 @@ class PredictiveModel(BaseAlgorithm):
         if int(spec.get("views", 1)) > 1:
             return self._encode_views(name, spec, enc, raw, batch)
         return self.run_encoder(enc, raw, batch)
+
+    def _encode_parts(self, spec, batch):
+        """A composite stream: each part encoded on its own, zero-padded to the stream's
+        `dim`, and laid side by side per step -> (B, T * sum(part tokens), dim)."""
+        steps = len(parse_index(spec["index"]))
+        dim = int(spec["dim"])
+        out = []
+        for part, pspec in spec["parts"].items():
+            z = self._encode(part, pspec, batch)
+            z = z.reshape(z.shape[0], steps, -1, z.shape[-1])
+            if z.shape[-1] < dim:
+                z = F.pad(z, (0, dim - z.shape[-1]))
+            out.append(z)
+        z = torch.cat(out, 2)
+        return z.reshape(z.shape[0], -1, dim)
 
     def _encode_views(self, name, spec, enc, raw, batch):
         """A (B, T, V, ...) multi-camera window -> (B, T * V * k, dim) tokens, time-major
@@ -620,20 +690,28 @@ class PredictiveModel(BaseAlgorithm):
                     valid[name] = v
         return meta, valid
 
-    def _condition(self, batch, token_streams=None):
+    def _condition(self, batch, token_streams=None, only=None):
         """Encode every conditioning stream once, routing it by `via`.
 
         `via: null` encodes the stream but feeds it to nothing in the predictor; it is
         read from ctx["latent"] by loss terms and by stream-mode `source:` blocks.
         `token_streams` (None = all) restricts which `via: tokens` streams are encoded
         AT ALL -- a subset integration's omitted clean streams then need no batch rows.
-        cross/cond/null streams are always encoded.
+        cross/cond/null streams are always encoded, unless `only` (a set of names) is given:
+        then exactly those are (an actor encodes what it reads, not the inputs it supplies).
         """
         clean, sources, cond, hidden = {}, {}, {}, {}
+        seeded = {src.get("stream") for src in self._flow_sources.values()}
         for name, spec in self.conditioning.items():
             via = spec.get("via", "tokens")
             assert via in ("tokens", "cross", "cond", None), f"unknown via '{via}' for '{name}'"
-            if via == "tokens" and token_streams is not None and name not in token_streams:
+            if only is not None and name not in only:
+                continue
+            if token_streams is not None and name not in token_streams and (
+                    via == "tokens" or (via is None and name not in seeded)):
+                continue
+            # `act_only: true`: read when acting (a planner's goal), never in training
+            if token_streams is None and spec.get("act_only"):
                 continue
             enc = self._encode(name, spec, batch)
             {"cross": sources, "cond": cond, None: hidden}.get(via, clean)[name] = enc
@@ -655,15 +733,6 @@ class PredictiveModel(BaseAlgorithm):
         grid = tuple(spec.get("grid", (1, 1)))
         span = int(grid[0]) * int(grid[1])
         n_tokens = len(parse_index(spec["index"])) * span
-        # eval builds the seed EXACTLY as training does -- an eval-only off-switch for
-        # the declared noise here would be a silent train/eval mismatch; do not add one
-        if "noise_at_eval" in src:
-            raise ValueError(
-                f"source of '{name}' declares `noise_at_eval`, which no longer exists: "
-                f"eval seeds always carry the same noise the training seeds did. Delete "
-                f"the key (and lower `noise_std` if the intent was a quieter eval)."
-            )
-
         if src.get("stream"):
             z = encoded[src["stream"]]
             rows = src.get("rows")
@@ -752,15 +821,20 @@ class PredictiveModel(BaseAlgorithm):
         """
         clean, sources, cond, hidden = self._condition(batch)
         latent = {**clean, **sources, **cond, **hidden}
-        targets = {name: self._encode(name, spec, batch) for name, spec in self.predict_spec.items()}
+        targets = {name: self._encode(name, spec, batch) for name, spec in self.predict_spec.items()
+                   if has_data(spec)}
         latent.update(targets)
         seeds = self.build_flow_seeds(batch, {**clean, **sources, **cond, **hidden}, training=True)
         meta, valid = self._trunk_inputs(batch)
         extra = {"meta": meta, "valid": valid} if (meta or valid) else {}
+        # `via: null` streams some net reads as its own tokens (GenericModel `nets:`)
+        tokens = {**clean, **{k: v for k, v in hidden.items()
+                              if k in getattr(self, "token_inputs", ())}}
         # a paradigm with `scale:` streams also returns their raw residual scales
-        pred, target, *scale = self._forward_train(clean, sources, cond, targets,
+        pred, target, *scale = self._forward_train(tokens, sources, cond, targets,
                                                    seeds=seeds, **extra)
-        ctx = {"latent": latent, "pred": pred, "target": target}
+        ctx = {"latent": latent, "pred": pred, "target": target, "model": self,
+               "sample": {n: batch[f"sample.{n}"] for n in self.samples if f"sample.{n}" in batch}}
         if scale and scale[0]:
             ctx["scale"] = scale[0]
         # the no-motion baseline of a `direct` stream: its input latent at each position,
@@ -772,6 +846,8 @@ class PredictiveModel(BaseAlgorithm):
             ctx["copy"] = copy
         target_valid = {}
         for name, spec in self.predict_spec.items():
+            if not has_data(spec):
+                continue
             v = self._token_valid(name, spec, batch)
             if v is not None:
                 target_valid[name] = v
@@ -866,7 +942,7 @@ class PredictiveModel(BaseAlgorithm):
             m = (torch.ones(z.shape[:3], dtype=torch.bool, device=z.device) if m is None
                  else m.bool().view(z.shape[:3]))
             spec = streams.get(name)
-            field = spec.get("from", name) if spec is not None else name
+            field = "+".join(spec_fields(name, spec)) or name if spec is not None else name
             groups.setdefault((field, span, z.shape[-1]), []).append((name, z, m))
         logs = {}
         for (field, span, _), members in groups.items():

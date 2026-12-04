@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from thesis.algorithms.generic_vit_predictor import GenericViTTrunk
+from thesis.algorithms.generic_model import TransformerTrunk
 
 CONDITIONING = {
     "video_context": {"dim": 16, "index": [-3, -2, -1, 0], "fps": 1.0, "grid": (2, 2)},
@@ -27,7 +27,7 @@ def stream_len(model, name):
 def make_model(language=False, predict=PREDICT):
     torch.manual_seed(0)
     conditioning = {**CONDITIONING, **(LANGUAGE if language else {})}
-    return GenericViTTrunk(conditioning, predict, **DIMS)
+    return TransformerTrunk(conditioning, predict, **DIMS)
 
 
 def make_inputs(model, batch=2):

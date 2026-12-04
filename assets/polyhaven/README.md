@@ -1,7 +1,7 @@
 # Poly Haven assets
 
 The room around the simulated B601 (`src/thesis/envs/room_scene.py`), from [Poly Haven](https://polyhaven.com),
-all CC0 (public domain). Fetched with `scripts/sim/fetch_polyhaven.py`.
+all CC0 (public domain). Fetched with `src/thesis/scripts/sim/fetch_polyhaven.py`.
 
 | path | asset |
 | --- | --- |

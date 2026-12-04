@@ -10,6 +10,7 @@ the hardware stack installed.
 
 import time
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -79,20 +80,9 @@ def load_goal_image(path):
 
 
 def make_driver(model, cfg, obs_features):
-    """ChunkDriver for a policy, PlanDriver (with `eval.goal_image`) for a world model."""
-    if model.action_stream is not None:
-        return ChunkDriver(model, cfg, obs_features)
-    if not cfg.get("goal_image"):
-        raise ValueError(
-            f"{type(model).__name__} plans toward a goal: set eval.goal_image=<path to an "
-            f"RGB image of the task's end state>"
-        )
-    goal = load_goal_image(cfg.goal_image)
-    if cfg.get("goal_images"):
-        goal = {model.field: goal,
-                **{str(f): load_goal_image(p) for f, p in dict(cfg.goal_images).items()}}
-    return PlanDriver(model, cfg, obs_features, goal,
-                      plan=cfg.get("plan"), goal_state=cfg.get("goal_state"))
+    """The in-process driver: every model acts through ChunkDriver, a goal-conditioned one
+    with its goal filled in (see ChunkDriver)."""
+    return ChunkDriver(model, cfg, obs_features)
 
 
 def _warm_history(hold, acts, action_len, frame):
@@ -200,6 +190,16 @@ class ChunkDriver(BaseDriver):
 
     Also the server half of the remote path: scripts/serve.py builds one of these from the
     observation schema the client sent and replays received windows through it.
+
+    A model with an `act` method (GenericModel) acts through it, so its `actor:` decides how
+    a chunk is chosen (its policy head, MPC through a world model, tree search); any other
+    model's `predict` output for its action stream is executed. A goal-conditioned model
+    reads a goal row per sampled-row name of each field in `model.goal_fields`, after the
+    history rows. Each goal field's goal is, in order of precedence:
+      eval.goal_images: {field: path}   an RGB image file (camera fields)
+      eval.goal_state: [...]            raw units, for the `observation.state` field
+      privileged.goal_image.<cam>       the frame's own goal view, when the rig renders one
+                                        (Genesis does, per episode)
     """
 
     def __init__(self, model, cfg, obs_features):
@@ -217,18 +217,39 @@ class ChunkDriver(BaseDriver):
         self.action_field = model.action_field
         self._check_model(model)
 
-        fields = {f for name, spec in model.conditioning.items() for f in spec_fields(name, spec)}
+        self.goal_fields = {f: list(v) for f, v in
+                            dict(getattr(model, "goal_fields", None) or {}).items()}
+        declared = dict(getattr(model, "field_offsets", None) or {})
+        fields = set(declared) if hasattr(model, "act") else {
+            f for name, spec in model.conditioning.items() for f in spec_fields(name, spec)}
         fields |= set(getattr(model, "source_fields", ()) or ())
-        if getattr(model, "_last_fields", None):
-            raise NotImplementedError("goal ('last') conditioning is not supported on-robot yet")
+        fields -= set(self.goal_fields) - set(declared)
+        if hasattr(model, "act"):
+            # actions are never observed: past ones come from the executed history below,
+            # planned ones from the model's own actor
+            fields.discard(self.action_field)
+        self._static_goals = self._load_static_goals(cfg)
+        self._frame_goals = {}
+        self.window_goals = None
 
         self.action_context, self.action_context_field = (
             action_entry(model.conditioning) or (None, None)
         )
         action_offsets = ()
+        if self.action_context is not None and hasattr(model, "act"):
+            # an acting model lists in field_offsets only the rows it must be handed; the
+            # actions it plans itself (a world model's candidate chunk) are not among them
+            history = declared.get(self.action_context_field) or []
+            if any(o >= 0 for o in history):
+                raise ValueError(
+                    f"the model reads actions at offsets {history}, but a rollout only knows "
+                    f"actions it has already executed: every offset must be negative.")
+            if not history:
+                self.action_context = self.action_context_field = None
         if self.action_context is not None:
             spec = model.conditioning[self.action_context]
-            action_offsets = self._history_offsets(spec)
+            action_offsets = (self._history_offsets(spec) if not hasattr(model, "act") else
+                              list(declared[self.action_context_field]))
             # an A2A source reading the action field widens the window the
             # executed-action history must fill, so union in its declared offsets
             declared_action = (dict(getattr(model, "field_offsets", None) or {})
@@ -276,7 +297,10 @@ class ChunkDriver(BaseDriver):
         self.field_offsets = {f: list(declared.get(f) or dense) for f in self.field_to_col}
         union = sorted({o for offs in self.field_offsets.values() for o in offs})
         override = cfg.get("execute_len")
-        chunk_len = self._chunk_len(model)
+        if getattr(model, "chunk_len", None) is None and override is None:
+            raise ValueError(f"{type(model).__name__} declares no action chunk length: set "
+                             f"eval.execute_len")
+        chunk_len = self._chunk_len(model) if getattr(model, "chunk_len", None) else int(override)
         execute_len = (
             getattr(model, "execute_len", chunk_len) if override is None else int(override)
         )
@@ -287,6 +311,73 @@ class ChunkDriver(BaseDriver):
                 f"{chunk_len} steps."
             )
         self._configure(self.field_to_col.values(), union, execute_len, action_offsets)
+
+    @property
+    def requires(self):
+        """The columns read, plus the rig's goal view for every goal no config supplies."""
+        return set(self.columns) | {self._goal_column(f) for f in self.goal_fields
+                                    if f not in self._static_goals}
+
+    def _load_static_goals(self, cfg):
+        goals = {}
+        for field, image in dict(cfg.get("goal_images") or {}).items():
+            goals[str(field)] = (load_goal_image(image) if isinstance(image, (str, Path))
+                                 else np.asarray(image, dtype=np.uint8))
+        if cfg.get("goal_state") is not None:
+            goals["observation.state"] = np.asarray(cfg.goal_state, dtype=np.float32)
+        unknown = sorted(set(goals) - set(self.goal_fields))
+        if unknown:
+            raise ValueError(f"eval goals for {unknown}, which the model reads no goal from "
+                             f"(goal fields: {sorted(self.goal_fields)})")
+        return goals
+
+    @staticmethod
+    def _goal_column(field):
+        return "privileged.goal_image." + field.rsplit(".", 1)[-1]
+
+    def step(self, frame):
+        self._frame_goals.update(self.frame_goals(frame))
+        return super().step(frame)
+
+    def frame_goals(self, frame):
+        """The goal views a frame carries, {field: raw goal}, for fields no config fixes."""
+        return {f: frame[self._goal_column(f)] for f in self.goal_fields
+                if f not in self._static_goals and self._goal_column(f) in frame}
+
+    def _goal_rows(self, field, batch):
+        """(B, n, ...) goal rows of `field` for the model: n = its sampled-row names. A
+        BatchDriver sets `window_goals` to one goal per window; otherwise one goal is shared."""
+        n = len(self.goal_fields[field])
+        per_window = (self.window_goals or {}).get(field)
+        if per_window is not None:
+            rows = torch.cat([self._goal_row(field, g) for g in per_window])
+            return rows[:, None].expand(batch, n, *rows.shape[1:])
+        goal = self._static_goals.get(field)
+        if goal is None:
+            goal = self._frame_goals.get(field)
+        row = self._goal_row(field, goal)
+        return row[:, None].expand(batch, n, *row.shape[1:])
+
+    def _goal_row(self, field, goal):
+        """One raw goal -> its (1, ...) model row: an image resized like the frames, or a
+        normalized vector."""
+        if goal is None:
+            raise ValueError(
+                f"the model reads a goal from '{field}': set eval.goal_images={{{field}: path}}"
+                f" (or eval.goal_state for observation.state), or drive a rig that renders "
+                f"'{self._goal_column(field)}'")
+        goal = torch.as_tensor(np.asarray(goal))
+        if goal.dtype == torch.uint8:
+            image = goal.permute(2, 0, 1)[None]
+            if self.image_size and image.shape[-2:] != self.image_size:
+                flat = F.interpolate(image.float(), size=self.image_size, mode="area")
+                image = flat.round().clamp(0, 255).to(torch.uint8)
+            row = image.to(self.device)
+        else:
+            row = goal.to(self.device).float().view(1, -1)
+            if self.normalizer is not None:
+                row = self.normalizer.normalize(field, row)
+        return row
 
     def _executed_window(self, actions):
         """Already-commanded actions -> the (1, T, dim) conditioning block, normalized.
@@ -318,16 +409,17 @@ class ChunkDriver(BaseDriver):
         return model.chunk_len
 
     def _check_model(self, model):
-        if self.action_stream is None:
+        if self.action_stream is None and not hasattr(model, "act"):
             raise ValueError(
                 "chunked eval executes a predicted action chunk, but no stream of this "
                 "model's `predict:` carries actions. Mark one with `role: action`."
             )
+        self.action_field = self.action_field or "action"
 
     def _history_offsets(self, spec):
         """The executed-action offsets the action-conditioning stream reads."""
-        action_offsets, has_last = split_index(raw_index(spec))
-        if has_last or (action_offsets and action_offsets[-1] >= 0):
+        action_offsets, sampled = split_index(raw_index(spec))
+        if sampled or (action_offsets and action_offsets[-1] >= 0):
             raise ValueError(
                 f"stream '{self.action_context}' conditions on actions at "
                 f"'{spec['index']}', but a rollout only knows actions it has already "
@@ -367,7 +459,12 @@ class ChunkDriver(BaseDriver):
                 raw = raw.to(self.device).float()
                 if self.normalizer is not None:
                     raw = self.normalizer.normalize(field, raw)
+            if field in self.goal_fields:
+                raw = torch.cat([raw, self._goal_rows(field, batch).to(raw.dtype)], dim=1)
             obs[field] = raw
+        for field in self.goal_fields:
+            if field not in obs:
+                obs[field] = self._goal_rows(field, batch)
         if self.action_context is not None:
             obs[self.action_context_field] = torch.cat(
                 [self._executed_window(actions) for actions in actions_per_env], dim=0
@@ -380,114 +477,14 @@ class ChunkDriver(BaseDriver):
         """`B` conditioning windows -> `B` chunks, in ONE forward pass."""
         started = time.perf_counter()
         obs = self._prepare(windows, actions_per_env)
-        chunk = self.model.predict(obs)
-        if isinstance(chunk, dict):
-            chunk = chunk[self.action_stream]
+        if hasattr(self.model, "act"):
+            chunk = self.model.act(obs)
+        else:
+            chunk = self.model.predict(obs)[self.action_stream]
         if self.action_filter is not None:
             # must run on the whole chunk, before the cut to execute_len: the filter's
             # window reaches past the executed prefix, so cutting first changes its edges
             chunk = smooth_actions(chunk, **self.action_filter)
-        if self.normalizer is not None:
-            chunk = self.normalizer.unnormalize(self.action_field, chunk)
-        out = chunk[:, : self.execute_len].cpu().numpy()
-        self._record_latency(compute=time.perf_counter() - started)
-        return list(out)
-
-
-class PlanDriver(ChunkDriver):
-    """A latent world model on the robot: every replan solves toward one goal, and the
-    executed chunk is the head of that plan. Same preprocessing as ChunkDriver; the goal
-    image gets the same resize the observation frames do.
-
-    The model supplies the planning through two calls -- `make_planner(plan)` builds an
-    MPC planner from the eval's `plan:` knobs (which solver per level, horizons, budget),
-    and `plan(planner, obs, goal, steps_taken)` runs one replan -- so the solver (CEM,
-    gradient descent, anything registered in `thesis.planning`) is configuration.
-
-    `goal` is an (H, W, 3) uint8 RGB array for the model's main camera, or a dict of them
-    keyed by field when the model also reads other cameras (`model.view_fields`). A model
-    that also encodes proprioception needs the goal's: `goal_state`, a raw vector in the
-    field's own units.
-    """
-
-    def __init__(self, model, cfg, obs_features, goal, plan=None, goal_state=None):
-        self.planner = model.make_planner(plan or {})
-        super().__init__(model, cfg, obs_features)
-        self.window_envs = None
-        self.goal = {}
-        images = goal if isinstance(goal, dict) else {model.field: goal}
-        self.set_goals({f: np.asarray(v)[None] for f, v in images.items()},
-                       None if goal_state is None else np.asarray(goal_state)[None])
-
-    def goal_fields(self):
-        return [self.model.field, *getattr(self.model, "view_fields", [])]
-
-    def set_goals(self, images, states=None):
-        """Goals for a batched rollout, one row per world: `images` is (N, H, W, 3) uint8 for
-        the main camera or {field: (N, H, W, 3)} for every camera the model reads; `states`
-        (N, dim) raw goal proprio when the model reads it."""
-        if not isinstance(images, dict):
-            images = {self.model.field: images}
-        missing = [f for f in self.goal_fields() if f not in images]
-        if missing:
-            raise ValueError(
-                f"{type(self.model).__name__} reads cameras {self.goal_fields()}; the goal "
-                f"lacks {missing}: set eval.goal_images={{field: path}} for each"
-            )
-        self.goal = {f: self._goal_frames(images[f]) for f in self.goal_fields()}
-        proprio = getattr(self.model, "proprio_field", None)
-        if proprio:
-            if states is None:
-                raise ValueError(
-                    f"{type(self.model).__name__} encodes '{proprio}' with the images, so the "
-                    f"goal needs it too: set eval.goal_state=[...] (raw units)"
-                )
-            state = torch.as_tensor(np.asarray(states, dtype=np.float32), device=self.device)
-            state = state.view(state.shape[0], 1, -1)
-            if self.normalizer is not None:
-                state = self.normalizer.normalize(proprio, state)
-            self.goal[proprio] = state
-
-    def _goal_frames(self, images):
-        """(N, H, W, 3) uint8 -> (N, 1, C, H, W) on the device, at the observation size."""
-        image = torch.as_tensor(np.asarray(images)).permute(0, 3, 1, 2)[:, None]
-        if self.image_size and image.shape[-2:] != self.image_size:
-            flat = F.interpolate(image.flatten(0, 1).float(), size=self.image_size, mode="area")
-            image = flat.round().clamp(0, 255).to(torch.uint8)[:, None]
-        return image.to(self.device)
-
-    def _chunk_len(self, model):
-        return self.planner.execute_len
-
-    def reset(self, hold_action=None):
-        super().reset(hold_action)
-        planner = getattr(self, "planner", None)
-        if planner is not None:
-            planner.reset()
-
-    def _check_model(self, model):
-        if self.action_stream is not None or not hasattr(model, "make_planner"):
-            raise ValueError(
-                f"{type(model).__name__} is not a planning world model: it predicts an "
-                f"action chunk, so drive it with ChunkDriver"
-            )
-        self.action_field = model.action_field
-
-    def _history_offsets(self, spec):
-        offsets, _ = split_index(raw_index(spec))
-        return [o for o in offsets if o < 0]
-
-    def predict_windows(self, windows, actions_per_env=None):
-        started = time.perf_counter()
-        obs = self._prepare(windows, actions_per_env)
-        steps = self.steps_taken if len(windows) == 1 else None
-        goal = self.goal
-        frames = goal[self.model.field]
-        if frames.shape[0] > 1:
-            envs = self.window_envs if self.window_envs is not None else range(len(windows))
-            idx = torch.as_tensor(list(envs), device=frames.device)
-            goal = {k: v.index_select(0, idx) if v.shape[0] > 1 else v for k, v in goal.items()}
-        chunk = self.model.plan(self.planner, obs, goal, steps_taken=steps).to(self.device)
         if self.normalizer is not None:
             chunk = self.normalizer.unnormalize(self.action_field, chunk)
         out = chunk[:, : self.execute_len].cpu().numpy()
@@ -521,9 +518,7 @@ class BatchDriver:
         self._hist = [deque(maxlen=driver.obs_len) for _ in range(self.num_envs)]
         self._acts = [deque(maxlen=driver.action_len) for _ in range(self.num_envs)]
         self._buffer = [deque() for _ in range(self.num_envs)]
-        planner = getattr(driver, "planner", None)
-        if planner is not None:
-            planner.reset()
+        self._goals = [{} for _ in range(self.num_envs)]
 
     def _executed(self, env):
         acts = list(self._acts[env])
@@ -536,6 +531,8 @@ class BatchDriver:
         for env, frame in enumerate(frames):
             self._hist[env].append({col: frame[col] for col in driver.columns})
             _warm_history(self._hold, self._acts[env], driver.action_len, frame)
+            if hasattr(driver, "frame_goals"):
+                self._goals[env].update(driver.frame_goals(frame))
 
         replan = [env for env in range(self.num_envs) if not self._buffer[env]]
         if replan:
@@ -545,8 +542,10 @@ class BatchDriver:
                 hist = [hist[0]] * (driver.obs_len - len(hist)) + hist
                 windows.append([hist[driver.obs_len - 1 + o] for o in driver.offsets])
                 executed.append(self._executed(env))
-            if hasattr(driver, "window_envs"):
-                driver.window_envs = replan
+            goals = {f: [self._goals[env][f] for env in replan]
+                     for f in self._goals[replan[0]]}
+            if hasattr(driver, "window_goals"):
+                driver.window_goals = goals or None
             chunks = driver.predict_windows(windows, executed)
             for env, chunk in zip(replan, chunks, strict=True):
                 self._buffer[env].extend(chunk)
@@ -608,10 +607,10 @@ class RemoteDriver(BaseDriver):
             "action_filter": dict(cfg.get("action_filter") or {}),
             "execute_len": cfg.get("execute_len"),
             "task": cfg.get("task"),
-            "goal": (encode_jpeg(load_goal_image(cfg.goal_image), self.quality)
-                     if cfg.get("goal_image") else None),
-            "plan": _plain(cfg.get("plan")),
+            "goal_images": {str(f): encode_jpeg(load_goal_image(p), self.quality)
+                            for f, p in dict(cfg.get("goal_images") or {}).items()},
             "goal_state": list(cfg.goal_state) if cfg.get("goal_state") is not None else None,
+            "act": _plain(cfg.get("actor") or {}).get("act"),
             "model_overrides": self._model_overrides(cfg),
             **{knob: cfg.get(knob) for knob in SAMPLING_KNOBS},
         })

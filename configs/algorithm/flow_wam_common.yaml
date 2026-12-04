@@ -3,7 +3,7 @@ defaults:
   - _self_
 
 # future-latent token_out is 1024: token_out mlp_dim bounds the RANK of the prediction
-# (docs/.claude/config-spec.md), and 64 confined the 512-d futures to a rank-64 subspace --
+# (docs/.agents/config-spec.md), and 64 confined the 512-d futures to a rank-64 subspace --
 # measured as untransported noise (offline-probes doc, 2026-08-26)
 predict:
   state_future:

@@ -17,7 +17,7 @@ FLOW_ACTION = {"from": "action", "type": "flow", "dim": 4, "index": "0..7", "fps
 
 def _vit(conditioning, predict, norm=True, **extra):
     model = build_algorithm(OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4, "mlp_ratio": 2.0,
                   "dropout": 0.0},
         "num_flow_steps": 2,

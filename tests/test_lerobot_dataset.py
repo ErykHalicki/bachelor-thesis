@@ -136,9 +136,10 @@ def _episode_final_state(offset):
     return np.array([offset + 7 + d / 100 for d in range(len(STATE_NAMES))], dtype=np.float32)
 
 
-def test_last_appends_the_episode_final_frame(dataset_root):
+def test_a_final_sample_appends_the_episode_final_frame(dataset_root):
     dataset = build_dataset(
-        _cfg(dataset_root, conditioning={"observation.state": {"index": "-1..0, last"}})
+        _cfg(dataset_root, conditioning={"observation.state": {"index": "-1..0, @goal"}},
+             samples={"goal": {"type": "final"}})
     )
     batch = dataset[1]
     assert batch["observation.state"].shape == (3, len(STATE_NAMES))
@@ -147,16 +148,48 @@ def test_last_appends_the_episode_final_frame(dataset_root):
     ]).all()
     assert np.allclose(batch["observation.state"][2].numpy(), _episode_final_state(0))
     assert np.allclose(dataset[7]["observation.state"][2].numpy(), _episode_final_state(100))
+    assert int(batch["sample.goal"]) == 6
 
 
-def test_last_only_field_is_a_single_goal_row(dataset_root):
+def test_hindsight_goals_are_later_rows_of_the_same_episode(dataset_root):
+    dataset = build_dataset(
+        _cfg(dataset_root, conditioning={"observation.state": {"index": "0, @goal"}},
+             samples={"goal": {"type": "hindsight", "future": 1.0}})
+    )
+    for i in range(len(dataset)):
+        for _ in range(5):
+            b = dataset[i]
+            now, goal = b["observation.state"][:, 0].numpy()
+            off = int(b["sample.goal"])
+            assert goal - now == pytest.approx(off)
+            assert int(goal) // 100 == int(now) // 100 and int(goal) % 100 <= 7
+            assert off >= 1 or int(now) % 100 == 7
+
+
+def test_random_goals_come_from_any_episode(dataset_root):
+    dataset = build_dataset(
+        _cfg(dataset_root, conditioning={"observation.state": {"index": "0, @goal"}},
+             samples={"goal": {"type": "hindsight", "random": 1.0}})
+    )
+    goals = {int(dataset[0]["observation.state"][1, 0]) // 100 for _ in range(200)}
+    assert goals == {0, 1}
+    assert int(dataset[0]["sample.goal"]) == -1
+
+
+def test_an_undefined_sampled_row_is_refused(dataset_root):
+    with pytest.raises(ValueError, match="goal"):
+        build_dataset(_cfg(dataset_root, conditioning={"observation.state": {"index": "0, @goal"}}))
+
+
+def test_a_sampled_only_field_is_a_single_goal_row(dataset_root):
     dataset = build_dataset(
         _cfg(
             dataset_root,
             conditioning={
                 "observation.state": {"index": "-1..0"},
-                "goal_state": {"index": "last"},
+                "goal_state": {"index": "@goal"},
             },
+            samples={"goal": {"type": "final"}},
             columns={"goal_state": "observation.state"},
             slices={"goal_state": "*.pos"},
         )
@@ -168,7 +201,8 @@ def test_last_only_field_is_a_single_goal_row(dataset_root):
 
 
 def test_goal_frame_joins_a_resized_visual_window(image_dataset_root):
-    cfg = _cam_cfg(image_dataset_root, "-1..0, last", image_size=[4, 5], allow_resize=True)
+    cfg = _cam_cfg(image_dataset_root, "-1..0, @goal", image_size=[4, 5], allow_resize=True,
+                   samples={"goal": {"type": "final"}})
     frames = build_dataset(cfg)[1]["observation.image"]
     assert frames.shape == (3, 3, 4, 5)
     assert _pixels(frames) == [0, 1, 5]
@@ -232,13 +266,14 @@ def test_augment_wraps_a_real_backend_without_changing_the_batch_contract(image_
         assert not np.array_equal(augmented[field].numpy(), plain[field].numpy())
 
 
-def test_last_does_not_restrict_decision_points(dataset_root):
+def test_sampled_rows_do_not_restrict_decision_points(dataset_root):
     without = build_dataset(_cfg(dataset_root, predict={"action": {"index": "0"}}))
     with_last = build_dataset(
         _cfg(
             dataset_root,
             predict={"action": {"index": "0"}},
-            conditioning={"observation.state": {"index": "-1..0, last"}},
+            conditioning={"observation.state": {"index": "-1..0, @goal"}},
+            samples={"goal": {"type": "final"}},
         )
     )
     assert len(with_last) == len(without)

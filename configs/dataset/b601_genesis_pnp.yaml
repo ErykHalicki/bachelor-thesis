@@ -1,0 +1,12 @@
+# Scripted pick-and-place in Genesis (run=b601_genesis_demos): 1000 episodes, zed_left and
+# wrist_cam at 224x126, the follower's 21-d state (pos, torq, vel), 30 fps, recorded locally.
+defaults:
+  - lerobot_base
+  - _self_
+
+repo_id: local/b601_genesis_pnp_1000
+
+normalize:
+  keys: [action, observation.state]
+  method: percentile
+  percentiles: [1, 99]

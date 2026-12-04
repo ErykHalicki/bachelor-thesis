@@ -1,0 +1,36 @@
+# Goal-conditioned control: what every goal-reaching method shares. A method file
+# (gc_gcbc, gc_gciql, gc_hiql, gc_crl, gc_sac, gc_dreamer, gc_flow_gcbc, gc_gcsearch)
+# adds its streams, nets, losses and actor on top; an env file (gc_env/<env>) says what a
+# state and a goal are:
+#
+#   state       the conditioning stream a decision is made from (and a world model advances)
+#   goal        the same observation read at the sampled goal row (`@goal`), as a goal
+#   next_state  the state one decision later (`via: null`: a target's input, never a net's)
+#   chunk       the decision's action chunk as an input (critics, world models)
+#
+# A decision is `chunk` rows. Goals are relabelled in hindsight (OGBench's mixture), so a
+# sample whose goal is within one decision has reached it (rl_losses.reached).
+name: generic_model
+
+gamma: 0.95
+chunk: 10
+chunk_last: 9
+action_dim: ???
+fps: 10
+# the rows a world model's multi-step loss reads: `wm_steps` (4) decisions of `chunk` rows
+wm_span: 40           # wm_steps * chunk
+wm_rows: 39           # wm_span - 1
+
+execute_len: ${algorithm.chunk}
+
+model:
+  type: mlp
+  width: 512
+  depth: 4
+
+samples:
+  goal: {type: hindsight, current: 0.2, future: 0.5, random: 0.3, gamma: "${algorithm.gamma}", unit: "${algorithm.chunk}"}
+
+conditioning:
+  next_state: {like: state, index: "${algorithm.chunk}", via: null}
+  chunk:      {from: action, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}", via: null}

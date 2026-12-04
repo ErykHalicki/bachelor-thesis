@@ -1,0 +1,17 @@
+# Goal-conditioned behaviour cloning: regress the recorded chunk from (state, goal), goals
+# uniform over the rest of the episode.
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+samples:
+  goal: {type: hindsight, future: 1.0, unit: "${algorithm.chunk}"}
+
+predict:
+  action: {from: action, type: mse, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+losses:
+  - {type: prediction, stream: action}
+
+actor: {type: policy, policy: action}

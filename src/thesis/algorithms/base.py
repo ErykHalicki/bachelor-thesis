@@ -41,6 +41,10 @@ class BaseAlgorithm(nn.Module):
     def predict(self, obs):
         raise NotImplementedError
 
+    def after_step(self):
+        """Called by every training loop after each optimizer step: where an algorithm
+        moves its EMA target networks. A no-op by default."""
+
     def summary(self):
         """Static stats logged to wandb.config at startup. Defaults to param counts;
         override (and call super().summary()) to add per-algorithm stats like encoder

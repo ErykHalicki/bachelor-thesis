@@ -29,16 +29,20 @@ class B601PickPlace:
     episode. The grasp turns with the cube's yaw (modulo its 90 degree symmetry).
 
     Reads the arm's joints, the cube's pose and the place target, both in the arm's base
-    frame. `done` turns true once the gripper has let go and backed off.
+    frame. `done` turns true once the gripper has let go and backed off, and with
+    `return_home` once the arm is back at its zero pose, so an episode ends in the scene a
+    goal image of the solved task shows (B601Genesis renders it at home).
     """
 
     requires = {"observation.state", "privileged.cube_pose", "privileged.place_target"}
 
-    def __init__(self, obs_features, action_names, fps, approach=0.10, lift=0.15, speed=1.0, settle_s=0.5):
+    def __init__(self, obs_features, action_names, fps, approach=0.10, lift=0.15, speed=1.0, settle_s=0.5,
+                 return_home=True):
         self.state_names = list(obs_features["observation.state"]["names"])
         self.action_names = list(action_names)
-        self.visual = {k for k, f in obs_features.items() if f.get("dtype") in ("video", "image")}
+        self.visual = {k for k in obs_features if k.startswith("observation.images.")}
         self.fps, self.approach, self.lift, self.speed, self.settle_s = float(fps), approach, lift, speed, settle_s
+        self.return_home = return_home
         self.reset()
 
     def reset(self, hold_action=None):
@@ -70,6 +74,8 @@ class B601PickPlace:
             (lifted, CLOSED_DEG, 1.5), (over, CLOSED_DEG, 2.0), (place, CLOSED_DEG, 1.0), (place, OPEN_DEG, 0.6),
             (retreat, OPEN_DEG, 1.0),
         ]
+        if self.return_home:
+            waypoints.append((np.zeros(len(ARM)), CLOSED_DEG, 1.5))
         segments, prev = [], np.array([*start, gripper])
         for arm, grip, seconds in waypoints:
             goal = np.array([*arm, grip])

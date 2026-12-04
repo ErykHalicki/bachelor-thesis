@@ -9,14 +9,14 @@ from thesis.algorithms import build_algorithm
 from thesis.algorithms.encoders import build_encoder
 from thesis.utils.spec import flow_source_entries
 
-from test_generic_vit_predictor import ENCODER, PROJ, ROPE
+from test_generic_model import ENCODER, PROJ, ROPE
 
 MODEL = {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4, "dim_head": 16, "mlp_ratio": 2.0}
 
 
 def _cfg(predict, losses, **encoders):
     return OmegaConf.create({
-        "name": "generic_vit_predictor",
+        "name": "generic_model",
         "model": dict(MODEL),
         "num_flow_steps": 2,
         "encoders": {"vit": dict(ENCODER), "vit_proj": dict(PROJ), **encoders},
@@ -147,11 +147,6 @@ def test_source_noise():
     a = algo.build_flow_seeds(batch, encoded, training=False)["action_chunk"]
     b = algo.build_flow_seeds(batch, encoded, training=False)["action_chunk"]
     assert not torch.equal(a, b)
-    # the removed `noise_at_eval` off-switch is a hard error, not a silent no-op
-    cfg.predict.action_chunk.source.noise_at_eval = False
-    algo = build_algorithm(cfg)
-    with pytest.raises(ValueError, match="noise_at_eval"):
-        algo.build_flow_seeds(batch, encoded, training=False)
 
 
 def test_rollout_integrates_from_the_seed_not_noise():
@@ -204,9 +199,9 @@ def test_flow_loss_reaches_a_jointly_trained_target_encoder():
 
 
 def test_source_validation():
-    with pytest.raises(ValueError, match="last"):
+    with pytest.raises(ValueError, match="sampled row"):
         flow_source_entries({"a": {"type": "flow", "from": "action",
-                                   "source": {"from": "action", "index": "last"}}})
+                                   "source": {"from": "action", "index": "@goal"}}})
     cfg = wam_cfg()
     cfg.predict.action_chunk.source.index = "-3..0"
     with pytest.raises(ValueError, match="does not know"):

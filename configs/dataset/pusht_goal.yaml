@@ -1,0 +1,12 @@
+# Push-T goal-reaching demonstrations from the privileged CEM expert (run=collect_pusht_expert),
+# state only, loaded whole onto the GPU (datasets/replay.py) for training.
+defaults:
+  - replay_base
+  - _self_
+
+repo_id: local/pusht_goal
+root: /mnt/hdd/lerobot/pusht_goal
+
+normalize:
+  keys: [action, observation.state]
+  method: mean_std

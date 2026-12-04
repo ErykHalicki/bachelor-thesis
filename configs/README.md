@@ -44,5 +44,5 @@ rest with it; loop over `run=` in the shell when you want process isolation.
 
 ## Reference
 
-- **[docs/.claude/config-spec.md](../docs/.claude/config-spec.md)** — every key of the modality spec:
+- **[docs/.agents/config-spec.md](../docs/.agents/config-spec.md)** — every key of the modality spec:
   `conditioning`/`predict` entries, encoders, losses, A2A sources, augmentation, probes.

@@ -44,7 +44,7 @@ __all__ = ["SIGReg", "PredictionLoss", "SIGRegLoss", "AEReconLoss", "Integration
            "RolloutLoss", "HTLoss", "masked_error", "build_loss_term"]
 
 
-def masked_error(pred, target, valid=None, norm="mse", per_step=None, dims=None):
+def masked_error(pred, target, valid=None, norm="mse", per_step=None, dims=None, weight=None):
     """Mean error between (B, N, D) tensors over the tokens `valid` (B, N) keeps.
 
     The error is averaged over D per token first. `per_step` (tokens per time step) makes
@@ -57,8 +57,13 @@ def masked_error(pred, target, valid=None, norm="mse", per_step=None, dims=None)
     over every kept (token, coordinate) pair of the batch, so a padded dim counts nowhere
     and a sample weighs by its real coordinate count (the HT paper's masked MSE). With
     every dim kept this equals the unmasked mean.
+
+    `weight` (B,) scales each sample's error (an AWR term's advantage weights); the mean
+    still divides by the unweighted count, so weights of 1 change nothing.
     """
     err = (pred - target).abs() if norm == "l1" else (pred - target).square()
+    if weight is not None:
+        err = err * weight.to(err.dtype).view(-1, *([1] * (err.ndim - 1)))
     if dims is not None:
         assert not (per_step and per_step > 1), "dims and per-step reduction do not combine"
         w = dims.to(err.device).float()[:, None, :].expand_as(err)
@@ -152,11 +157,13 @@ class PredictionLoss(nn.Module):
 
     def _error(self, pred, ctx, n, valid):
         dims = (ctx.get("dim_valid") or {}).get(n)
-        if self.norm == "mse" and self.reduce == "token" and n not in valid and dims is None:
+        weight = (ctx.get("sample_weight") or {}).get(n)
+        if (self.norm == "mse" and self.reduce == "token" and n not in valid and dims is None
+                and weight is None):
             return F.mse_loss(pred, ctx["target"][n])
         return masked_error(pred, ctx["target"][n], valid.get(n), self.norm,
                             self.tokens_per_step.get(n) if self.reduce == "step" else None,
-                            dims=dims)
+                            dims=dims, weight=weight)
 
     def forward(self, ctx):
         """Also keeps, in `step_logs["copy"]`, the same error for predicting each `direct`
@@ -259,6 +266,10 @@ class HTLoss(nn.Module):
             nu = self.nu_ratio * dim if self.nu is None else torch.full_like(dim, self.nu)
             ratio = S / (nu * sigma.square())
             per_event = 0.5 * (nu + d) * torch.log1p(ratio) + d * sigma.log()
+            weight = (ctx.get("sample_weight") or {}).get(self.stream)
+            if weight is not None:
+                per_event = per_event * weight.float().repeat_interleave(
+                    per_event.shape[0] // weight.shape[0])
             loss = per_event.sum() / d.sum().clamp_min(1)
         with torch.no_grad():
             live = d > 0
@@ -273,7 +284,7 @@ class HTLoss(nn.Module):
 class RolloutLoss(nn.Module):
     """Autoregressive rollout error of one `direct` stream (RoboJEPA's L_AR).
 
-    The algorithm (`GenericViTPredictor._forward_rollout`) keeps the true latents up to a
+    The algorithm (`GenericModel._forward_rollout`) keeps the true latents up to a
     prefix step tau, appends the teacher-forced prediction of tau + 1, and then feeds its
     own predictions back for `steps - 1` more trunk passes, inputs detached. This term
     scores those `steps - 1` autoregressive predictions against the encoder's latents
@@ -744,4 +755,8 @@ def build_loss_term(term, default_streams, stream_dims=None, stream_frames=None,
             head=term.get("head", "linear"), proj_hidden=int(term.get("proj_hidden", 2048)),
             sadl=term.get("sadl"),
         )
+    from .rl_losses import RL_TERMS, build_rl_term
+    if kind in RL_TERMS:
+        return build_rl_term(term, default_streams, stream_dims, stream_frames, stream_times,
+                             modules, tokens_per_step)
     raise ValueError(f"unknown loss type '{kind}'")

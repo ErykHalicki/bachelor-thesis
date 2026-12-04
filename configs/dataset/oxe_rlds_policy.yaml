@@ -1,4 +1,4 @@
-# All 40 Open-X RLDS conversions (scripts/oxe/convert_rlds_all.py, ~/data/oxe/rlds) as
+# All 40 Open-X RLDS conversions (src/thesis/scripts/oxe/convert_rlds_all.py, ~/data/oxe/rlds) as
 # policy samples: one `primary` camera frame and the recorded state at step 0, the next
 # `frames_per_clip` steps of commanded actions at 5 Hz, each step the K = fps / 5 native
 # commands behind it flattened and zero-padded to `pad_size`. `action_valid` marks the

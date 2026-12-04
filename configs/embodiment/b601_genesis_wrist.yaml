@@ -2,7 +2,7 @@ defaults:
   - b601_genesis
   - _self_
 
-# Logitech C270 on the LeWAM mount (external/rebot_urdf camera_mount link), in end_link's frame
+# Logitech C270 on the LeWAM mount (assets/rebot_urdf camera_mount link), in end_link's frame
 # (fingertips at the origin, fingers along -x). Lens pose placed by hand in the mount CAD,
 # then pitched 2.5 deg up and shifted 1 cm right; fov is the C270's 55 deg diagonal at 16:9,
 # as the vertical angle Genesis wants.

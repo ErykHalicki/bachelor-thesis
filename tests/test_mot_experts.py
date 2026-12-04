@@ -8,11 +8,11 @@ import torch
 
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.block import DiTBlock, MoTBlock
-from thesis.algorithms.generic_vit_predictor import build_expert_ids
+from thesis.algorithms.generic_model import build_expert_ids
 from thesis.algorithms.masking import block_causal_mask, block_intervals
 from thesis.algorithms.rope import RopeND, axes_from_positions, make_pos_ids
 
-from test_generic_vit_predictor import randomize
+from test_generic_model import randomize
 from test_selfwam_attends import make_batch, mse_cfg, selfwam_cfg
 
 # the MoT-flow split: the world model's tokens in one expert, the policy's in the other

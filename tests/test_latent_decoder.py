@@ -304,15 +304,15 @@ def test_wam_probe_rejects_a_decode_entry_naming_no_stream():
 def test_wam_probe_weights_line_up_with_the_run_it_probes(tmp_path):
     """The probe rebuilds the WAM from the same config, so a WAM checkpoint fills its
     encoders AND its trunk by name; only the decoders keep their init."""
-    from thesis.algorithms.generic_vit_predictor import GenericViTPredictor
+    from thesis.algorithms.generic_model import GenericModel
 
     wam_cfg = make_wam_cfg()
     del wam_cfg.decode
-    wam_cfg.name = "generic_vit_predictor"
+    wam_cfg.name = "generic_model"
     wam_cfg.encoders = {k: v for k, v in wam_cfg.encoders.items() if k != "decode"}
     wam_cfg.losses = [{"type": "flow", "stream": "future", "weight": 1.0}]
     wam = build_algorithm(wam_cfg)
-    assert isinstance(wam, GenericViTPredictor)
+    assert isinstance(wam, GenericModel)
     path = save_model(tmp_path, wam.state_dict())
 
     probe = build_algorithm(make_wam_cfg())
@@ -350,7 +350,7 @@ def test_probe_inherits_the_spec_of_the_run_it_measures(monkeypatch):
         "losses": [{"type": "prediction", "stream": "scene", "weight": 1.0}],
     })
     stored = make_wam_cfg()
-    stored.name = "generic_vit_predictor"
+    stored.name = "generic_model"
     stored.model.depth = 5
     del stored.decode
     del stored.encoders["decode"]

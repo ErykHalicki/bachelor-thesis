@@ -1,6 +1,27 @@
-# scripts/
+# src/thesis/scripts/
 
-Entry points that don't belong in `main.py`'s Hydra flow. Each takes `--help`.
+Every script in the repo that isn't part of `main.py`'s Hydra flow, except hardware checks and bring-up tools (those are in `src/thesis/debug/`). Python scripts here obey the layer rule (`AGENTS.md`). Each one takes `--help`; each job file's header shows how to submit it.
+
+```
+b601/              operator tools for the real arm
+  gravity_compensation.sh      float the follower on its own gravity model, to push it by hand
+  temperatures.sh              read the follower's motor temperatures
+  set_control_mode.py          force and store the follower motors' Damiao control mode (MIT)
+serve.py / serve.sh            answer action-chunk requests from a GPU box, for on-robot rollouts
+reencode_dataset.py            re-encode a LeRobot dataset's videos to short-GOP h264, optionally resized
+data/              one-time conversions of external data into LeRobot v3
+  collect_ocbench_visual.py    OCBench scripted demos (MJWarp; a V100 needs docs/.agents/v100.md)
+  convert_ocbench_to_lerobot.py  OCBench visual shards -> LeRobot v3 (NVENC HEVC)
+  convert_pusht_to_lerobot.py  LeWM / H-JEPA Push-T HDF5 -> LeRobot v3 (inline PNG frames)
+oxe/               Open-X RLDS -> LeRobot v3.0: dryrun.py (sizes, bandwidth), audit.py (feature
+                   specs), convert_rlds.py (one dataset), convert_rlds_all.py (a list, in parallel)
+sim/               fetch_polyhaven.py: CC0 HDRIs and models for the Genesis room scene
+slurm/local/       eryk-pc jobs: train.sbatch, Open-X download and re-encode, Push-T conversion;
+                   watch_job.sh logs a job's GPU, memory and log lines
+slurm/sockeye/     UBC ARC Sockeye jobs: train.sbatch, train_pair.sbatch (two runs on one V100)
+```
+
+Submit Slurm jobs and run scripts from the repo root (the job files use `$PWD/.venv`).
 
 ```bash
 source .venv/bin/activate
@@ -26,4 +47,4 @@ arms' USB ports on first run and cache them in `src/thesis/scripts/b601/.env` â€
 to force re-detection after a cable swap.
 
 Full operating reference, including the recording workflow:
-**[docs/.claude/b601-scripts.md](../../../docs/.claude/b601-scripts.md)**.
+**[docs/.agents/b601-scripts.md](../../../docs/.agents/b601-scripts.md)**.

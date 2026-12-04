@@ -1,0 +1,22 @@
+# @package _global_
+# Practice on OCBench single-block from state, from scratch (there is no recorded goal
+# data): one world, random goal states, success claimed by the model's value. A cube off
+# the table is an intervention.
+#
+#   python main.py run=gc_ocbench_state [algorithm=gc_<method>]
+defaults:
+  - override /experiment: goal
+  - override /algorithm: gc_gcsearch
+  - override /algorithm/gc_env@algorithm: ocbench_state
+  - override /eval: goal_reaching
+experiment:
+  tasks: [practice]
+  env: {name: ocbench, env_name: block-lite-single-task1-v0, observation: state, chunk: 5, tolerance: 0.04}
+  practice:
+    decisions: 50000
+    budget: 40
+eval:
+  budget: 40
+seed: 0
+wandb:
+  project: thesis-goal

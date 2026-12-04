@@ -5,7 +5,7 @@
 #
 #   algorithm=ht_policy algorithm.state_dim=28 algorithm.action_dim=7 \
 #     algorithm.action_index="0..24" algorithm.action_fps=50
-name: generic_vit_predictor
+name: generic_model
 
 obs_field: observation.state
 state_dim: ???

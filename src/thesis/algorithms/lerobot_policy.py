@@ -75,10 +75,10 @@ class LeRobotPolicy(BaseAlgorithm):
 
         offsets = {}
         for name, spec in cfg.conditioning.items():
-            relative, has_last = split_index(raw_index(spec))
-            if has_last:
+            relative, sampled = split_index(raw_index(spec))
+            if sampled:
                 raise ValueError(
-                    f"conditioning '{name}' asks for a goal ('last') frame, which a "
+                    f"conditioning '{name}' reads sampled rows {sampled}, which a "
                     f"lerobot policy has no input for"
                 )
             for field in spec_fields(name, spec):
@@ -88,7 +88,7 @@ class LeRobotPolicy(BaseAlgorithm):
             (1 - min(steps) for steps in self.field_offsets.values()), default=1
         )
         self.source_fields = ()
-        self._last_fields = set()
+        self.goal_fields = set()
 
         self.norm_stats = None
         self.norm_method = None

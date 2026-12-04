@@ -1,5 +1,5 @@
 # Open-X datasets converted from the source RLDS (gs://gresearch/robotics) into LeRobot v3
-# by scripts/local/oxe_download_all.sbatch: the 40 that passed the 2026-11-13 source audit
+# by src/thesis/scripts/slurm/local/oxe_download_all.sbatch: the 40 that passed the 2026-11-13 source audit
 # (real robot, actions and state present and varying, not simulation, >= 5 Hz). Smallest
 # download first, DROID last. `fps` is the spreadsheet's control frequency (RLDS stores
 # none); `gb` is the download size, for the record.

@@ -86,11 +86,11 @@ def test_windows_read_the_right_rows(data_dir):
     assert second["action"][:, 0].tolist() == [200.0, 201.0]
 
 
-def test_last_is_the_final_observation_and_the_last_action(data_dir):
+def test_final_is_the_final_observation_and_the_last_action(data_dir):
     dataset = build_dataset(_cfg(
         data_dir,
-        conditioning={"observation.state": {"index": "0, last"}},
-        predict={"action": {"index": "0, last"}},
+        conditioning={"observation.state": {"index": "0, @final"}},
+        predict={"action": {"index": "0, @final"}},
     ))
     batch = dataset[0]
     assert batch["observation.state"][:, 0].tolist() == [0.0, 5.0]
@@ -192,7 +192,7 @@ def test_sparse_datasets_are_refused(tmp_path):
 
 
 def _write_sparse(path, episodes, interval):
-    """scripts/collect_ocbench_visual.py layout: dense per-step columns in the .npz, frames
+    """src/thesis/scripts/data/collect_ocbench_visual.py layout: dense per-step columns in the .npz, frames
     every `interval` steps (plus the final one) in a memmapped `-pixels.npy`. qpos[0] =
     100*e + t; frame pixels 10*e + s // interval (final 10*e + 9), +100 on camera 1."""
     actions, qpos, rewards, terminals, frames = [], [], [], [], []

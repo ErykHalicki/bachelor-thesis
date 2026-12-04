@@ -2,7 +2,7 @@ defaults:
   - vision: pooled
   - _self_
 
-name: generic_vit_predictor
+name: generic_model
 
 scene_field: ???
 wrist_field: ???

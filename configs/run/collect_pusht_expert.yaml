@@ -1,0 +1,20 @@
+# @package _global_
+# Push-T goal-reaching demonstrations from the privileged CEM expert (planning in the true
+# physics), uniformly random start and goal poses, successes only, into the LeRobot dataset
+# dataset=pusht_goal reads.
+#
+#   python main.py run=collect_pusht_expert [experiment.collect.episodes=20000]
+defaults:
+  - override /experiment: goal
+experiment:
+  tasks: [collect]
+  env: {name: pusht, chunk: 10, control_hz: 10.0}
+  collect:
+    root: /mnt/hdd/lerobot/pusht_goal
+    episodes: 5000
+    batch: 128
+    budget: 25
+    actor: {type: pusht_cem}
+seed: 0
+wandb:
+  project: thesis-goal

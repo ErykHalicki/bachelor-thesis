@@ -1,0 +1,13 @@
+# the B601's scene camera at 30 fps, frameskip 6 (5 Hz).
+pixels: observation.images.zed_left
+action_dim: 7
+frameskip: 6
+fps: 5
+action_block: 42
+frames_raw: "-12..0:6"
+next_raw: "-6..6:6"
+actions_raw: "-12..5"
+frames2_raw: "-24..0:12"
+next2_raw: "-12..12:12"
+actions2_raw: "-24..11"
+stride_rows: 12

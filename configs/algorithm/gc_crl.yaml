@@ -1,0 +1,25 @@
+# Contrastive RL: an InfoNCE critic phi(state, chunk) . psi(goal) over future goals, and a
+# deterministic actor maximizing it plus behaviour cloning (DDPG+BC).
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+samples:
+  goal: {type: hindsight, future: 1.0, unit: "${algorithm.chunk}"}
+
+predict:
+  phi: {type: value, dim: 64}
+  psi: {type: value, dim: 64}
+  action: {from: action, type: mse, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+nets:
+  phi:    {streams: [phi], inputs: [state, chunk]}
+  psi:    {streams: [psi], inputs: [goal]}
+  policy: {streams: [action], inputs: [state, goal]}
+
+losses:
+  - {type: infonce, streams: [phi, psi]}
+  - {type: ddpg, stream: action, bc: 1.0, critic: {dot: [phi, psi], input: chunk}}
+
+actor: {type: policy, policy: action}

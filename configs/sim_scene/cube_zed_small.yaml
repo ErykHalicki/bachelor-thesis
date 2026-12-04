@@ -1,0 +1,9 @@
+# cube_zed with only the left ZED view, at 224x126: the same 16:9 frame and vertical fov
+# (cube_zed.yaml explains the numbers) at a third of the width, so recording and training
+# stay fast.
+cube_x: [0.22, 0.34]
+cube_y: [-0.10, 0.10]
+seed: null
+viewer: false
+views:
+  zed_left: {width: 224, height: 126, fov: 54.2, pos: [0.8, -0.0315, 0.5], lookat: [0.2, -0.0315, 0.15]}

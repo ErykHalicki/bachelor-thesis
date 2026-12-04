@@ -1,5 +1,5 @@
 # block-single with dense state and sparse camera frames, collected by
-# scripts/collect_ocbench_visual.py: front + wrist at 256 px, one frame per 25-step action
+# src/thesis/scripts/data/collect_ocbench_visual.py: front + wrist at 256 px, one frame per 25-step action
 # chunk (plus each episode's final frame), memory-mapped from `-pixels.npy` shards
 defaults:
   - ocbench_base

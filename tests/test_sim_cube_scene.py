@@ -66,3 +66,44 @@ def test_room_scene_rests_cube_on_table_top():
         scene.step()
     assert abs(float(cube.get_pos()[2]) - CUBE / 2) < 1e-3
     assert grab(cams["demo"]).std() > 0
+
+
+def test_the_expert_ends_where_the_goal_image_shows():
+    """A solved episode ends in the scene the goal image B601Genesis rendered at its reset:
+    the cube on the target, the arm at home. That is what lets a goal-image policy trained
+    on these demos read the goal it is given. The image differs from the first frame only
+    where the cube is (a few hundred pixels at 224x126)."""
+    from hydra import compose, initialize_config_dir
+    from lerobot.robots.utils import make_robot_from_config
+    from lerobot.utils.feature_utils import build_dataset_frame
+    from omegaconf import OmegaConf
+
+    from thesis.envs.robots import decode_robot_config, observation_features, privileged_frame, sensor_features
+    from thesis.envs.scripted import B601PickPlace
+
+    config_dir = pathlib.Path(__file__).resolve().parents[1] / "configs"
+    with initialize_config_dir(str(config_dir), version_base=None):
+        cfg = compose("eval/b601_genesis_small").eval.robot
+    cfg = OmegaConf.to_container(cfg, resolve=True)
+    cfg["scene"]["seed"] = 3
+    robot = make_robot_from_config(decode_robot_config(cfg))
+    robot.connect()
+    names = [f"{m}.pos" for m in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw",
+                                  "wrist_roll", "gripper")]
+    expert = B601PickPlace(observation_features(robot), names, 30)
+    sensors = sensor_features(robot)
+    first = None
+    for _ in range(450):
+        frame = build_dataset_frame(sensors, robot.get_observation(), "observation")
+        frame |= privileged_frame(robot, expert.requires | {"privileged.goal_image.zed_left"})
+        first = first or dict(frame)
+        action = expert.step(frame)
+        if expert.done:
+            break
+        robot.send_action(dict(zip(names, action)))
+    assert expert.done and robot.task_success()
+    assert np.abs(frame["observation.state"][:7]).max() < 3.0
+    goal = first["privileged.goal_image.zed_left"].astype(float).mean(-1)
+    moved = np.abs(first["observation.images.zed_left"].astype(float).mean(-1) - goal) > 30
+    assert 20 < moved.sum() < 0.02 * moved.size
+    robot.disconnect()

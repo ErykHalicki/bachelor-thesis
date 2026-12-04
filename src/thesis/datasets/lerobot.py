@@ -4,8 +4,12 @@ import os
 import numpy as np
 import torch
 
-from ..utils.spec import flow_source_entries, raw_index, spec_fields, split_index
+from ..utils.spec import expand_spec, flow_source_entries, raw_index, spec_fields, split_index
 from .base import BaseSource
+from .replay import TARGETLESS
+from .samples import OTHER as SAMPLE_OTHER
+from .samples import check as check_samples
+from .samples import draw as draw_samples
 
 
 def split_episodes(episodes, fraction, split, seed=0):
@@ -119,10 +123,12 @@ class LeRobotSource(BaseSource):
 
     Backed by `lerobot.datasets.LeRobotDataset`, whose `delta_timestamps` returns each
     requested column as an ascending `(T, ...)` window, so step offsets map to seconds
-    via the dataset fps. A `"last"` entry in a spec index is not an offset: it resolves
-    to the final frame of the sample's episode (a goal frame) and is appended as the last
-    row of that field's tensor. Loads from `cfg.root` if given, otherwise the HF cache,
-    downloading `cfg.repo_id` on first use.
+    via the dataset fps. An `"@name"` entry in a spec index is not an offset: it reads the
+    row the `samples.<name>` sampler draws for this sample (datasets/samples.py: the
+    episode's final frame, a hindsight goal, a waypoint), appended after the relative rows
+    of that field in sampler-name order, and the draw itself is served as `sample.<name>`.
+    Loads from `cfg.root` if given, otherwise the HF cache, downloading `cfg.repo_id` on
+    first use.
 
     Config knobs:
       repo_id        HF dataset id (e.g. `lerobot/pusht`). Required.
@@ -219,16 +225,19 @@ class LeRobotSource(BaseSource):
                 seed=int(cfg.get("validation_split_seed", 0)),
             )
 
-        # "last" is tracked apart from the window: it is not a relative offset
-        windows, has_last, field_to_col, visual = {}, {}, {}, set()
-        entries = {**cfg.conditioning, **cfg.predict, **flow_source_entries(cfg.predict)}
+        # sampled rows are tracked apart from the window: they are not relative offsets
+        windows, sampled, field_to_col, visual = {}, {}, {}, set()
+        predict = expand_spec(cfg.predict, cfg.conditioning)
+        entries = {**expand_spec(cfg.conditioning), **predict, **flow_source_entries(predict)}
         for key, spec in entries.items():
+            if spec.get("type") in TARGETLESS:
+                continue
             for field in spec_fields(key, spec):
                 col = self._columns.get(field, field)
                 if col in features and "index" in spec:
-                    relative, last = split_index(raw_index(spec))
+                    relative, names = split_index(raw_index(spec))
                     windows.setdefault(field, set()).update(relative)
-                    has_last[field] = has_last.get(field, False) or last
+                    sampled.setdefault(field, set()).update(names)
                     field_to_col[field] = col
                     if features[col].get("dtype") in ("video", "image"):
                         visual.add(field)
@@ -238,7 +247,11 @@ class LeRobotSource(BaseSource):
                 f"available: {sorted(features)}"
             )
         self._windows = {field: sorted(steps) for field, steps in windows.items()}
-        self._has_last = {field for field, last in has_last.items() if last}
+        self._sampled = {field: sorted(names) for field, names in sampled.items() if names}
+        self._samples = check_samples(cfg.get("samples"))
+        unknown = sorted({n for names in self._sampled.values() for n in names} - set(self._samples))
+        if unknown:
+            raise ValueError(f"the spec reads sampled rows {unknown}, which `samples:` does not define")
         self._field_to_col = field_to_col
         self._visual = visual
         self.provided_modalities = set(field_to_col) | set(field_to_col.values())
@@ -269,9 +282,9 @@ class LeRobotSource(BaseSource):
                 )
             if field not in visual:
                 raise ValueError(f"cache field '{field}' is not a visual stream")
-            if field in self._has_last:
+            if field in self._sampled:
                 raise ValueError(
-                    f"cache field '{field}' uses a 'last' (goal) row, which the "
+                    f"cache field '{field}' reads a sampled row, which the "
                     f"anchor-keyed encoding cache cannot represent"
                 )
 
@@ -306,10 +319,12 @@ class LeRobotSource(BaseSource):
         # ordinal+local pair is the encoding-cache key space, stable because `selected` is sorted
         self._index = []
         self._ep_starts = []
+        self._lengths = []
         start = 0
         for ep in selected:
             length = int(lengths_all[ep])
             self._ep_starts.append(start)
+            self._lengths.append(length)
             bound = length - ahead if drop_boundary else length
             last = start + length - 1
             ordinal = len(self._ep_starts) - 1
@@ -408,8 +423,8 @@ class LeRobotSource(BaseSource):
 
             self._ds = open_dataset(self._delta_timestamps or None)
             self._prune_hf_columns(self._ds)
-            # a second handle with no delta_timestamps decodes the "last" frame as ONE row
-            self._goal_ds = open_dataset(None) if self._has_last else None
+            # a second handle with no delta_timestamps decodes a sampled row as ONE frame
+            self._goal_ds = open_dataset(None) if self._sampled else None
             self._ds_pid = pid
         return self._ds, self._goal_ds
 
@@ -447,8 +462,16 @@ class LeRobotSource(BaseSource):
         frame, last_frame, ep_ord, local_t = self._index[idx]
         ds, goal_ds = self._datasets()
         item = ds[frame]
-        goal = goal_ds[last_frame] if goal_ds is not None else {}
-        batch = {}
+        batch, rows = {}, {}
+        if self._samples:
+            length = last_frame - (frame - local_t) + 1
+            offsets = draw_samples(self._samples, local_t, length, np.random.default_rng())
+            total = self._ep_starts[-1] + int(self._lengths[-1])
+            for name, off in offsets.items():
+                batch[f"sample.{name}"] = torch.tensor(off, dtype=torch.long)
+                rows[name] = (int(np.random.randint(total)) if off == SAMPLE_OTHER
+                              else frame + off)
+        sampled_items = {}
         for field, col in self._field_to_col.items():
             draw = None
             if field in self._cache_fields:
@@ -459,16 +482,18 @@ class LeRobotSource(BaseSource):
                 )
                 if field not in self._keep_pixels:
                     continue
-            rows = self._rows[field]
             value = item[col]
             # lerobot squeezes a single-timestamp video query to (C, H, W); without
             # this the row select below eats the channel axis
             if field in self._visual and value.dim() == 3:
                 value = value.unsqueeze(0)
-            parts = [value.index_select(0, rows)] if len(rows) else []
-            if field in self._has_last:
-                # after every relative offset: predictive_model.py addresses it from the end
-                parts.append(goal[col].unsqueeze(0))
+            parts = [value.index_select(0, self._rows[field])] if len(self._rows[field]) else []
+            for name in self._sampled.get(field, ()):
+                # after every relative offset, in name order: predictive_model.py addresses
+                # them from the end
+                if rows[name] not in sampled_items:
+                    sampled_items[rows[name]] = goal_ds[rows[name]]
+                parts.append(sampled_items[rows[name]][col].unsqueeze(0))
             tensor = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
             if field in self._visual and self._image_size:
                 tensor = self._resize(tensor)

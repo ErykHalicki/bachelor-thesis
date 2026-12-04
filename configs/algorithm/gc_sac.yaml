@@ -1,0 +1,28 @@
+# Goal-conditioned SAC with hindsight goals: twin Q with EMA targets, a tanh-Gaussian actor
+# over the chunk (bound 5 in normalized units), entropy temperature tuned toward -dims / 2.
+defaults:
+  - gc_common
+  - gc_env@_here_: pusht
+  - _self_
+
+predict:
+  q: {type: value, dim: 2}
+  action: {type: gaussian, squash: tanh, bound: 5.0, dim: "${algorithm.action_dim}", index: "0..${algorithm.chunk_last}", fps: "${algorithm.fps}"}
+
+nets:
+  critic: {streams: [q], inputs: [state, goal, chunk]}
+  actor:  {streams: [action], inputs: [state, goal]}
+
+targets: {critic: 0.005}
+
+losses:
+  - type: td
+    stream: q
+    reward: additive
+    gamma: "${algorithm.gamma}"
+    unit: "${algorithm.chunk}"
+    entropy: true
+    next: {stream: q, params: target, reduce: min, inputs: {state: next_state}, policy: {stream: action, input: chunk}}
+  - {type: sac, stream: action, critic: {stream: q, input: chunk, reduce: min}}
+
+actor: {type: policy, policy: action}

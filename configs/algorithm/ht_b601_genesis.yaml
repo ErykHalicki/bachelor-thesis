@@ -1,0 +1,64 @@
+# The policy baseline for the Genesis B601: HT-Policy (Zhou et al. 2026), the same loss
+# gcsearch's own policy trains with. A transformer over the current zed_left and wrist_cam
+# frames as a frozen ImageNet ResNet-18's 4x7 spatial tokens each, the 21-d state as one token, and one learned query token per action
+# step, read in a single pass: a 1 s chunk of absolute joint targets, plus a readout token
+# for the chunk's residual scale (dropped at inference).
+name: generic_model
+
+action_dim: 7
+chunk_len: 30
+action_fps: 30
+video_fps: 30
+action_index: "0..29"
+
+model:
+  model_dim: 256
+  depth: 4
+  num_heads: 8
+  mlp_ratio: 4.0
+  dropout: 0.1
+  rope:
+    time:   {share: 0.4, period: auto}
+    seq:    {share: 0.2, period: auto}
+    height: {share: 0.2, period: auto}
+    width:  {share: 0.2, period: auto}
+
+execute_len: 10
+
+encoders:
+  resnet: {type: resnet, variant: resnet18, weights: pretrained, pooling: grid, frozen: true}
+
+conditioning:
+  scene_context:
+    from: observation.images.zed_left
+    encoder: resnet
+    dim: 512
+    index: "0"
+    fps: ${algorithm.video_fps}
+    grid: [4, 7]
+  wrist_context:
+    from: observation.images.wrist_cam
+    encoder: resnet
+    dim: 512
+    index: "0"
+    fps: ${algorithm.video_fps}
+    grid: [4, 7]
+  state_context:
+    from: observation.state
+    dim: 21
+    index: "0"
+    fps: ${algorithm.action_fps}
+
+predict:
+  action:
+    from: action
+    type: mse
+    query: learned
+    scale: token
+    dim: ${algorithm.action_dim}
+    index: ${algorithm.action_index}
+    fps: ${algorithm.action_fps}
+    token_out: {type: mlp, mlp_dim: 64}
+
+losses:
+  - {type: ht, stream: action, weight: 1.0, nu_ratio: 4.0}

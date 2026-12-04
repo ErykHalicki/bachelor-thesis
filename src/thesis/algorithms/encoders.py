@@ -45,6 +45,7 @@ __all__ = [
     "MLPEncoder",
     "ChunkMLPEncoder",
     "ReshapeEncoder",
+    "SelectEncoder",
     "PixelDecoderEncoder",
     "SmolVLMEncoder",
     "build_encoder",
@@ -614,6 +615,9 @@ class ResNetEncoder(Encoder):
                          (h, w) = (H/32, W/32) must equal the consuming stream's `grid`
       avg             -> (B, T, dim), one pooled vector per frame; stream `grid` [1, 1]
 
+    With `pool_grid: [gh, gw]` the grid is average-pooled to that size first, for a few
+    coarse cells that still say where things are (a small object in a wide view).
+
     `dim` is fixed by the variant (512 for resnet18/34, 2048 for resnet50+). Spec:
     `variant` (default resnet18), `weights` ("pretrained" for the torchvision ImageNet
     weights, null for random init), `img_size` (resize input frames; null keeps native
@@ -639,6 +643,8 @@ class ResNetEncoder(Encoder):
         self.pooling = spec.get("pooling", "grid")
         assert self.pooling in ("grid", "avg"), f"unknown pooling '{self.pooling}'"
         self.dim = model.fc.in_features
+        grid = spec.get("pool_grid")
+        self.pool_grid = tuple(int(g) for g in grid) if grid else None
         size = spec.get("img_size")
         self.img_size = int(size) if size else None
         self.backbone = nn.Sequential(
@@ -664,6 +670,8 @@ class ResNetEncoder(Encoder):
         feat = self.backbone(x)                                   # (B*T, dim, h, w)
         if self.pooling == "avg":
             return feat.mean(dim=(-2, -1)).reshape(B, T, self.dim)
+        if self.pool_grid:
+            feat = F.adaptive_avg_pool2d(feat, self.pool_grid)
         tokens = feat.flatten(2).transpose(1, 2)                  # (B*T, h*w, dim)
         return tokens.reshape(B, -1, self.dim)
 
@@ -1017,7 +1025,27 @@ class SmolVLMEncoder(Encoder):
         )
 
 
+class SelectEncoder(Encoder):
+    """Keeps the coordinates `dims` of the last axis (a list, or "a..b" inclusive): a goal
+    that is part of the state (Push-T's block pose out of the full state), with nothing
+    learned. Spec: `dims`."""
+
+    frame_local = True
+
+    def __init__(self, spec):
+        super().__init__(spec)
+        dims = spec["dims"]
+        if isinstance(dims, str):
+            lo, hi = (int(v) for v in dims.split(".."))
+            dims = list(range(lo, hi + 1))
+        self.register_buffer("dims", torch.tensor([int(d) for d in dims]), persistent=False)
+
+    def forward(self, x):
+        return x.float().index_select(-1, self.dims)
+
+
 _ENCODER_TYPES = {
+    "select": SelectEncoder,
     "vit": ViTEncoder,
     "vjepa2": VJEPA2Encoder,
     "levjepa": LeVJEPAEncoder,

@@ -51,6 +51,23 @@ def _improved(value, best, mode):
     return value > best if mode == "max" else value < best
 
 
+class DeviceBatches:
+    """One epoch of `sample_batch(batch_size)` draws from a source that gathers its own
+    batches (datasets/replay.py): as many as a DataLoader with drop_last would yield, moved
+    to the model's `device` (a no-op when the source already gathers there)."""
+
+    def __init__(self, source, batch_size, device):
+        self.source, self.batch_size, self.device = source, int(batch_size), device
+
+    def __len__(self):
+        return max(1, len(self.source) // self.batch_size)
+
+    def __iter__(self):
+        for _ in range(len(self)):
+            batch = self.source.sample_batch(self.batch_size)
+            yield {k: v.to(self.device) if torch.is_tensor(v) else v for k, v in batch.items()}
+
+
 class TrainingMixin:
     """Supplies the `training` task: a thin Accelerate loop (DDP + mixed precision) with
     wandb logging and checkpointing. Mix into an experiment that should train. Reads the
@@ -102,17 +119,21 @@ class TrainingMixin:
         generator = None
         if data_seed is not None:
             generator = torch.Generator().manual_seed(int(data_seed))
-        loader = DataLoader(
-            self.dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            drop_last=True,
-            num_workers=num_workers,
-            pin_memory=exp.get("pin_memory", False),
-            persistent_workers=num_workers > 0,
-            generator=generator,
-        )
-        loader = acc.prepare(loader)
+        if hasattr(self.dataset, "sample_batch"):
+            # an in-memory source (datasets/replay.py) gathers batches on its own device
+            loader = DeviceBatches(self.dataset, batch_size, acc.device)
+        else:
+            loader = DataLoader(
+                self.dataset,
+                batch_size=batch_size,
+                shuffle=True,
+                drop_last=True,
+                num_workers=num_workers,
+                pin_memory=exp.get("pin_memory", False),
+                persistent_workers=num_workers > 0,
+                generator=generator,
+            )
+            loader = acc.prepare(loader)
         # samples drawn per optimizer step across every rank; a resume restarts the count
         # from its step, which assumes the batch geometry it trained with
         samples_per_step = batch_size * accum_steps * acc.num_processes
@@ -222,6 +243,7 @@ class TrainingMixin:
                     opt.step()
                     sched.step()
                     opt.zero_grad()
+                    acc.unwrap_model(model).after_step()
                     if ema is not None:
                         ema.update(acc.unwrap_model(model))
                 t_last = time.perf_counter()
@@ -557,8 +579,6 @@ class TrainingMixin:
         weights are what get evaluated (same as validation/checkpoint); training weights
         are stashed and restored so the run continues unperturbed.
         """
-        from ..eval import build_eval
-
         model.norm_stats = getattr(self.algo, "norm_stats", None)
         model.norm_method = getattr(self.algo, "norm_method", None)
         backup = None
@@ -570,7 +590,7 @@ class TrainingMixin:
         # eval allocates (a planner's rollouts, a simulator), on a card the two must share
         _release_cuda_cache()
         try:
-            result = build_eval(self.root_cfg.eval).run(model)
+            result = self.eval_backend().run(model)
             log_eval(result, step=step)
             return result
         finally:

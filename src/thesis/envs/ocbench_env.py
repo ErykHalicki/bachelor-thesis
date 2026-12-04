@@ -6,17 +6,16 @@ fixed task targets and its `terminated` flags are ignored (MJWarp worlds never r
 leaves the workspace or whose physics fails reports unhealthy, and the caller resets it.
 
 `observation: state` records the state observation after every control step. `observation:
-pixels` renders `cameras` once per chunk (`obs_stride` = chunk) from the same state env,
-plus the robot's own joints (qpos/qvel 0..13) as proprioception; the cubes reach the model
-only through the frames.
+pixels` adds the robot's own joints (qpos/qvel 0..13) as `observation.state` at every step
+and renders `cameras` every `render_every` steps (default: once per chunk), holding the last
+render in between, the way the OCBench visual datasets store frames: every step still gets
+a row, so a recording and a dataset have the same layout. The cubes reach the model only
+through the frames.
 """
 
 import numpy as np
 import torch
 
-ARM_STATE_DIM = 19
-CUBE_FEATURES = 9
-FEATURE_POS_SCALE = 10.0
 ROBOT_JOINTS = 14
 STATE_COLUMN = "observation.state"
 IMAGE_PREFIX = "observation.images"
@@ -76,7 +75,7 @@ def provided_keys(observation, cameras):
     rendered frames plus the robot's own joints, which a real arm would also report."""
     sim = {"privileged.state", "privileged.set_state", "privileged.success"}
     if observation == "state":
-        return frozenset(sim)
+        return frozenset(sim | {"observation.state"})
     return frozenset(sim | {"observation.state"} | {f"observation.images.{c}" for c in cameras})
 
 
@@ -84,9 +83,10 @@ class OCBenchEnv:
     action_dim = 7
     action_scale = 1.0
     action_clip = 1.0
+    proprio_dim = 2 * ROBOT_JOINTS
 
     def __init__(self, env_name, num_envs, chunk=5, observation="state", cameras=("front",), image_size=224,
-                 tolerance=0.04, device="cuda", seed=0):
+                 tolerance=0.04, render_every=None, device="cuda", seed=0):
         import ocbench
 
         family, _, kwargs, _ = ocbench.parse_env_spec(env_name)
@@ -96,7 +96,8 @@ class OCBenchEnv:
         self.env_name, self.num_envs, self.chunk, self.observation = env_name, num_envs, chunk, observation
         self.cameras, self.image_size, self.tolerance = tuple(cameras), int(image_size), float(tolerance)
         self.device = torch.device(device)
-        self.obs_stride = chunk if observation == "pixels" else 1
+        self.render_every = int(render_every or chunk)
+        self._frames, self._t_step = None, 0
         self.env = self._make(num_envs)
         self.ob, self.info = self.env.reset(seed=seed)
         cpu = self.env.cpu_env
@@ -104,9 +105,7 @@ class OCBenchEnv:
         self.nq, self.nv = int(cpu.model.nq), int(cpu.model.nv)
         self.num_cubes = int(cpu._num_cubes)
         self.cube_qpos = [int(a) for a in self.env._object_qpos_addrs]
-        self.state_dim = self.ob.shape[1]
-        self.feature_dim = self.state_dim
-        self.goal_dims = [ARM_STATE_DIM + CUBE_FEATURES * i + k for i in range(self.num_cubes) for k in range(3)]
+        self.state_dim = self.ob.shape[1] if observation == "state" else self.proprio_dim
         self._samplers = {}
         self._seed = int(seed)
 
@@ -147,12 +146,14 @@ class OCBenchEnv:
 
     def set_states(self, snaps):
         self.ob, self.info = self._set(self.env, snaps, self.nq)
+        self._frames = None
 
     def reset_worlds(self, mask, rng):
         ids = np.flatnonzero(mask.detach().cpu().numpy())
         if len(ids):
             self.env.reset_worlds(ids, seeds=rng.integers(0, 2 ** 32 - 1, len(ids), dtype=np.uint32))
             self.ob, self.info = self.env.compute_state_observation(), self.env.get_info()
+            self._frames = None
 
     def snapshot(self):
         return self._snap(self.info)
@@ -160,14 +161,24 @@ class OCBenchEnv:
     def proprio(self, snaps):
         return torch.cat([snaps[..., :ROBOT_JOINTS], snaps[..., self.nq: self.nq + ROBOT_JOINTS]], -1)
 
-    def _observe(self, env, ob, info):
+    def _render(self, env):
+        pixels = self._t(env.get_pixel_observation(), torch.uint8)
+        if pixels.ndim == 4:
+            pixels = pixels[:, None]
+        return {f"{IMAGE_PREFIX}.{cam}": pixels[:, i].permute(0, 3, 1, 2).contiguous()
+                for i, cam in enumerate(self.cameras)}
+
+    def _observe(self, env, ob, info, frames=None):
+        """Dataset-keyed: `observation.state` (the state vector, or the arm's joints beside
+        the frames), and one (B, 3, H, W) uint8 `observation.images.<cam>` per camera."""
         if self.observation == "state":
-            return {"state": self._t(ob)}
-        snaps = self._snap(info)
-        return {"pixels": self._t(env.get_pixel_observation(), torch.uint8), "proprio": self.proprio(snaps)}
+            return {STATE_COLUMN: self._t(ob)}
+        return {STATE_COLUMN: self.proprio(self._snap(info)), **(frames or self._render(env))}
 
     def observe(self):
-        return self._observe(self.env, self.ob, self.info)
+        if self.observation == "pixels" and self._frames is None:
+            self._frames = self._render(self.env)
+        return self._observe(self.env, self.ob, self.info, self._frames)
 
     def observe_states(self, snaps):
         env = self._sampler(len(snaps))
@@ -175,20 +186,30 @@ class OCBenchEnv:
         return self._observe(env, ob, info)
 
     def step(self, actions):
-        """Actions (B, chunk, 7) in [-1, 1] -> the observations recorded during the chunk and their
-        snapshots ("snap"), each with a time axis of chunk // obs_stride, and healthy (B,)."""
+        """Actions (B, chunk, 7) in [-1, 1] -> the observations after every step of the chunk
+        and their snapshots ("snap"), each with a time axis of chunk, and healthy (B,). Camera
+        frames are rendered every `render_every` steps and held in between."""
         actions = actions.detach().cpu().numpy()
         healthy = np.ones(self.num_envs, bool)
-        states, snaps = [], []
+        states, snaps, views = [], [], []
+        if self.observation == "pixels":
+            self.observe()
         for t in range(self.chunk):
             self.ob, _, _, _, self.info = self.env.step(actions[:, t])
             healthy &= np.asarray(self.info["healthy"], bool)
             states.append(self.ob)
             snaps.append(self.snapshot())
+            if self.observation == "pixels":
+                self._t_step += 1
+                if self._t_step % self.render_every == 0:
+                    self._frames = self._render(self.env)
+                views.append(self._frames)
+        snaps = torch.stack(snaps, 1)
         if self.observation == "state":
-            obs = {"state": self._t(np.stack(states, 1)), "snap": torch.stack(snaps, 1)}
-        else:
-            obs = {**{k: v[:, None] for k, v in self.observe().items()}, "snap": snaps[-1][:, None]}
+            return {STATE_COLUMN: self._t(np.stack(states, 1)), "snap": snaps}, self._t(healthy, torch.bool)
+        obs = {STATE_COLUMN: self.proprio(snaps), "snap": snaps}
+        for key in views[0]:
+            obs[key] = torch.stack([v[key] for v in views], 1)
         return obs, self._t(healthy, torch.bool)
 
     def cubes(self, snaps):
@@ -196,11 +217,3 @@ class OCBenchEnv:
 
     def success(self, snaps, goal_snaps):
         return ((self.cubes(snaps) - self.cubes(goal_snaps)).norm(dim=-1) <= self.tolerance).all(1)
-
-    def features(self, obs):
-        return obs["state"].float()
-
-    def feature_success(self, z, g):
-        """Success on state features: cube positions are scaled by 10, so the tolerance is too."""
-        d = (z[:, self.goal_dims] - g).reshape(len(z), self.num_cubes, 3).norm(dim=-1)
-        return (d <= self.tolerance * FEATURE_POS_SCALE).all(1)

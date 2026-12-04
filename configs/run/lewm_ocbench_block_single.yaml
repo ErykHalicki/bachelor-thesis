@@ -1,0 +1,6 @@
+# @package _global_
+# Flat LeWorldModel in OCBench block-single, the baseline for run=hjepa_ocbench_block_single.
+defaults:
+  - hjepa_ocbench_block_single
+  - override /algorithm: lewm_ocbench
+  - _self_

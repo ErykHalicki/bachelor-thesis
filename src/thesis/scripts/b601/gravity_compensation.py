@@ -101,7 +101,7 @@ class GravityCompConfig:
     # is refitted there
     debug_temp: bool = False
 
-    quiet: bool = False  # disable spoken announcements
+    speak: bool = False  # say announcements aloud (text to speech)
     home_on_start: bool = True
     home_duration_s: float = 1.5
 
@@ -222,7 +222,7 @@ def print_torque_table(pos: np.ndarray, tau: np.ndarray, measured: np.ndarray) -
 )
 def main(cfg: GravityCompConfig) -> None:
     quiet_console_logging()
-    play_sounds = not cfg.quiet
+    play_sounds = cfg.speak
 
     active = resolve_active(cfg)
     active_mask = np.array([name in active for name in JOINT_NAMES])

@@ -1,11 +1,10 @@
 """Every environment a model acts in, and every actor that is not a model.
 
 Environments, by the interface they present:
-  make_env(cfg, num_envs, device, seed)      batched goal-reaching envs gcsearch and its
-                                             baselines train in (interface: goal_env.py):
+  make_env(cfg, num_envs, device, seed)      batched goal-reaching envs a model practises in
+                                             and is scored in (interface: goal_env.py):
                                              `pusht.PushTEnv`, `ocbench_env.OCBenchEnv`
   ocbench_env.make_ocbench(name, num_envs)   the raw batched OCBench env the rollout evals drive
-  pusht_swm.make_pusht(resolution)           stable-worldmodel's Push-T, LeWM's goal protocol
   robots.make_robot(raw)                     a LeRobot `Robot` from its config dict: the real
                                              B601 follower, or `B601Genesis` (sim extra)
 
