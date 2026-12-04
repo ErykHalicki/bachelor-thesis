@@ -31,6 +31,10 @@ def decode_robot_config(raw):
             return False
 
     raw = dict(raw)
+    if raw.get("twin"):
+        # `twin: {shadow, pacing, log_path}` on any robot config makes it a twin's primary
+        twin = dict(raw.pop("twin"))
+        raw = {"type": "twin", "primary": raw, **twin}
     cameras = build_cameras(raw.pop("cameras", None))
     kind = raw["type"]
     if "port" in raw:

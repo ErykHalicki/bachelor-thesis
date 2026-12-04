@@ -8,10 +8,10 @@ all-intra) and optionally downscales to --scale (default 256) so training worker
 never have to resize on the fly. meta/info.json is updated in place.
 
 Usage:
-    python -m thesis.scripts.reencode_dataset <repo_id>
-    python -m thesis.scripts.reencode_dataset ehalicki/so101_cube
-    python -m thesis.scripts.reencode_dataset ehalicki/so101_cube --gop 4 --crf 18 --scale 0
-    python -m thesis.scripts.reencode_dataset ehalicki/so101_cube --scale 256
+    python -m thesis.scripts.data.reencode_dataset <repo_id>
+    python -m thesis.scripts.data.reencode_dataset ehalicki/so101_cube
+    python -m thesis.scripts.data.reencode_dataset ehalicki/so101_cube --gop 4 --crf 18 --scale 0
+    python -m thesis.scripts.data.reencode_dataset ehalicki/so101_cube --scale 256
 """
 import argparse
 import json

@@ -149,7 +149,7 @@ class LeRobotSource(BaseSource):
                      `"gripper.pos, *.vel"`).
       image_size     `[H, W]` the visual streams must be stored at; null keeps native size.
                      A dataset stored at another resolution is refused: re-encode it to
-                     image_size first (thesis.scripts.reencode_dataset), since resizing
+                     image_size first (thesis.scripts.data.reencode_dataset), since resizing
                      every frame in the loader starves the GPU.
       allow_resize   resize on the fly instead of refusing, with a warning (default false).
       return_uint8   uint8 [0,255] images (default); false gives float [0,1].
@@ -362,7 +362,7 @@ class LeRobotSource(BaseSource):
             f"'{self._repo_id}' stores {stored}, but image_size is {target}, so every training "
             f"frame would be decoded at full size and resized on the CPU, which bottlenecks "
             f"dataloading. Re-encode the dataset to {target} first for fast dataloading "
-            f"(python -m thesis.scripts.reencode_dataset {self._repo_id} --scale "
+            f"(python -m thesis.scripts.data.reencode_dataset {self._repo_id} --scale "
             f"{max(self._image_size)}), or point image_size at the stored resolution."
         )
         if not allow_resize:

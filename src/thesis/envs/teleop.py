@@ -25,11 +25,14 @@ def decode_teleop_config(raw):
 
     raw = dict(raw)
     kind = raw["type"]
-    try:
-        importlib.import_module(f"lerobot.teleoperators.{kind}")
-    except ModuleNotFoundError as err:
-        if err.name != f"lerobot.teleoperators.{kind}":
-            raise
+    # ours (thesis.envs.remote) register the same way as lerobot's own
+    for module in (f"lerobot.teleoperators.{kind}", f"thesis.envs.{kind}"):
+        try:
+            importlib.import_module(module)
+            break
+        except ModuleNotFoundError as err:
+            if err.name != module:
+                raise
     if "port" in raw:
         raw["port"] = resolve_leader_port(raw["port"])
     return draccus.decode(TeleoperatorConfig, raw)

@@ -340,7 +340,8 @@ def test_remote_driver_splits_the_round_trip_by_the_servers_own_timing(monkeypat
     driver.visual = set()
     driver.quality = 95
     driver._latency = None
-    monkeypatch.setattr(driver, "_request", lambda msg: {"actions": [[0.0]], "compute_s": 0.4})
+    driver.steps_taken = 0
+    monkeypatch.setattr(driver, "_request", lambda *a: {"actions": [[0.0]], "compute_s": 0.4})
 
     driver.predict_window([{"observation.state": np.zeros(1)}])
     spans = driver.take_latency()

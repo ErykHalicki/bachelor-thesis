@@ -7,9 +7,10 @@ b601/              operator tools for the real arm
   gravity_compensation.sh      float the follower on its own gravity model, to push it by hand
   temperatures.sh              read the follower's motor temperatures
   set_control_mode.py          force and store the follower motors' Damiao control mode (MIT)
-serve.py / serve.sh            answer action-chunk requests from a GPU box, for on-robot rollouts
-reencode_dataset.py            re-encode a LeRobot dataset's videos to short-GOP h264, optionally resized
-data/              one-time conversions of external data into LeRobot v3
+serve.py / serve.sh            the remote server: policies (action chunks for on-robot rollouts), robots
+                               (Genesis, the follower) and teleoperators (the leader), built per client session
+data/              LeRobot dataset maintenance and one-time conversions of external data into LeRobot v3
+  reencode_dataset.py          re-encode a dataset's videos to short-GOP h264, optionally resized
   collect_ocbench_visual.py    OCBench scripted demos (MJWarp; a V100 needs docs/.agents/v100.md)
   convert_ocbench_to_lerobot.py  OCBench visual shards -> LeRobot v3 (NVENC HEVC)
   convert_pusht_to_lerobot.py  LeWM / H-JEPA Push-T HDF5 -> LeRobot v3 (inline PNG frames)

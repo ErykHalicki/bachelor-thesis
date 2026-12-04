@@ -17,7 +17,7 @@ if shutil.which("ffmpeg") is None:
 from thesis.datasets.mixture.source import LeRobotV3Source  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
-    "convert_rlds", Path(__file__).resolve().parents[1] / "scripts" / "oxe" / "convert_rlds.py")
+    "convert_rlds", Path(__file__).resolve().parents[1] / "src" / "thesis" / "scripts" / "oxe" / "convert_rlds.py")
 rlds = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rlds)
 

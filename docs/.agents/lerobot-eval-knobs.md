@@ -99,7 +99,7 @@ not one per sitting.
 | `stream_metrics` | plot the executed action and observed state under the camera feed (default true). One plot per motor field (pos, torq, vel), derived from the robot's own feature names |
 | `stream_metrics_fps` | rows pushed per second, subsampled off the control loop (default 10) |
 | `stream_metrics_window` | rows kept, i.e. how much history a plot shows (default 300, so 30 s at 10 Hz) |
-| `stream_latency` | chart what each replan cost in ms (default true): against a server, the local JPEG encode, the wire and the server's own compute as three lines; in-process, one compute line |
+| `stream_latency` | chart what each replan cost in ms (default true): against a server, the local JPEG encode, the wire and the server's own compute as three lines; in-process, one compute line. Async replanning adds `turnaround` (request to reply) and `starve` (time a dry buffer blocked the arm) |
 
 ## Inference server
 
@@ -109,6 +109,27 @@ not one per sitting.
 | `run` | `<entity>/<project>/<run_id>` the server should serve. Defaults to the run named by `load=`; server mode only |
 | `server_timeout` | socket timeout in seconds (default 120), covering the first request, which waits on the server's checkpoint download |
 | `jpeg_quality` | camera-frame JPEG quality on the wire (default 95) |
+
+## Replanning (`inference:`)
+
+How replanning overlaps with playback, for in-process and server inference alike
+(`experiments/eval/chunking.py` `AsyncChunks`). Progress is counted in control
+ticks, so the two machines' clocks never need to agree.
+
+| key | meaning |
+| --- | --- |
+| `mode` | `sync` (default): the arm holds its pose for each replan. `async`: the next chunk is planned on a worker thread while the current one plays |
+| `merge` | `aligned` (default): drop the actions that went by while the request was out, replace the queued future with the rest. `append`: queue the whole chunk behind the current one |
+| `refill_s` | request once buffered playback is at or below `max(refill_s, worst recent turnaround + one tick)` (default 0, i.e. just in time) |
+| `blend_steps` | aligned only: blend this many overlapping slots, `old + blend_weight * (new - old)` (default 0) |
+| `blend_weight` | weight of the incoming chunk in a blend, in [0, 1] (default 1) |
+| `blend_dims` | action indices to blend; null blends all of them, so leave a gripper out explicitly |
+
+Async trims into each chunk, so give it horizon: raise `execute_len` toward the
+model's chunk. A dry buffer mid-episode blocks on the reply and shows up as
+`replan.ms/starve` on the latency panel, next to `turnaround`. In a simulator
+(`realtime: false`) ticks do not wait on the wall clock, so async there measures
+how many sim ticks a replan costs, not real latency.
 
 ## Session controls
 

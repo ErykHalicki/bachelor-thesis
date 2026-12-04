@@ -16,7 +16,8 @@ dependencies = [
 [project.optional-dependencies]
 wandb = ["wandb", "pandas", "moviepy"]
 dev = ["pytest", "pytest-cov", "import-linter"]
-lerobot = ["lerobot[dataset]"]
+# msgpack carries the remote-inference envelopes (utils/wire.py, lerobot.transport.protocol)
+lerobot = ["lerobot[dataset]", "msgpack>=1.1.0,<2.0.0"]
 # Diffusion pulls in `diffusers`, which a base lerobot install does not carry
 baselines = ["bachelor-thesis[lerobot]", "lerobot[diffusion]", "lerobot[pi]", "lerobot[smolvla]"]
 b601 = ["bachelor-thesis[lerobot]", "lerobot[rebot,hardware,zed]"]
@@ -26,7 +27,7 @@ b601 = ["bachelor-thesis[lerobot]", "lerobot[rebot,hardware,zed]"]
 vjepa = ["timm>=1.0,<1.1"]
 # OCBench's GPU (MJWarp) envs. A V100 needs the CUDA 12 warp-lang build: docs/.agents/v100.md
 ocbench = ["ocbench[mjwarp]"]
-serve = ["bachelor-thesis[wandb]", "opencv-python-headless"]
+serve = ["bachelor-thesis[wandb,lerobot]"]
 # Genesis 1.5 needs torch>=2.8; uv.toml drops its opencv-python (clashes with lerobot's
 # headless cv2) and gs-madrona (needs CUDA 12.8 libs, cu126 torch pins 12.6). Pinned exactly:
 # the Nyx renderer patch for 1.5 reaches into Genesis internals that patch releases move.

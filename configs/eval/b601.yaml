@@ -68,6 +68,21 @@ stream_latency: true
 goal_images: {}
 goal_state: null
 
+# how replanning overlaps with playback (experiments/eval/chunking.py AsyncChunks), for
+# local and remote inference alike. sync: the arm holds still for each replan. async: the
+# next chunk is requested once buffered playback falls to max(refill_s, worst recent
+# turnaround + one tick); `aligned` drops the actions that went by during the request
+# and replaces the queued future (blending the first blend_steps slots over blend_dims,
+# indices into the action; null = all), `append` queues the whole chunk after the current
+# one. Async trims into the chunk, so give it horizon: raise execute_len toward the chunk.
+inference:
+  mode: sync
+  merge: aligned
+  refill_s: 0.0
+  blend_steps: 0
+  blend_weight: 1.0
+  blend_dims: null
+
 server: null           # e.g. eryk-pc:8080
 run: null              # <entity>/<project>/<run_id> to serve; defaults to load=
 server_timeout: 120

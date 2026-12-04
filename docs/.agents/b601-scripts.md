@@ -207,6 +207,12 @@ server downloads that run's checkpoint and rebuilds the model from the config th
 run stored at train time. The same server therefore serves any embodiment, and
 switching to a different checkpoint is a client-side flag, not a restart.
 
+The same server also serves robots and teleoperators (session kinds `robot` and
+`teleop`, `envs/remote.py`): a client config `{type: remote, server: <host>:8080,
+robot: {...}}` (or `teleop: {...}`) has it build that device, so a Genesis sim on
+eryk-pc or the leader on zima is driven from another machine with no server-side
+config. One session per kind at a time. See `docs/.agents/digital-twin-teleop-plan.md`.
+
 On the GPU box, one command from a fresh checkout — the wrapper creates `.venv`
 if it's missing, installs the `serve` extra if the imports aren't there yet
 (wandb and a JPEG codec; no lerobot, no hardware dependencies), and starts the
@@ -246,12 +252,13 @@ difference is where `predict` happens.
   that `load=` must name a wandb run rather than a local `.pt` the server cannot
   fetch; point the server at a specific run with `eval.run=<entity>/<project>/<run_id>`
   if you want something other than what `load=` names.
-- **Replans block.** The arm holds its last commanded pose for the round trip
-  rather than executing actions predicted from a staler observation, so a chunk
-  boundary is a visible pause of one RTT. Budget for it: `execute_len` decides
-  how often it happens, and `profile_log=<path>` records the cost per tick. A
-  round trip slower than `execute_len / fps` means the policy never really runs
-  at `fps`, and the existing slow-tick warning will say so.
+- **Replans block by default.** With `eval.inference.mode: sync` the arm holds
+  its last commanded pose for the round trip, so a chunk boundary is a visible
+  pause of one RTT; `execute_len` decides how often, and `profile_log=<path>`
+  records the cost per tick. `eval.inference.mode=async` instead requests the
+  next chunk while the current one plays and drops the actions that went by
+  during the request (see `docs/.agents/lerobot-eval-knobs.md`, "Replanning").
+  Either way one request is in flight at a time.
 - **Only the conditioned frames cross the wire.** The server dictates which
   columns to buffer and at which offsets, so a sparse window like `-11, -5, 0`
   over a 12-frame history sends 3 frames per replan, not 12. Camera frames are
@@ -261,12 +268,20 @@ difference is where `predict` happens.
   feed the model identical tensors — the same `ChunkDriver`
   (`experiments/eval/chunking.py`) runs in both, which is what makes that
   guarantee testable rather than aspirational.
-- Models are cached per run for the life of the process, so reconnecting — or
-  restarting the client mid-session — costs a handshake, not another download.
-  The server takes one client at a time and survives a client's bad config: the
-  error goes back over the wire and the loaded model stays put.
-- This is deliberately **not** lerobot's async inference stack. There is no
-  lerobot import on the server side, no policy registry, and no shared queues —
-  just length-prefixed pickle (`utils/wire.py`) over one blocking TCP
-  connection. Pickle executes arbitrary code on load, so run it on a trusted
-  network and never expose the port beyond one.
+- Models are cached per (run, `model_overrides`) for the life of the process, so
+  reconnecting — or restarting the client mid-session — costs a handshake, not
+  another download. One session per kind at a time: a second client is refused as BUSY
+  instead of waiting, and a client's bad config costs it an error reply while
+  the loaded model stays put. `serve.sh --status <host>:<port>` asks a running
+  server what it is serving, even mid-session.
+- **The messages are LeRobot's, the model is ours.** The wire (`utils/wire.py`)
+  speaks `lerobot.transport.protocol`: typed, versioned envelopes (OPEN ->
+  ACCEPTED, OBSERVATION -> ACTION, CONTROL -> ACK, DESCRIBE -> DESCRIPTOR,
+  ERROR with a code) around a bounded MessagePack body, camera frames as JPEG
+  RGB records. The policy session lives in `experiments/eval/serving.py`; the
+  server and client session classes in `utils/wire.py` are generic. Decoding never executes code, unlike the pickle framing it
+  replaced. The server never wraps a model in a LeRobot policy class or
+  processor pipeline, so any GenericModel config serves. Each episode is a new
+  envelope generation, so a reply that outlives its episode is never applied.
+  The transport is TCP; `Link.query` has the shape of LeRobot's Zenoh
+  transport if that is ever needed.

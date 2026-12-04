@@ -21,6 +21,7 @@ import time
 import cv2
 
 from lerobot.cameras.configs import ColorMode
+from lerobot.utils.robot_utils import precise_sleep
 
 from .server import StreamPanel
 
@@ -90,7 +91,7 @@ class CameraPanel(StreamPanel):
                 missing = sorted(set(self.cameras) - set(self.frames))
                 logger.warning(f"Camera stream has no frames yet from: {', '.join(missing)}")
                 self._warned_empty = True
-            time.sleep(max(0.0, self.period - (time.perf_counter() - t0)))
+            precise_sleep(max(0.0, self.period - (time.perf_counter() - t0)))
 
     def latest_jpg(self) -> bytes | None:
         with self.lock:
@@ -112,7 +113,7 @@ class CameraPanel(StreamPanel):
                 handler.end_headers()
                 handler.wfile.write(jpg)
                 handler.wfile.write(b"\r\n")
-            time.sleep(self.period)
+            precise_sleep(self.period)
 
     def close(self):
         self.running = False

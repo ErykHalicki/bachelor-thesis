@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start the remote inference server (src/thesis/scripts/serve.py) on a GPU box.
+# Start the remote server (src/thesis/scripts/serve.py): policies on a GPU box, and robots or
+# teleoperators on whatever box has them.
 #
 # One command from a fresh checkout: creates .venv if it's missing, installs the
 # `serve` extra if the imports aren't there yet, then runs the server. Nothing
@@ -10,7 +11,8 @@
 #   ./src/thesis/scripts/serve.sh                      # 0.0.0.0:8080
 #   ./src/thesis/scripts/serve.sh --port 9000 --device cuda:1
 #
-# Any other flag is passed straight through to serve.py (--help lists them).
+# Any other flag is passed straight through to serve.py (--help lists them), e.g.
+#   ./src/thesis/scripts/serve.sh --status eryk-pc:8080   # what a running server serves
 #
 # --reinstall  Reinstall the `serve` extra before starting, for when deps have
 #              drifted (a changed pyproject, a half-finished install).
@@ -45,7 +47,7 @@ fi
 source .venv/bin/activate
 
 # checking imports rather than a marker file means a half-finished install is caught
-if [[ "$REINSTALL" -eq 1 ]] || ! python -c "import torch, wandb, cv2" > /dev/null 2>&1; then
+if [[ "$REINSTALL" -eq 1 ]] || ! python -c "import torch, wandb, msgpack, lerobot.transport.protocol" > /dev/null 2>&1; then
     echo "Installing the 'serve' extra..."
     "${INSTALL_CMD[@]}"
 fi

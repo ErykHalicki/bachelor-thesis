@@ -59,3 +59,37 @@ Where the twin session runs:
 - on the sim machine, with the sim local and the real arm remote
 
 Because both robots can be remote, the design supports either. Zima is the safer default because the real arm stays on the local loop.
+
+## Status (2026-12-04)
+
+Built: M0 (`tests/test_remote.py`), the M1 plumbing and the M2 twin. Not built yet: the `ChartPanel` overlay and the M3 report. The twin logs JSON lines, which the report can read.
+
+All remote execution shares one link, `utils/wire.py`, which speaks lerobot's transport envelopes with JPEG camera frames. One config-free server per box (`scripts/serve.py`) hosts sessions of three kinds. A client's OPEN names the kind and carries the config of what to build:
+- `policy` (`experiments/eval/serving.py`): remote inference. Client: `RemoteDriver`, through `eval.server`.
+- `robot` (`envs/remote.py` `RobotSession`): any lerobot robot. Client: robot type `remote`.
+- `teleop` (`envs/remote.py` `TeleopSession`): any lerobot teleoperator, polled on a thread so each sample is fresh. Client: teleoperator type `remote`, with the staleness hold and the latency summary.
+
+The server allows one session per kind at a time, and a dropped client closes its session (a real arm homes and disconnects). The twin is lerobot robot type `twin`. A `twin:` key on any robot config wraps that robot as the primary.
+
+Measured 2026-12-04 on the first version of the link (JSON frames, same request/reply shape), with the leader on zima read from the Mac over Tailscale: end-to-end latency had a mean of 7.4 ms, p95 11.4 ms and jitter (std) 2.8 ms. Re-measure on the envelope link.
+
+Before zima can run the server, its `~/thesis` needs the lerobot submodule bump, because its lerobot has no `lerobot.transport.protocol`.
+
+Run it:
+
+```bash
+# zima: the server (it builds the leader when a client opens a teleop session)
+python src/thesis/scripts/serve.py
+
+# M1, sim box: teleop Genesis with the remote leader; the latency summary prints on exit
+python main.py run=b601_teleop eval=b601_genesis \
+  eval.actor='{type: teleop, teleop: {type: remote, server: 100.66.100.89:8080,
+               teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}}'
+
+# M2, sim box: the server (it builds Genesis when the twin opens a robot session)
+python src/thesis/scripts/serve.py
+# M2, zima, with the user present: the real follower is primary and the sim is the shadow
+python main.py run=b601_teleop \
+  +eval.robot.twin='{shadow: {type: remote, server: <sim box>:8080, robot: {type: b601_genesis},
+                     state_only: true}, pacing: lockstep, log_path: outputs/twin/run.jsonl}'
+```

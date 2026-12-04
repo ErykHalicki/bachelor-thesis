@@ -4,12 +4,14 @@ one raw action vector per control tick out.
 `ChunkDriver` runs the model in-process, `RemoteDriver` on scripts/serve.py; the eval
 config's `server:` knob picks between them.
 
-Must stay free of any lerobot import: the inference server imports ChunkDriver without
-the hardware stack installed.
+Must stay free of lerobot's hardware stack: the inference server imports ChunkDriver on a
+GPU box with none of it installed. The wire's only lerobot import is the transport
+protocol (MessagePack, NumPy and PIL).
 """
 
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +22,7 @@ from ...datasets.lerobot import resolve_slice
 from ...utils.normalize import Normalizer
 from ...utils.smoothing import smooth_actions
 from ...utils.spec import action_entry, raw_index, spec_fields, split_index
-from ...utils.wire import connect, encode_jpeg, recv_msg, send_msg
+from ...utils.wire import MessageType, Session, rgb
 
 
 def _filter_kwargs(cfg):
@@ -70,6 +72,135 @@ def _warm_history(hold, acts, action_len, frame):
         acts.extend([np.asarray(row, dtype=np.float32)] * action_len)
 
 
+INFERENCE_DEFAULTS = {
+    "mode": "sync",
+    "merge": "aligned",
+    "refill_s": 0.0,
+    "blend_steps": 0,
+    "blend_weight": 1.0,
+    "blend_dims": None,
+}
+
+
+def inference_settings(cfg):
+    """eval `inference:` merged over its defaults (see AsyncChunks for the keys)."""
+    out = {**INFERENCE_DEFAULTS, **_plain((cfg or {}).get("inference"))}
+    unknown = sorted(set(out) - set(INFERENCE_DEFAULTS))
+    if unknown:
+        raise ValueError(f"unknown eval.inference keys {unknown}; known: {sorted(INFERENCE_DEFAULTS)}")
+    if out["mode"] not in ("sync", "async"):
+        raise ValueError(f"eval.inference.mode={out['mode']!r}: expected sync or async")
+    if out["merge"] not in ("aligned", "append"):
+        raise ValueError(f"eval.inference.merge={out['merge']!r}: expected aligned or append")
+    if not 0.0 <= float(out["blend_weight"]) <= 1.0:
+        raise ValueError("eval.inference.blend_weight must be in [0, 1]")
+    return out
+
+
+class AsyncChunks:
+    """Plans the next chunk on a worker thread while the current one plays, after
+    LeRobot's remote `ChunkRuntime` (lerobot/inference/execution.py), minus its policy and
+    RTC coupling.
+
+    Each tick, a request starts once the buffered playback falls to the refill threshold,
+    `max(refill_s, recent worst turnaround + one tick)`, so a reply normally lands before
+    the buffer runs dry. One request is in flight at a time. A chunk predicted from the
+    observation at tick `c` and arriving at tick `t` has its first `t - c` actions already
+    in the past:
+
+    - `merge: aligned` drops those and replaces the buffered future with the rest,
+      blending the first `blend_steps` overlapping slots as
+      `old + blend_weight * (new - old)` over `blend_dims` (all dims when null; leave a
+      gripper out). A reply with nothing left after the trim is discarded.
+    - `merge: append` keeps the whole chunk and queues it after the current one.
+
+    Progress is counted in control ticks, not wall time, so the two machines' clocks never
+    need to agree. When the buffer does run dry the tick blocks on the reply, which the
+    latency panel reports as `starve`.
+    """
+
+    WINDOW = 100
+
+    def __init__(self, settings, dt):
+        self.dt = float(dt)
+        self.merge = settings["merge"]
+        self.refill_s = float(settings["refill_s"])
+        self.blend_steps = int(settings["blend_steps"])
+        self.blend_weight = float(settings["blend_weight"])
+        dims = settings["blend_dims"]
+        self.blend_dims = None if dims is None else [int(d) for d in dims]
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chunk-planner")
+        self._future = None
+        self._generation = 0
+        self._first_turnaround = None
+        self._turnarounds = deque(maxlen=self.WINDOW)
+        self.stats = {"requests": 0, "trimmed": 0, "discarded": 0, "starved": 0}
+
+    def reset(self):
+        """A new episode: a reply still in flight belongs to the old one and is dropped."""
+        self._generation += 1
+
+    def threshold(self):
+        recent = max(self._turnarounds) if self._turnarounds else self._first_turnaround
+        return max(self.refill_s, (recent or 0.0) + self.dt)
+
+    def tick(self, driver):
+        self._collect(driver, block=False)
+        if self._future is None and len(driver._buffer) * self.dt <= self.threshold():
+            self._submit(driver)
+        started = time.perf_counter()
+        while not driver._buffer:
+            if self._future is None:
+                self._submit(driver)
+            self._collect(driver, block=True)
+        # an episode's first chunk is always waited for; only a dry buffer mid-episode starves
+        if driver._t and (waited := time.perf_counter() - started) > 1e-3:
+            self.stats["starved"] += 1
+            driver._latency = {**(driver._latency or {}), "starve": waited}
+
+    def _submit(self, driver):
+        window, actions, cursor = driver._window(), driver._executed(), driver._t
+        driver.steps_taken = cursor
+        self.stats["requests"] += 1
+        self._future = (self._pool.submit(driver.predict_window, window, actions),
+                        cursor, self._generation, time.perf_counter())
+
+    def _collect(self, driver, block):
+        if self._future is None or not (block or self._future[0].done()):
+            return
+        future, cursor, generation, submitted = self._future
+        self._future = None
+        chunk = [np.asarray(a, dtype=np.float32) for a in future.result()]
+        turnaround = time.perf_counter() - submitted
+        if self._first_turnaround is None:
+            self._first_turnaround = turnaround
+        else:
+            self._turnarounds.append(turnaround)
+        driver._latency = {**(driver._latency or {}), "turnaround": turnaround}
+        if generation != self._generation:
+            return
+        if self.merge == "append":
+            driver._buffer.extend(chunk)
+            return
+        trim = driver._t - cursor
+        self.stats["trimmed"] += min(trim, len(chunk))
+        future_actions = chunk[trim:]
+        if not future_actions:
+            self.stats["discarded"] += 1
+            return
+        old = list(driver._buffer)
+        for i in range(min(self.blend_steps, len(old), len(future_actions))):
+            dims = slice(None) if self.blend_dims is None else self.blend_dims
+            blended = future_actions[i].copy()
+            blended[dims] = old[i][dims] + self.blend_weight * (future_actions[i][dims] - old[i][dims])
+            future_actions[i] = blended
+        driver._buffer.clear()
+        driver._buffer.extend(future_actions)
+
+    def close(self):
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class BaseDriver:
     """Chunk bookkeeping shared by both implementations: keep a dense history of the
     observation columns the model reads, replan when the executed chunk runs out, and
@@ -88,13 +219,18 @@ class BaseDriver:
         """The observation columns the model reads (the environment contract)."""
         return set(self.columns)
 
-    def _configure(self, columns, offsets, execute_len, action_offsets=()):
+    def _configure(self, columns, offsets, execute_len, action_offsets=(), cfg=None):
+        """`cfg` is the eval config on the robot side, whose `inference:` may make
+        replanning asynchronous (AsyncChunks); without one, replanning blocks."""
         self.columns = list(columns)
         self.offsets = list(offsets)
         self.obs_len = 1 - self.offsets[0]
         self.execute_len = int(execute_len)
         self.action_offsets = list(action_offsets)
         self.action_len = -self.action_offsets[0] if self.action_offsets else 0
+        settings = inference_settings(cfg)
+        self._async = (AsyncChunks(settings, 1.0 / float(cfg.get("fps", 30)))
+                       if settings["mode"] == "async" else None)
         self.reset()
 
     def reset(self, hold_action=None):
@@ -109,6 +245,8 @@ class BaseDriver:
         self._hold = hold_action
         self._t = 0
         self.steps_taken = None
+        if getattr(self, "_async", None) is not None:
+            self._async.reset()
 
 
     def _record_latency(self, **spans) -> None:
@@ -125,18 +263,24 @@ class BaseDriver:
         """One dataset-keyed observation frame in, one raw action vector out."""
         self._hist.append({col: frame[col] for col in self.columns})
         _warm_history(self._hold, self._acts, self.action_len, frame)
-        if not self._buffer:
-            hist = list(self._hist)
-            hist = [hist[0]] * (self.obs_len - len(hist)) + hist
-            window = [hist[self.obs_len - 1 + o] for o in self.offsets]
+        if self._async is not None:
+            self._async.tick(self)
+        elif not self._buffer:
             self.steps_taken = self._t
-            self._buffer.extend(self.predict_window(window, self._executed()))
+            self._buffer.extend(self.predict_window(self._window(), self._executed()))
         action = self._buffer.popleft()
         self._t += 1
         if self.action_len:
             # recorded after the pop, so a replan at tick t sees actions from ticks < t
             self._acts.append(np.asarray(action, dtype=np.float32))
         return action
+
+    def _window(self):
+        """The buffered frames at the model's conditioning offsets, the oldest repeated
+        until the episode is long enough."""
+        hist = list(self._hist)
+        hist = [hist[0]] * (self.obs_len - len(hist)) + hist
+        return [hist[self.obs_len - 1 + o] for o in self.offsets]
 
     def _executed(self):
         """One already-commanded action per `action_offsets` entry, `None` where the
@@ -153,7 +297,8 @@ class BaseDriver:
         raise NotImplementedError
 
     def close(self):
-        pass
+        if getattr(self, "_async", None) is not None:
+            self._async.close()
 
 
 class ChunkDriver(BaseDriver):
@@ -282,7 +427,7 @@ class ChunkDriver(BaseDriver):
                 f"eval execute_len={execute_len} is outside the model's chunk of "
                 f"{chunk_len} steps."
             )
-        self._configure(self.field_to_col.values(), union, execute_len, action_offsets)
+        self._configure(self.field_to_col.values(), union, execute_len, action_offsets, cfg)
 
     @property
     def requires(self):
@@ -533,14 +678,17 @@ class BatchDriver:
 
 
 class RemoteDriver(BaseDriver):
-    """Inference on scripts/serve.py over one blocking TCP connection.
+    """Inference in a `policy` session on scripts/serve.py (utils/wire.py `Session`).
 
-    The server owns the model and every field/column decision: this side names the run to
-    serve, describes the columns its robot produces, and is told back which of them to
-    buffer and at what offsets.
+    The server owns the model and every field/column decision: this side opens a session
+    naming the run to serve and describing the columns its robot produces, and is told
+    back which of them to buffer and at what offsets.
 
-    Blocking by design: the arm holds its last commanded pose for the round trip rather
-    than executing actions predicted from a staler observation.
+    With `inference.mode: sync` the arm holds its last commanded pose for the round trip;
+    with `async` the next chunk is requested while the current one plays (AsyncChunks).
+    Either way one request is in flight at a time. Each episode is a new envelope
+    generation, so a reply that outlives its episode can never be mistaken for a current
+    one.
     """
 
     @staticmethod
@@ -562,55 +710,65 @@ class RemoteDriver(BaseDriver):
     def __init__(self, cfg, obs_features, run):
         self.address = str(cfg.get("server"))
         self.quality = int(cfg.get("jpeg_quality", 95))
+        self.timeout = float(cfg.get("server_timeout", 120))
         if not run:
             raise ValueError(
                 "remote eval needs the wandb run to serve: pass load=<run_id> "
                 "(or set eval.run=<entity>/<project>/<run_id> directly)."
             )
-        self.sock = connect(self.address, timeout=float(cfg.get("server_timeout", 120)))
-        ack = self._request({
-            "type": "init",
+        self.generation = 0
+        body = {
             "run": run,
-            "obs_features": obs_features,
+            "obs_features": _plain(obs_features),
             "image_size": list(cfg.image_size) if cfg.get("image_size") else None,
             "columns": dict(cfg.get("columns") or {}),
             "slices": {k: list(v) if not isinstance(v, str) else v
                        for k, v in dict(cfg.get("slices") or {}).items()},
-            "action_filter": dict(cfg.get("action_filter") or {}),
+            "action_filter": _plain(cfg.get("action_filter")),
             "execute_len": cfg.get("execute_len"),
             "task": cfg.get("task"),
-            "goal_images": {str(f): encode_jpeg(load_goal_image(p), self.quality)
+            "goal_images": {str(f): rgb(load_goal_image(p), self.quality)
                             for f, p in dict(cfg.get("goal_images") or {}).items()},
             "goal_state": list(cfg.goal_state) if cfg.get("goal_state") is not None else None,
             "act": _plain(cfg.get("actor") or {}).get("act"),
             "model_overrides": self._model_overrides(cfg),
-        })
+        }
+        try:
+            self.session = Session(self.address, "policy", body, timeout=self.timeout)
+        except Exception as err:
+            raise RuntimeError(f"inference server {self.address}: {err}") from err
+        ack = self.session.info
         self.checkpoint_step = ack.get("step")
         self.visual = {
             c for c in ack["columns"] if obs_features[c]["dtype"] in ("video", "image")
         }
         self._configure(ack["columns"], ack["offsets"], ack["execute_len"],
-                        ack.get("action_offsets") or ())
+                        ack.get("action_offsets") or (), cfg)
 
-    def _request(self, msg):
-        send_msg(self.sock, msg)
-        reply = recv_msg(self.sock)
-        if "error" in reply:
-            raise RuntimeError(f"inference server {self.address}: {reply['error']}")
-        return reply
+    def reset(self, hold_action=None):
+        self.generation = getattr(self, "generation", -1) + 1
+        super().reset(hold_action)
+
+    def _request(self, kind, expected, body):
+        self.session.generation = self.generation
+        try:
+            return self.session.request(kind, expected, body, self.timeout)
+        except Exception as err:
+            raise RuntimeError(f"inference server {self.address}: {err}") from err
 
     def predict_window(self, window, actions=()):
         started = time.perf_counter()
         frames = [
-            {col: encode_jpeg(v, self.quality) if col in self.visual else v
+            {col: rgb(v, self.quality) if col in self.visual else np.asarray(v)
              for col, v in frame.items()}
             for frame in window
         ]
         encoded = time.perf_counter()
-        reply = self._request(
-            {"type": "predict", "frames": frames, "actions": list(actions),
-             "t": getattr(self, "steps_taken", None)}
-        )
+        reply = self._request(MessageType.OBSERVATION, MessageType.ACTION, {
+            "frames": frames,
+            "actions": [None if a is None else np.asarray(a, dtype=np.float32) for a in actions],
+            "t": self.steps_taken,
+        })
         # both durations are measured on their own machine's clock, so subtracting
         # them needs no clock agreement between the two
         round_trip = time.perf_counter() - encoded
@@ -620,7 +778,8 @@ class RemoteDriver(BaseDriver):
             compute=compute,
             network=max(0.0, round_trip - compute),
         )
-        return reply["actions"]
+        return list(reply["actions"])
 
     def close(self):
-        self.sock.close()
+        super().close()
+        self.session.close()

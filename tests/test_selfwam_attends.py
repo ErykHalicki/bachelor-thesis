@@ -226,7 +226,7 @@ def test_short_clean_window_fails_loudly_not_with_shape_error():
 
 
 def test_serve_model_overrides_merge_and_scope():
-    from thesis.scripts.serve import merge_model_overrides
+    from thesis.experiments.eval.serving import merge_model_overrides
 
     stored = OmegaConf.create({"algorithm": {"name": "x", "num_flow_steps": 4},
                                "dataset": {"root": "/d"}})
