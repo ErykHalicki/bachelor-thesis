@@ -10,7 +10,7 @@ if not torch.cuda.is_available():
 
 
 def test_b601_picks_and_lifts_cube():
-    from thesis.sim.cube_scene import build, pick_and_lift
+    from thesis.envs.cube_scene import build, pick_and_lift
 
     scene, arm, cube, _ = build()
     assert pick_and_lift(scene, arm, cube)
@@ -24,8 +24,8 @@ def test_sim_robot_is_a_drop_in_for_eval():
     from lerobot.robots.utils import make_robot_from_config
     from omegaconf import OmegaConf
 
-    from thesis.experiments.eval.lerobot import _decode_robot_config
-    from thesis.sim.b601 import HOME, OPEN_DEG
+    from thesis.envs.robots import decode_robot_config as _decode_robot_config
+    from thesis.envs.b601 import HOME, OPEN_DEG
 
     config_dir = pathlib.Path(__file__).resolve().parents[1] / "configs"
     with initialize_config_dir(str(config_dir), version_base=None):
@@ -57,8 +57,8 @@ def test_sim_robot_is_a_drop_in_for_eval():
 
 def test_room_scene_rests_cube_on_table_top():
     """The room's table top is z=0, as the floor is in the cube scene."""
-    from thesis.sim.cube_scene import CUBE, place_cube
-    from thesis.sim.room_scene import build, grab
+    from thesis.envs.cube_scene import CUBE, place_cube
+    from thesis.envs.room_scene import build, grab
 
     scene, arm, cube, cams = build()
     place_cube(cube, 0.28, 0.03, 0.4)

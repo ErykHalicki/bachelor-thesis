@@ -1,0 +1,18 @@
+# @package _global_
+# Teleoperate the real B601 with the leader, recording nothing:
+#
+#   python main.py run=b601_teleop
+#   python main.py run=b601_teleop eval=b601_genesis eval.actor='{type: teleop, teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}'
+#
+# [n] re-homes both arms and carries on, [q] stops.
+defaults:
+  - override /eval: b601_record
+experiment:
+  tasks: [rollout]
+wandb:
+  mode: disabled
+eval:
+  repo_id: null
+  record_dataset: false
+  task_picker: false
+  episodes: 1000000

@@ -26,7 +26,10 @@ class EvalMixin:
 
         eval_cfg = self.root_cfg.eval
         model, step = None, None
-        if eval_cfg.get("server"):
+        actor = eval_cfg.get("actor") or {}
+        if actor.get("type", "model") != "model":
+            pass  # a scripted expert or a teleoperator acts: there is no model to build
+        elif eval_cfg.get("server"):
             # remote inference: the server holds the model, so this box builds nothing and
             # owes the server only the name of the run to serve
             self._name_remote_run(eval_cfg)
@@ -50,6 +53,11 @@ class EvalMixin:
         log_eval(result, step=step)
         # main.py reads these back for the post-hoc summary write-back (load= + eval-only)
         self.last_eval_result, self.last_eval_step = result, step
+
+    def rollout(self):
+        """The `validation` task under the name a session without a model reads better as:
+        recording demonstrations, or running a scripted expert."""
+        self.validation()
 
     def _name_remote_run(self, eval_cfg):
         """Fill in `eval.run` from `load=` when it wasn't set explicitly. A bare run id is

@@ -1,11 +1,23 @@
-"""Real-robot rollout eval (`backend: lerobot`), robot-agnostic.
+"""Rollouts on a LeRobot robot (`backend: lerobot`), real or simulated: deploying a model,
+running a scripted expert, or teleoperating, each episode optionally recorded as a
+LeRobotDataset.
 
-The embodiment is pure config: `robot:` is a lerobot `RobotConfig` in data form (the
-draccus `type` field picks the robot class, camera entries pick camera classes the same
-way; see configs/embodiment/). Observations and actions are mapped through the same
-lerobot feature helpers the record pipeline uses, so batch fields carry the exact
-dataset-column names training saw (`observation.state`, `observation.images.<cam>`,
-`action`) on any embodiment.
+The embodiment is pure config: `robot:` is a lerobot `RobotConfig` in data form, built by
+thesis.envs.robots (configs/embodiment/). Observations and actions are mapped through
+lerobot's feature helpers, so frames carry the dataset-column names training saw
+(`observation.state`, `observation.images.<cam>`, `action`) on any embodiment.
+
+What acts is `actor:` -- `{type: model}` (the default: the loaded checkpoint, in-process or
+on `server:`), `{type: scripted, name: ..., ...}` (thesis.envs.scripted) or `{type: teleop,
+...}` (thesis.envs.teleop). Every actor declares the keys it reads (`requires`), and the
+session refuses to start unless the robot provides them all (thesis.utils.spec): a scripted
+expert reading privileged simulator state cannot be pointed at the real arm. Privileged
+values reach the actor's frames only; nothing privileged is recorded.
+
+`success:` is `human` (tagged from the terminal after each episode), `env` (the
+simulator's own check, which only a simulator provides) or `none` (a demonstration session:
+every kept episode counts). A robot that resets its own scene (a simulator) is not waited on
+between episodes.
 
 Offline-first: main.py attaches the returned EvalResult afterwards, and the only wandb this
 module touches is the active run's id, parked in the rollout dir so `eval.resume` can
@@ -19,7 +31,7 @@ Every eval key, and the session controls: docs/.claude/lerobot-eval-knobs.md
 """
 
 import contextlib
-import importlib
+import itertools
 import json
 import time
 from pathlib import Path
@@ -29,68 +41,23 @@ from omegaconf import OmegaConf
 
 from ...utils.session import (
     CYAN,
+    GREEN,
     YELLOW,
     announce,
+    confirm,
+    confirm_phrase,
     flush_pending_stdin,
     install_graceful_sigint_handler,
     prompt,
     quiet_console_logging,
 )
+from thesis.envs.robots import make_robot, observation_features, privileged_frame, provides, sensor_features
+from thesis.utils.spec import check_requirements
+
 from .base import EvalResult
 from .chunking import RemoteDriver, make_driver
 
 SLOW_TICK_WARN_FRACTION = 0.30
-
-
-def _decode_robot_config(raw):
-    """dict -> lerobot RobotConfig.
-
-    A robot class registers with draccus at import time and lerobot keeps those imports
-    lazy, so the module named after `type` must be imported first -- sweeping the robots
-    package for types whose module is named differently (so101_follower in so_follower).
-    """
-    import draccus
-    from lerobot.robots.config import RobotConfig
-
-    from ...utils.cameras import build_cameras
-    from ...utils.ports import resolve_arm_port
-
-    def registered(kind):
-        try:
-            RobotConfig.get_choice_class(kind)
-            return True
-        except Exception:  # noqa: BLE001 - draccus raises plain KeyError subclasses
-            return False
-
-    raw = dict(raw)
-    cameras = build_cameras(raw.pop("cameras", None))
-    kind = raw["type"]
-    if "port" in raw:
-        raw["port"] = resolve_arm_port(kind, raw["port"])
-    # simulated robots (thesis.sim) register the same way as lerobot's own
-    for module in (f"lerobot.robots.{kind}", f"thesis.sim.{kind}"):
-        if not registered(kind):
-            try:
-                importlib.import_module(module)
-            except ModuleNotFoundError as err:
-                if err.name != module:
-                    raise
-    if not registered(kind):
-        import pkgutil
-
-        import lerobot.robots as robots_pkg
-        for mod in pkgutil.iter_modules(robots_pkg.__path__):
-            if not mod.ispkg:
-                continue
-            try:
-                importlib.import_module(f"lerobot.robots.{mod.name}")
-            except Exception:  # noqa: BLE001 - optional hardware deps may be absent
-                continue
-            if registered(kind):
-                break
-    cfg = draccus.decode(RobotConfig, raw)
-    cfg.cameras = cameras
-    return cfg
 
 
 SESSION_LOG = "eval_session.json"
@@ -190,10 +157,36 @@ class LeRobotEval:
         return driver
 
     def _make_robot(self):
-        from lerobot.robots.utils import make_robot_from_config
+        return make_robot(OmegaConf.to_container(self.cfg.robot, resolve=True))
 
-        raw = OmegaConf.to_container(self.cfg.robot, resolve=True)
-        return make_robot_from_config(_decode_robot_config(raw))
+    def _make_actor(self, model, robot, action_names):
+        """The actor `actor:` names, checked against what the robot provides."""
+        spec = OmegaConf.to_container(self.cfg.actor, resolve=True) if self.cfg.get("actor") else {}
+        kind = spec.pop("type", "model")
+        features = observation_features(robot)
+        if kind == "model":
+            actor = self._make_driver(model, features)
+        elif kind == "scripted":
+            from thesis.envs.scripted import make_scripted
+
+            actor = make_scripted(spec.pop("name"), features, action_names, float(self.cfg.get("fps", 30)), **spec)
+        elif kind == "teleop":
+            from thesis.envs.teleop import TeleopActor
+
+            actor = TeleopActor(spec, action_names)
+        else:
+            raise ValueError(f"unknown eval.actor type {kind!r}: model, scripted or teleop")
+        env = f"robot '{getattr(robot, 'name', type(robot).__name__)}'"
+        check_requirements(actor.requires, provides(robot), actor=f"the {kind} actor", env=env)
+        if self._success_mode() == "env":
+            check_requirements({"privileged.task_success"}, provides(robot), actor="eval.success=env", env=env)
+        return actor
+
+    def _success_mode(self):
+        mode = str(self.cfg.get("success") or "human")
+        if mode not in ("human", "env", "none"):
+            raise ValueError(f"eval.success={mode!r}: human, env or none")
+        return mode
 
     def run(self, model):
         robot = self._make_robot()
@@ -244,16 +237,32 @@ class LeRobotEval:
         stream = start_stream(panels, port=int(self.cfg.get("stream_port", 8090)))
         if stream is not None:
             announce(f"Watch the rollout: {stream.url}", CYAN)
+        self._actor = None
         try:
-            return self._rollout(model, robot, observations, latency)
+            result = self._rollout(model, robot, observations, latency)
         finally:
             # before disconnect(): read_latest() raises once the cameras are gone
             if stream is not None:
                 stream.close()
+            # disconnect() drops torque and clears any latched motor fault; an impatient
+            # repeat Ctrl-C interrupting it is how such a fault gets left stuck
+            import signal
+
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
-                robot.disconnect()
-            except Exception as err:  # noqa: BLE001 - never mask what ended the rollout
-                announce(f"robot did not disconnect cleanly: {err}", YELLOW)
+                if self._actor is not None:
+                    try:
+                        self._actor.close()
+                    except Exception as err:  # noqa: BLE001 - never mask what ended the rollout
+                        announce(f"actor did not close cleanly: {err}", YELLOW)
+                try:
+                    robot.disconnect()
+                except Exception as err:  # noqa: BLE001 - never mask what ended the rollout
+                    announce(f"robot did not disconnect cleanly: {err}", YELLOW)
+            finally:
+                signal.signal(signal.SIGINT, previous)
+        self.offer_push()
+        return result
 
     def _pause_listener(self, listener):
         """TerminalKeyListener holds stdin in no-echo cbreak mode; pause it around
@@ -338,19 +347,168 @@ class LeRobotEval:
         return np.array([state[at[n]] if n in at else 0.0 for n in action_names],
                         dtype=np.float32)
 
+    def _writer_kwargs(self, robot):
+        from lerobot.configs.video import RGBEncoderConfig
+
+        cfg = self.cfg
+        vcodec = cfg.get("record_vcodec")
+        writer_threads = cfg.get("record_image_writer_threads")
+        if writer_threads is None:
+            writer_threads = len(getattr(getattr(robot, "config", None), "cameras", None) or {})
+        return dict(
+            image_writer_threads=int(writer_threads),
+            image_writer_processes=int(cfg.get("record_image_writer_processes") or 0),
+            encoder_threads=cfg.get("record_encoder_threads"),
+            streaming_encoding=bool(cfg.get("record_streaming_encoding", True)),
+            rgb_encoder=RGBEncoderConfig(vcodec=vcodec) if vcodec else None,
+            image_suffix=f".{cfg.get('record_image_format', 'jpg')}",
+            jpeg_quality=int(cfg.get("record_jpeg_quality", 90)),
+        )
+
+    def _open_recorder(self, robot, actor, features, fps):
+        """(recorder, root) for this session, (None, None) when nothing is recorded.
+
+        With `repo_id` the dataset is a named one that grows over many sessions: kept under
+        the lerobot home (or `record_root`), resumed in place, checked against the robot
+        settings it was recorded under, and offered to the Hub at the end. Without, each
+        session writes its own rollout folder, which `resume` can continue.
+        """
+        import os
+
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        cfg = self.cfg
+        resume_from = cfg.get("resume")
+        if not cfg.get("record_dataset", True):
+            if resume_from:
+                raise ValueError(
+                    "eval.resume needs eval.record_dataset=true: an interrupted session is "
+                    "resumed from the rollout dataset it left on disk."
+                )
+            return None, None
+        # errors-only for the SVT codecs, whose per-encode config banner goes out over
+        # their own fprintf and so escapes quiet_console_logging
+        os.environ.setdefault("SVT_LOG", "1")
+        # resuming reaches the Hub client, which re-enables progress bars unless this is set
+        os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
+        try:
+            # save_episode's parquet write runs a datasets.Map with a progress bar
+            import datasets
+
+            datasets.disable_progress_bars()
+        except Exception:  # noqa: BLE001 - cosmetic only
+            pass
+        writer = self._writer_kwargs(robot)
+        repo_id = cfg.get("repo_id")
+        if repo_id:
+            from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+            from lerobot.utils.constants import HF_LEROBOT_HOME
+
+            from thesis.datasets.recording import archive_dataset_root, control_differences, recording_settings
+
+            root = Path(cfg.get("record_root") or HF_LEROBOT_HOME / repo_id)
+
+            def create():
+                return LeRobotDataset.create(repo_id, int(round(fps)), root=root, robot_type=robot.name,
+                                             features=features, use_videos=True, **writer)
+
+            if not root.exists():
+                recorder = create()
+            else:
+                # an incomplete folder fails metadata loading the same way a corrupt one does
+                try:
+                    LeRobotDatasetMetadata(repo_id, root=root)
+                except Exception as err:  # noqa: BLE001
+                    print(f"\nFound an existing folder at {root}, but couldn't read its metadata: {err}")
+                    print("That folder is either an incomplete leftover or a real dataset whose metadata "
+                          "is temporarily unreadable, and the two look identical from here.")
+                    if not confirm("Move it aside and start a fresh recording?"):
+                        raise SystemExit("Leaving the existing folder in place.") from err
+                    archive_dataset_root(root)
+                    recorder = create()
+                else:
+                    recorder = LeRobotDataset.resume(repo_id, root=str(root), **writer)
+            settings = recording_settings(robot, getattr(actor, "teleop", None))
+            differences = control_differences(recorder.meta.robot_config, settings)
+            if differences:
+                announce(
+                    f"This dataset's episodes were recorded with different {', '.join(differences)}. "
+                    "Appending mixes control regimes: the same action produces a different state "
+                    "under each, which no policy trained on the mix can tell apart.", YELLOW,
+                )
+                if not confirm("Append anyway?"):
+                    raise SystemExit("Not appending. Start a separate dataset, or restore the settings.")
+            elif recorder.meta.robot_config is None:
+                recorder.meta.robot_config = settings
+            announce(f"Recording {repo_id} at {root} ({recorder.num_episodes} episodes so far)", CYAN)
+            return recorder, root
+        if resume_from:
+            root = Path(resume_from)
+            if not (root / "meta").is_dir():
+                raise ValueError(f"eval.resume={root} holds no rollout dataset to resume.")
+            recorder = LeRobotDataset.resume("local/eval_rollouts", root=root, **writer)
+        else:
+            root = Path(cfg.get("record_root") or Path("outputs/rollouts") / time.strftime("%Y%m%d_%H%M%S"))
+            recorder = LeRobotDataset.create("local/eval_rollouts", fps=int(round(fps)), features=features,
+                                             root=root, **writer)
+        announce(f"Recording rollouts to {root}", CYAN)
+        return recorder, root
+
+    def offer_push(self):
+        """After a named recording session: compare with the Hub copy and push if approved.
+        A push that only adds episodes takes a plain yes; anything that could destroy
+        episodes existing only on the Hub takes the typed confirmation."""
+        pending, self._pending_push = getattr(self, "_pending_push", None), None
+        if pending is None:
+            return
+        recorder, repo_id, recorded = pending
+        if str(self.cfg.get("push_to_hub", "ask")) == "never" or recorder.num_episodes == 0:
+            return
+        from thesis.datasets.hub import compare_with_hub, describe_hub_comparison
+
+        comparison = compare_with_hub(recorder, repo_id)
+        print()
+        for line in describe_hub_comparison(comparison, repo_id, recorded):
+            print(line)
+        if comparison.safe_to_push:
+            approved = confirm("Upload to the Hub now?")
+        else:
+            approved = confirm_phrase("Uploading anyway can destroy data that exists only on the Hub.", "overwrite")
+        if approved:
+            recorder.push_to_hub(private=bool(self.cfg.get("private", False)))
+        else:
+            print(f"Skipping upload. The local dataset is untouched at {recorder.root}.")
+
     def _rollout(self, model, robot, observations=None, latency=None):
         from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
         from lerobot.utils.keyboard_input import init_keyboard_listener
         from lerobot.utils.robot_utils import precise_sleep
 
         cfg = self.cfg
-        obs_features = hw_to_dataset_features(robot.observation_features, "observation")
-        action_names = hw_to_dataset_features(robot.action_features, "action")["action"]["names"]
-        driver = self._make_driver(model, obs_features)
+        obs_features = sensor_features(robot)
+        action_features = hw_to_dataset_features(robot.action_features, "action")
+        action_names = action_features["action"]["names"]
+        actor = self._make_actor(model, robot, action_names)
+        if hasattr(actor, "connect"):
+            actor.connect()
+        self._actor = actor
+        success_mode = self._success_mode()
+        self_resetting = "privileged.reset_scene" in provides(robot)
+        operator_resets = getattr(actor, "drives_resets", False) and not self_resetting
+        visual = getattr(actor, "visual", None)
+        if visual is None:
+            visual = {k for k, f in obs_features.items() if f["dtype"] in ("video", "image")}
 
         fps = float(cfg.get("fps", 30))
+        control_fps = float(cfg.get("control_fps") or fps)
+        every = round(control_fps / fps)
+        if every < 1 or abs(every * fps - control_fps) > 1e-6:
+            raise ValueError(f"eval.control_fps={control_fps:g} must be a whole multiple of fps={fps:g}")
+        if every > 1 and not getattr(actor, "drives_resets", False):
+            raise ValueError("eval.control_fps above fps is for teleoperation: a policy acts once per recorded frame")
         episodes = int(cfg.get("episodes", 10))
-        max_steps = int(cfg.get("max_episode_steps", 600))
+        max_steps = cfg.get("max_episode_steps", 600)
+        max_steps = None if max_steps is None else int(max_steps)
         play_sounds = not cfg.get("quiet", False)
         can_home = bool(cfg.get("home_between_episodes", True)) and hasattr(robot, "go_home")
         profile = open(cfg.profile_log, "w") if cfg.get("profile_log") else None
@@ -359,121 +517,102 @@ class LeRobotEval:
             observations.track_features(obs_features, action_names)
         metric_stride = max(1, round(fps / float(cfg.get("stream_metrics_fps", 10))))
 
-        # rollouts are recorded as a real LeRobotDataset; the writer's per-episode
-        # h264 becomes the wandb video and nothing buffers in RAM
-        recorder, record_root = None, None
-        record_dataset = bool(cfg.get("record_dataset", True))
-        resume_from = cfg.get("resume")
-        if resume_from and not record_dataset:
-            raise ValueError(
-                "eval.resume needs eval.record_dataset=true: an interrupted session is "
-                "resumed from the rollout dataset it left on disk."
-            )
-        if record_dataset:
-            import os
-
-            from lerobot.configs.video import RGBEncoderConfig
-            from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-            # errors-only for the SVT codecs, whose per-encode config banner goes out over
-            # their own fprintf and so escapes quiet_console_logging
-            os.environ.setdefault("SVT_LOG", "1")
-            try:
-                # save_episode's parquet write runs a datasets.Map with a progress bar
-                import datasets
-
-                datasets.disable_progress_bars()
-            except Exception:  # noqa: BLE001 - cosmetic only
-                pass
-            if resume_from:
-                record_root = Path(resume_from)
-                if not (record_root / "meta").is_dir():
-                    raise ValueError(
-                        f"eval.resume={record_root} holds no rollout dataset to resume."
-                    )
-            else:
-                record_root = Path(cfg.get("record_root") or
-                                   Path("outputs/rollouts") / time.strftime("%Y%m%d_%H%M%S"))
-            vcodec = cfg.get("record_vcodec")
-            writer_threads = cfg.get("record_image_writer_threads")
-            if writer_threads is None:
-                writer_threads = len(getattr(getattr(robot, "config", None), "cameras", None) or {})
-            writer_kwargs = dict(
-                image_writer_threads=int(writer_threads),
-                image_writer_processes=int(cfg.get("record_image_writer_processes") or 0),
-                encoder_threads=cfg.get("record_encoder_threads"),
-                streaming_encoding=bool(cfg.get("record_streaming_encoding", True)),
-                rgb_encoder=RGBEncoderConfig(vcodec=vcodec) if vcodec else None,
-                image_suffix=f".{cfg.get('record_image_format', 'jpg')}",
-                jpeg_quality=int(cfg.get("record_jpeg_quality", 90)),
-            )
-            if resume_from:
-                recorder = LeRobotDataset.resume(
-                    "local/eval_rollouts", root=record_root, **writer_kwargs
-                )
-            else:
-                features = {**obs_features,
-                            **hw_to_dataset_features(robot.action_features, "action")}
-                recorder = LeRobotDataset.create(
-                    "local/eval_rollouts", fps=int(round(fps)), features=features,
-                    root=record_root, **writer_kwargs,
-                )
-            announce(f"Recording rollouts to {record_root}", CYAN)
-        record_task = str(cfg.get("record_task") or "eval rollout")
+        # recorded as a real LeRobotDataset; the writer's per-episode h264 becomes the
+        # wandb video and nothing buffers in RAM. Privileged values are never recorded
+        recorder, record_root = self._open_recorder(robot, actor, {**obs_features, **action_features}, fps)
+        named = bool(cfg.get("repo_id")) and recorder is not None
+        task = str(cfg.get("record_task") or ("" if cfg.get("task_picker") else "eval rollout")) or None
+        tasks_seen = [task] if task else []
 
         quiet_console_logging()
         listener, events = init_keyboard_listener()
         install_graceful_sigint_handler(events)
 
         def home():
-            from ...scripts.b601.common import start_homing
+            from ...utils.homing import start_homing
             return start_homing(robot, play_sounds)
+
+        def ready():
+            """Wait for the actor to be ready for the next episode (a leader arm brought home)."""
+            if hasattr(actor, "wait_ready") and not actor.wait_ready(events, play_sounds):
+                events["stop_recording"] = True
+            events["exit_early"] = False
+
+        def tick(frame):
+            """One control tick: the actor's action sent to the robot; returns it."""
+            action = actor.step(frame)
+            robot.send_action({name: float(a) for name, a in zip(action_names, action, strict=True)})
+            return action
 
         from ...utils.wandb import active_run_id
 
         run_id = active_run_id()
-        rows = read_session_log(record_root).get("episodes", []) if resume_from else []
-        _save_session_log(record_root, rows, run_id)
+        log_root = None if named else record_root
+        rows = read_session_log(record_root).get("episodes", []) if cfg.get("resume") and not named else []
+        _save_session_log(log_root, rows, run_id)
         videos = {}
         if rows:
-            done = sum(r["success"] for r in rows)
+            done = sum(bool(r["success"]) for r in rows)
             announce(f"Resuming at episode {len(rows) + 1}/{episodes} "
                      f"({done}/{len(rows)} successful so far)", CYAN)
         if model is not None:
             model.eval()
+        ep = recorder.num_episodes if named else len(rows)
+        recorded = 0
+        if named and ep >= episodes:
+            announce(f"{cfg.repo_id} already has {ep} of {episodes} episodes, so there is nothing to "
+                     "record. Raise eval.episodes to collect more.", YELLOW)
+            events["stop_recording"] = True
         try:
-            if can_home:
+            if can_home and not events["stop_recording"]:
                 # the first episode starts from the zero pose too, not wherever the arm powered up
                 home()()
-            ep, first = len(rows), True
+                ready()
+            first = True
             while ep < episodes and not events["stop_recording"]:
-                self._ask(listener, robot,
-                          f"[episode {ep + 1}/{episodes}] reset the scene, then press ENTER ",
-                          drop_torque=True)
+                if cfg.get("task_picker") and not (cfg.get("repeat_task") and task):
+                    from ...utils.session import pick_task
+
+                    resume_listener = self._pause_listener(listener)
+                    flush_pending_stdin()
+                    torque = robot.is_connected and hasattr(robot, "disable_torque")
+                    if torque:
+                        robot.disable_torque()
+                    task = pick_task(tasks_seen, task)
+                    if torque:
+                        robot.enable_torque()
+                    resume_listener()
+                    if task not in tasks_seen:
+                        tasks_seen.append(task)
+                if not (self_resetting or operator_resets):
+                    self._ask(listener, robot,
+                              f"[episode {ep + 1}/{episodes}] reset the scene, then press ENTER ",
+                              drop_torque=True)
                 announce(
-                    f"Episode {ep + 1}/{episodes}", CYAN,
+                    f"Episode {ep + 1}/{episodes}" + (f": {task}" if task and named else ""), CYAN,
                     speak=f"Episode {ep + 1}", play_sounds=play_sounds, bell=True,
                 )
                 if first:
                     announce("  [n / right] end episode   [r / left] discard & redo"
                              "   [q / esc] stop", CYAN)
                     first = False
-                driver.reset(lambda frame: self._hold_action(frame, action_names, obs_features))
+                actor.reset(lambda frame: self._hold_action(frame, action_names, obs_features))
                 events["exit_early"] = False
-                steps, slow, t_start = 0, 0, time.perf_counter()
-                fault = None
-                for steps in range(1, max_steps + 1):
-                    if events["exit_early"] or events["rerecord_episode"] or events["stop_recording"]:
+                steps, slow, ticks, t_start = 0, 0, 0, time.perf_counter()
+                fault, frame = None, None
+                while not (events["exit_early"] or events["rerecord_episode"] or events["stop_recording"]):
+                    if getattr(actor, "done", False):
                         break
-                    t0 = time.perf_counter()
+                    records = ticks % every == 0
+                    if records and max_steps is not None and steps >= max_steps:
+                        break
+                    t0 = t_obs = time.perf_counter()
                     try:
-                        frame = build_dataset_frame(obs_features, robot.get_observation(), "observation")
-                        t_obs = time.perf_counter()
-                        action = driver.step(frame)
+                        if records:
+                            frame = build_dataset_frame(obs_features, robot.get_observation(), "observation")
+                            t_obs = time.perf_counter()
+                        action = tick(frame | privileged_frame(robot, actor.requires))
                         t_pred = time.perf_counter()
-                        robot.send_action(
-                            {name: float(a) for name, a in zip(action_names, action, strict=True)}
-                        )
                     except Exception as err:  # noqa: BLE001 - only a dropped robot is ours
                         # Anything raised while the robot is still up is a real failure
                         # (a driver/server error, a bad action); what this catches is the
@@ -482,14 +621,16 @@ class LeRobotEval:
                             raise
                         fault = err
                         break
-                    if recorder is not None:
-                        recorder.add_frame({**frame,
-                                            "action": np.asarray(action, dtype=np.float32),
-                                            "task": record_task})
-                    if observations is not None and steps % metric_stride == 0:
-                        observations.push_step(frame, action)
-                    if latency is not None:
-                        spans = driver.take_latency()
+                    ticks += 1
+                    if records:
+                        steps += 1
+                        if recorder is not None:
+                            recorder.add_frame({**frame, "action": np.asarray(action, dtype=np.float32),
+                                                "task": task or "eval rollout"})
+                        if observations is not None and steps % metric_stride == 0:
+                            observations.push_step(frame, action)
+                    if latency is not None and hasattr(actor, "take_latency"):
+                        spans = actor.take_latency()
                         if spans:
                             latency.push({f"replan.ms/{k}": v * 1e3 for k, v in spans.items()})
                     elapsed = time.perf_counter() - t0
@@ -498,8 +639,8 @@ class LeRobotEval:
                             f"step={steps} obs={t_obs - t0:.4f} "
                             f"predict={t_pred - t_obs:.4f} tick={elapsed:.4f}\n"
                         )
-                    slow += elapsed > 1 / fps
-                    precise_sleep(max(0.0, 1 / fps - elapsed))
+                    slow += elapsed > 1 / control_fps
+                    precise_sleep(max(0.0, 1 / control_fps - elapsed))
                 events["exit_early"] = False
                 if fault is not None:
                     # The arm stopped being commanded part-way through, so the episode is
@@ -517,22 +658,37 @@ class LeRobotEval:
                                 if robot.is_connected:
                                     raise
                                 announce(f"homing after the fault failed: {err}", YELLOW)
+                            ready()
                         continue
                     events["stop_recording"] = True
                     break
-                if steps and slow / steps > SLOW_TICK_WARN_FRACTION:
+                if ticks and slow / ticks > SLOW_TICK_WARN_FRACTION:
                     announce(
-                        f"Control rate: {slow}/{steps} ticks ran slower than fps={fps:g}; "
-                        f"the policy saw a slower world than training did.", YELLOW,
+                        f"Control rate: {slow}/{ticks} ticks ran slower than {control_fps:g} Hz; "
+                        f"the actor saw a slower world than the recording's.", YELLOW,
                     )
 
+                # judged before homing: a simulator puts its scene back on the next observation
+                succeeded = robot.task_success() if success_mode == "env" else None
+                if (operator_resets and recorder is not None and not events["stop_recording"]
+                        and (ep + 1 < episodes or events["rerecord_episode"])):
+                    # the operator puts the scene back with the arm itself; nothing is recorded
+                    announce("Reset the scene, then press [n / right] when it is ready.", YELLOW,
+                             speak="Reset the scene", play_sounds=play_sounds)
+                    while not (events["exit_early"] or events["stop_recording"]):
+                        t0 = time.perf_counter()
+                        tick(None)
+                        precise_sleep(max(0.0, 1 / control_fps - (time.perf_counter() - t0)))
+                    events["exit_early"] = False
                 finish_homing = home() if can_home and not events["stop_recording"] else None
                 discard = events["rerecord_episode"]
                 events["rerecord_episode"] = False
-                if not discard:
+                tag = ""
+                if not discard and success_mode == "human":
                     tag = self._ask(listener, robot,
                                     "success? [y/N] (r = discard & redo, q = tag failure and stop): ")
                     discard = tag == "r"
+                    succeeded = tag == "y"
                 if discard:
                     announce("Discarding episode.", YELLOW, speak="Discarding",
                              play_sounds=play_sounds)
@@ -541,14 +697,23 @@ class LeRobotEval:
                 else:
                     rows.append({
                         "episode": ep,
-                        "success": tag == "y",
+                        "success": succeeded,
                         "steps": steps,
                         "seconds": round(time.perf_counter() - t_start, 1),
                     })
                     if recorder is not None and recorder.has_pending_frames():
-                        # encoding runs now, while the operator resets the scene
+                        # encoding runs now, while the arm homes and the operator resets the scene
                         recorder.save_episode()
-                    _save_session_log(record_root, rows, run_id)
+                        recorded += 1
+                    _save_session_log(log_root, rows, run_id)
+                    if named:
+                        from thesis.datasets.recording import recorded_duration
+
+                        announce(f"Saved episode {recorder.num_episodes}/{episodes} (task: \"{task}\") -- "
+                                 f"{recorded_duration(recorder)} recorded", GREEN)
+                    elif success_mode != "human":
+                        announce(f"  episode {ep + 1}: "
+                                 + ("success" if succeeded else "failure" if succeeded is not None else "kept"), CYAN)
                     if tag == "q":
                         events["stop_recording"] = True
                     ep += 1
@@ -560,28 +725,40 @@ class LeRobotEval:
                             raise
                         if not self._recover_robot(robot, err, play_sounds):
                             events["stop_recording"] = True
+                    if ep < episodes and not events["stop_recording"]:
+                        ready()
         finally:
-            driver.close()
+            finalized = False
             if recorder is not None:
                 try:
                     if recorder.has_pending_frames():
                         recorder.clear_episode_buffer()
                     recorder.finalize()
+                    finalized = True
                 except Exception as err:  # noqa: BLE001 - never lose the eval over the recording
-                    announce(f"rollout dataset finalize failed: {err}", YELLOW)
+                    announce(f"dataset finalize failed: {err}", YELLOW)
             if listener is not None:
                 listener.stop()
             if profile is not None:
                 profile.close()
+            if named:
+                if finalized:
+                    self._pending_push = (recorder, str(cfg.repo_id), recorded)
+                else:
+                    print(f"\nSkipping upload: the local dataset at {record_root} did not finalize "
+                          "cleanly, so what is on disk may be incomplete. Check it before pushing.")
 
         if recorder is not None and rows:
-            announce(f"Rollout dataset: {record_root} ({len(rows)} episodes)", CYAN)
-            for col in sorted(driver.visual):
-                out = _concat_episode_videos(record_root, col)
-                if out is not None:
-                    videos[col.rsplit(".", 1)[-1]] = str(out)
+            announce(f"Dataset: {record_root} ({len(rows)} episodes this session)", CYAN)
+            if not named:
+                for col in sorted(visual):
+                    out = _concat_episode_videos(record_root, col)
+                    if out is not None:
+                        videos[col.rsplit(".", 1)[-1]] = str(out)
+        if tasks_seen and named:
+            print("Tasks recorded:\n" + "\n".join(f"  - {t}" for t in tasks_seen))
 
-        succ = [r["success"] for r in rows]
+        succ = [r["success"] for r in rows if r["success"] is not None]
         metrics = {
             "success_rate": 100.0 * sum(succ) / max(1, len(succ)),
             "episodes": len(rows),

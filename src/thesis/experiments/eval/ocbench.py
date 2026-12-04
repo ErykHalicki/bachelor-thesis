@@ -23,52 +23,14 @@ import numpy as np
 
 from .base import EvalResult
 from .chunking import BatchDriver, RemoteDriver, make_driver
+from thesis.envs.ocbench_env import IMAGE_PREFIX, INFO_COLUMNS, STATE_COLUMN, make_ocbench, observation_to_frames
 
-STATE_COLUMN = "observation.state"
-IMAGE_PREFIX = "observation.images"
-# simulator state columns, read off the env's info dict like the collector records them
-INFO_COLUMNS = ("qpos", "qvel")
 DEFAULT_CAMERAS = ("front", "side", "wrist")
 
 
 def episode_seed(seed, episode):
     """The uint32 reset seed of one episode, independent of which wave or world runs it."""
     return np.random.SeedSequence([int(seed), int(episode)]).generate_state(1, dtype=np.uint32)[0]
-
-
-def observation_to_frames(observation, cameras, info=None, pixels=None):
-    """A batched env observation -> one dataset-keyed frame per world.
-
-    A state env yields `(N, obs_dim)` floats; a visual env `(N, cameras, H, W, 3)` uint8,
-    each camera served as its own column the way the dataset backend serves them. `info`
-    adds the `qpos`/`qvel` columns, and `pixels` -- frames rendered from a state env --
-    the camera columns.
-    """
-    observation = np.asarray(observation)
-    if observation.dtype != np.uint8:
-        frames = [{STATE_COLUMN: row.astype(np.float32)} for row in observation]
-    else:
-        if observation.ndim == 4:
-            observation = observation[:, None]
-        frames = [
-            {f"{IMAGE_PREFIX}.{name}": np.ascontiguousarray(world[i])
-             for i, name in enumerate(cameras)}
-            for world in observation
-        ]
-    for col in INFO_COLUMNS:
-        if info is not None and col in info:
-            for frame, row in zip(frames, np.asarray(info[col])):
-                frame[col] = row.astype(np.float32)
-    if pixels is not None:
-        for frame, world in zip(frames, pixels):
-            frame.update({f"{IMAGE_PREFIX}.{name}": world[i] for i, name in enumerate(cameras)})
-    return frames
-
-
-def _make_env(env_name, num_envs, **kwargs):
-    import ocbench
-
-    return ocbench.make(env_name, nworld=num_envs, **kwargs)
 
 
 class _SerialBatch:
@@ -108,7 +70,7 @@ class OCBenchEval:
     cfg_scale, image_size, columns, server, ...).
     """
 
-    def __init__(self, cfg, make_env=_make_env):
+    def __init__(self, cfg, make_env=make_ocbench):
         self.cfg = cfg
         self.checkpoint_step = None
         self.sampling = {}

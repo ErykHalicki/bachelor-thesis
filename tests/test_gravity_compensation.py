@@ -140,7 +140,7 @@ def final_gains(follower: FakeFollower) -> tuple[dict, dict]:
 
 def test_the_follower_compensates_with_its_own_trim_unless_overridden(session):
     """Unset knobs must not shadow the follower's own defaults, or the arm would
-    behave differently here than it does under record.py."""
+    behave differently here than it does while recording."""
     from lerobot.robots.rebot_b601_follower import RebotB601FollowerRobotConfig
 
     stock = RebotB601FollowerRobotConfig(port="/dev/null", id="x")

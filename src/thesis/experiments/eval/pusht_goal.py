@@ -24,27 +24,13 @@ Knobs:
   plan           merged over the model's own `plan:` section
 """
 
-import sys
 import time
-from pathlib import Path
 
 import numpy as np
 
+from thesis.envs.pusht_swm import make_pusht
+
 from .base import EvalResult
-
-ENV_ID = "swm/PushT-v1"
-REFERENCE = Path(__file__).resolve().parents[4] / "external" / "h-jepa"
-
-
-def make_pusht(resolution):
-    import gymnasium as gym
-
-    if str(REFERENCE) not in sys.path:
-        sys.path.insert(0, str(REFERENCE))
-    import stable_worldmodel.envs  # noqa: F401  (registers swm/PushT-v1)
-
-    return gym.make(ENV_ID, resolution=int(resolution)).unwrapped
-
 
 def to_hwc_uint8(frame):
     """A LeRobot (C, H, W) frame -> (H, W, 3) uint8. Inline parquet image columns come back

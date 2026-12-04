@@ -11,7 +11,7 @@ weightless and can be pushed anywhere. Raise kp (or use `hold=true`) to have it
 spring back to wherever it was let go.
 
 Everything hardware-side goes through lerobot's RebotB601Follower, the same
-driver record.py teleoperates: its follower process keeps commanding the motors
+driver the rollout session teleoperates: its follower process keeps commanding the motors
 at a fixed rate whatever this loop does, so a stall here holds the arm rather
 than dropping it, and homing / Ctrl-C handling / disconnect are the shared
 helpers in b601/common.py rather than a second implementation.
@@ -22,7 +22,7 @@ at the URDF zero pose -- the pose lerobot-calibrate homes to. Check with
 torques don't match the direction the arm actually wants to fall, the zeros are
 wrong and nothing below will behave.
 
-Controls (same keyboard backend as record.py -- arrow keys, or the letters over
+Controls (same keyboard backend as the rollout session -- arrow keys, or the letters over
 a laggy SSH link, where escape sequences get split):
   Up / Right / l  -> lock: hold the angles the arm is at right now
   Down / Left / f -> unlock: float again
@@ -144,7 +144,7 @@ def read_arm_state(
 def make_key_listener(events: dict):
     """Start the shared keyboard listener wired to this script's controls.
 
-    Arrow keys and letter equivalents both, for the same reason record.py takes
+    Arrow keys and letter equivalents both, for the same reason the rollout session takes
     n/r/q: over a laggy SSH or VNC link an arrow's escape sequence can arrive
     split or be swallowed by the terminal, while a single byte cannot."""
 

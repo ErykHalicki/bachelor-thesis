@@ -27,9 +27,10 @@ from thesis.algorithms.gcsearch.baselines import METHODS
 from thesis.algorithms.gcsearch.build import build, load_checkpoint
 from thesis.algorithms.gcsearch.goals import demo_tasks, make_tasks
 from thesis.algorithms.gcsearch.planners import build_planner
-from thesis.algorithms.gcsearch.pretrain import load_pretraining_buffer
 from thesis.algorithms.gcsearch.rollout import to_env
-from thesis.sim.binding import EnvBinding
+from thesis.experiments.gcsearch.pretrain import load_pretraining_buffer
+from thesis.experiments.gcsearch.common import eval_env
+from thesis.envs.binding import EnvBinding
 
 
 @torch.no_grad()
@@ -105,7 +106,8 @@ def main():
     a = p.parse_args()
     cfg = yaml.safe_load((Path(a.ckpt).parent / "config.yaml").read_text())
     dev, ev = "cuda", cfg.get("eval", {})
-    env, encoder, learner = build(cfg, ev.get("tasks", 200), dev, seed=ev.get("seed", 42))
+    env = eval_env(cfg, dev)
+    encoder, learner = build(cfg, env, dev, seed=ev.get("seed", 42))
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
     if "learner" in ck:
         load_checkpoint(a.ckpt, learner)

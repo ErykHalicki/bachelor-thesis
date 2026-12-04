@@ -1,0 +1,34 @@
+# Recording demonstrations on the real B601 by teleoperating it with the reBot Arm 102
+# leader: the same rollout session a policy is deployed in, with a person as the actor.
+# Selected by run=b601_record; a dataset recorded across many sessions gets its own run
+# config extending that one (repo_id, rig, task), so its settings never drift.
+#
+# Between episodes the operator resets the scene with the arm (nothing recorded, [n] ends
+# it), the follower ramps home and waits for the leader to be brought home too. At the end
+# the dataset is compared with its Hub copy and pushed on approval.
+defaults:
+  - b601
+  - /embodiment@robot: b601_zed_and_wrist   # the rig: its cameras become the dataset's keys
+  - _self_
+actor:
+  type: teleop
+  teleop: {type: rebot_102_leader, port: auto, id: b601_leader}
+  home_tolerance_deg: 10.0
+success: none
+repo_id: ???               # <hf_username>/<dataset_name>
+episodes: 50               # how many the DATASET ends up with, not how many this session records
+max_episode_steps: null    # an episode runs until [n]
+control_fps: 60            # the leader is followed at 60 Hz, frames recorded at fps
+task_picker: true          # choose the task before every episode
+repeat_task: false         # with record_task set: keep it without asking
+record_task: null
+push_to_hub: ask           # never: keep it local
+private: false
+stream_fps: 10
+stream_height: 240
+stream_metrics_window: 150
+stream_latency: false
+robot:
+  # below ~1.5 s the ease's peak speed is felt as a jolt; elbow_flex would swing into frame
+  home_duration_s: 1.25
+  home_joint_durations_s: {elbow_flex: 2.0}

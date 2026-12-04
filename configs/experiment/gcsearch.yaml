@@ -1,0 +1,4 @@
+# gcsearch and its baselines (thesis.experiments.gcsearch). Its tasks are its stages, run in
+# order: collect_expert, pretrain, practice, offline_baseline, online_baseline. The training
+# knobs live in the `gcsearch:` section (configs/gcsearch/), not here.
+tasks: [pretrain, practice]

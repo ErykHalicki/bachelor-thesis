@@ -18,8 +18,7 @@ its target to make its own holding torque, which is 8° at this arm's elbow and
 13–19 cm at the end effector — a standing tracking error under teleoperation,
 and a pose-dependent gap between a recorded action and the state it produced.
 
-This script only takes the *position gains* away on top of that. Same shape as
-`record.sh`: the wrapper resolves ports (shared `common.sh`) and hands off to a
+This script only takes the *position gains* away on top of that. The wrapper resolves ports (shared `common.sh`) and hands off to a
 Hydra app, and homing / Ctrl-C handling / disconnect are the shared helpers in
 `b601/common.py` rather than a second implementation.
 
@@ -49,7 +48,7 @@ fix those (`--recalibrate`) before going further.
 ./src/thesis/scripts/b601/gravity_compensation.sh '++joints=[shoulder_lift]'
 ```
 
-Controls, via the same keyboard backend as `record.py`:
+Controls, via the same keyboard backend as the rollout session:
 
 | Key | Effect |
 |---|---|
@@ -73,8 +72,8 @@ Controls, via the same keyboard backend as `record.py`:
 - The trim knobs (`gain`, `scale`, `payload_kg`, `payload_com`, `max_torque`)
   are the follower's own `gravity_*` config fields — set them there to affect
   every session, or pass them here to override for one run. Left unset they
-  defer to the follower, so the arm behaves the same as it does under
-  `record.py`.
+  defer to the follower, so the arm behaves the same as it does while
+  recording.
 - The model is a rigid-body ideal and knows nothing about joint friction or
   cable drag, so a rig may need trimming; it ships untrimmed. The live readout
   prints applied torque against measured, which is what tells you which joint
@@ -114,134 +113,84 @@ thermal protection homes the arm and disconnects it).
 - The estimates need `temp_debug` on the follower, which this script sets. Under
   `gravity_compensation.sh` they cost `debug_temp=true`, and are off otherwise.
 
-## b601/teleop.sh
+## Teleoperating and recording (`main.py`)
 
-Teleoperates the reBot B601-DM follower arm with the reBot Arm 102 leader via
-lerobot's `lerobot-teleoperate` CLI. Requires the `b601` extra
-(`uv pip install -e ".[b601]"`), which pulls in `motorbridge` and
-`lerobot[hardware]`.
-
-```
-./src/thesis/scripts/b601/teleop.sh
-```
-
-- On first run (or whenever the saved USB ports no longer exist), it prompts
-  you to plug in both arms, then runs `lerobot-find-port` once per arm,
-  walking you through the unplug/replug prompt and parsing the detected port
-  from its output.
-- Detected ports are saved to `src/thesis/scripts/b601/.env` (gitignored,
-  per-machine) so subsequent runs skip detection and go straight to
-  teleoperation.
-- Override without touching the saved file:
-  ```
-  FOLLOWER_PORT=/dev/cu.usbmodemXXXX LEADER_PORT=/dev/cu.usbserial-XXXX ./src/thesis/scripts/b601/teleop.sh
-  ```
-- Delete `src/thesis/scripts/b601/.env` to force re-detection (e.g. after
-  swapping a cable/adapter).
-- `CONTROL_MODE` selects the follower's arm control mode (`mit`, the
-  lerobot default, or `pos_vel`), e.g.:
-  ```
-  CONTROL_MODE=pos_vel ./src/thesis/scripts/b601/teleop.sh
-  ```
-
-## b601/record.sh
-
-Records a LeRobot dataset via the same teleoperation setup, with cameras
-attached and the ability to pick a new task after each episode. Shares port
-detection/control-mode reset with `teleop.sh` (see `b601/common.sh`).
-
-The arm settings the episodes were recorded under land in the dataset's
-`meta/info.json`, under `robot_config`, reachable as
-`LeRobotDatasetMetadata.robot_config`. `robot_type` says which arm; this says
-how it was driven — control mode, gains, gravity compensation, smoothing, joint
-limits — which is what decides the state a given action actually produces. Two
-datasets off the same arm are only interchangeable if these match.
-
-Resuming a dataset compares the stored settings against the current ones and
-asks before appending if any of them moved, since mixing control regimes in one
-dataset teaches a policy that the same action has two different outcomes.
-Settings that vary harmlessly between sessions (ports, log paths, camera
-wiring) are not compared. Datasets recorded before this existed have no stored
-config and append without a prompt.
-
-Episode boundaries differ from `lerobot-record`'s: episodes and scene resets are
-untimed and end on a keypress (right/`n` finish, left/`r` re-record, esc/`q`
-stop), rather than being cut off by a countdown. Between episodes the follower
-ramps back to its calibration zero pose while the previous episode encodes, and
-the next episode does not start until the leader has been brought back to that
-pose too — otherwise the first `send_action` snaps the arm across the workspace
-to wherever the leader was left. Set `home_between_episodes=false` to skip that,
-or `episode_time_s` / `reset_time_s` to put the clocks back.
-
-`record.py` is a Hydra app (config: `src/thesis/scripts/b601/configs/`); pick a
-dataset's config file with `--config-name`, or override fields directly with
-`key=value`:
+There is no recording script. Teleoperation is one more actor in the rollout session
+(`experiments/eval/lerobot.py`) a policy is deployed in: `eval.actor.type` is `model`,
+`scripted` or `teleop`, and everything else -- the rig, homing between episodes, the
+keyboard, recovering a dropped arm, the dataset writer, the live stream -- is shared.
 
 ```
-./src/thesis/scripts/b601/record.sh --config-name=<dataset>
-./src/thesis/scripts/b601/record.sh repo_id=<hf_username>/<dataset_name> num_episodes=10
+python main.py run=b601_teleop                                       # drive the arm, record nothing
+python main.py run=b601_record eval.repo_id=<hf_username>/<dataset>  # record
+python main.py run=b601_record eval.repo_id=... eval.record_dataset=false   # rehearse
 ```
+
+A dataset recorded over many sessions gets its own run config, a copy of
+`configs/run/b601_record.yaml` with its `repo_id`, task and rig, so nothing about it can
+drift between sessions. The rig is an embodiment config (`override /embodiment@eval.robot:
+b601_zed_only`); its camera keys become the dataset's observation keys, so a different rig
+is a different dataset.
+
+### What a session does
+
+- **Ports** resolve themselves: the follower's from its USB id, the leader's (a CH340
+  with no distinguishing id) from `$THESIS_B601_LEADER_PORT`, then the cache
+  `scripts/b601/.env` that `common.sh` writes, then the only `/dev/ttyUSB*`.
+- **Episodes** are untimed (`max_episode_steps: null`) and end on a key: right/`n` finish,
+  left/`r` discard and redo, esc/`q` stop.
+- **Between episodes** the operator resets the scene with the arm itself, nothing
+  recorded, and presses `n`. The follower then ramps to its zero pose while the episode
+  encodes, and the next one waits until the leader has been brought home too, or the first
+  command would snap the follower across the workspace to meet it.
+- **Control rate.** The leader is followed at `control_fps` (60) and frames are recorded at
+  `fps` (30), every second tick. Only a teleoperator may run faster than it records; a
+  policy acts once per recorded frame.
+- **Tasks.** `task_picker: true` asks before each episode: a number picks an earlier task,
+  ENTER keeps the current one, anything else is a new one. `record_task` plus
+  `repeat_task: true` fixes it without asking.
+- **`episodes` is the dataset's target**, not this session's: a dataset with 30 episodes
+  and `episodes: 50` records 20 more, and one already at 50 says there is nothing to do.
+- **Resuming.** An existing dataset at the root (`$HF_LEROBOT_HOME/<repo_id>` unless
+  `record_root` says otherwise) is appended to. A folder whose metadata won't load is moved
+  aside, never deleted, after asking.
+- **Settings.** The arm settings the episodes were recorded under go into
+  `meta/info.json` as `robot_config` (`LeRobotDatasetMetadata.robot_config`): control mode,
+  gains, gravity compensation, smoothing, joint limits, which decide what state an action
+  produces. Resuming under different values asks first, since a dataset mixing control
+  regimes teaches a policy that one action has two outcomes. Ports, log paths and camera
+  wiring are not compared.
+- **The Hub.** At the end the local dataset is compared with the Hub copy. A push that only
+  adds episodes takes a plain yes; one that could destroy episodes existing only on the Hub
+  takes typing `overwrite`. `push_to_hub: never` keeps it local.
+
+### Actors and what an environment provides
+
+An environment provides a set of keys (`observation.state`, `observation.images.<cam>`,
+`observation.depth.<cam>`) and, in simulation only, `privileged.*` state and capabilities
+(`privileged.cube_pose`, `privileged.reset_scene`, `privileged.task_success`). An actor
+requires a set; the session refuses to start when one is missing, before anything moves.
+So `run=b601_genesis_demos`, whose scripted expert reads the cube pose from the simulator,
+runs unattended in Genesis and is refused on the real arm; a policy trained on depth is
+refused by a rig without a depth camera. Privileged values reach the actor only and are
+never recorded, so a sim dataset has exactly the real rig's keys.
 
 ### Cameras
 
-A dataset config's `cameras` block is the yaml form of lerobot's
-`--robot.cameras='{...}'`. It defaults to empty (state-only recording); no
-camera arrangement is baked into the script.
+The `cameras` block of an embodiment config is the yaml form of lerobot's
+`--robot.cameras='{...}'`. Each key is the observation key it becomes, `type` is any
+registered lerobot camera backend (`opencv`, `zed`, `intelrealsense`, ...) and the rest
+are that backend's own fields. `serial_number` (zed) and `index_or_path` (opencv) may be
+`auto`: the ZED is found through its SDK and its video nodes are kept out of the webcam
+search. Pin them once more than one camera of a kind is attached.
 
-```yaml
-cameras:
-  zed_left:  {type: zed, side: left, serial_number: auto, width: 672, height: 376, fps: 30}
-  wrist_cam: {type: opencv, index_or_path: auto, width: 640, height: 360, fps: 30, fourcc: MJPG}
-```
+A camera added or dropped for one session (`'~eval.robot.cameras.wrist_cam'`) changes the
+dataset's keys, so do that for a rehearsal only.
 
-Each key is the observation key it becomes in the dataset, so name it for what
-the camera sees. `type` is any registered lerobot camera backend (`opencv`,
-`zed`, `intelrealsense`, `zmq`, ...) and the remaining fields are that
-backend's own, so anything lerobot supports works without code changes.
+### Without the session
 
-An arrangement used by more than one dataset belongs in its own file under
-`b601/configs/cameras/`, selected by name in a dataset config's defaults so the
-rig is described once:
-
-```yaml
-defaults:
-  - record_schema
-  - cameras: zed_c270
-  - _self_
-```
-
-Each file describes one camera, and a rig with several is just their defaults
-list — every setting still has exactly one home:
-
-- `zed` — ZED-Mini left + right eyes.
-- `c270` — a C270 on the wrist mount.
-- `zed_c270` — `defaults: [zed, c270]`, nothing of its own.
-
-A config can do both: an inline `cameras:` block merges on top of the selected
-file, so one dataset can override a field, add a camera, or drop one
-(`wrist_cam: null`) without copying the shared rig.
-
-Devices can be pinned or auto-detected: `serial_number` (zed) and
-`index_or_path` (opencv) may be `auto`, or omitted entirely. The ZED is then
-looked up through its own SDK and its video nodes are kept out of the webcam
-search, since a ZED also enumerates as a plain UVC device; several `auto`
-webcams resolve to different nodes. Pin them once more than one camera of a
-kind is attached, so which is which can't change between boots.
-
-Overrides from the command line (`++` because these keys aren't in the base
-config, quoted because of the braces):
-
-```
-./src/thesis/scripts/b601/record.sh --config-name=<dataset> \
-    '++cameras.overhead={type: opencv, index_or_path: /dev/video4, fps: 30}'  # add one
-./src/thesis/scripts/b601/record.sh --config-name=<dataset> '~cameras.wrist_cam'   # drop one
-./src/thesis/scripts/b601/record.sh --config-name=<dataset> cameras.zed_left.width=1280
-```
-
-Adding, dropping, or renaming a camera changes the dataset's observation keys,
-so treat the block as part of the dataset's identity rather than a run-time
-knob — `~cameras.wrist_cam` is fine for a test, but a real dataset should have
-its own config file.
+`scripts/b601/set_control_mode.py --port <follower> --mode mit` forces and stores the
+motors' control modes if an earlier run left them in another one.
 
 ## serve.sh
 

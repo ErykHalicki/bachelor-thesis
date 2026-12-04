@@ -1,4 +1,4 @@
-# The B601 in Genesis (src/thesis/sim/b601_genesis.py), standing in for the real follower:
+# The B601 in Genesis (src/thesis/envs/b601_genesis.py), standing in for the real follower:
 # same motor keys, same control rate. Pair it with a world from configs/sim_scene/ in the
 # eval config (`/sim_scene@robot.scene: <name>`); cameras on the arm go in the file that
 # extends this one, cameras on the world in the scene.

@@ -1,6 +1,6 @@
 # Interior HDRIs
 
-More rooms for `src/thesis/sim/room_scene.py` (`--hdri MR_INT-004`, or `build(hdri=...)`; any unique
+More rooms for `src/thesis/envs/room_scene.py` (`--hdri MR_INT-004`, or `build(hdri=...)`; any unique
 start of a file name under `assets/` works). Equirectangular Radiance `.hdr`, downsampled with OpenCV's
 area filter from ~7k originals to 4096x2048, the same size as the Poly Haven room; mean radiance is unchanged.
 

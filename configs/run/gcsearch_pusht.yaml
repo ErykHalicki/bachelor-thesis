@@ -1,0 +1,10 @@
+# @package _global_
+# State Push-T: pretraining on the self-play dataset, then serial practice (configs/gcsearch/pusht.yaml).
+#
+#   python main.py run=gcsearch_pusht [experiment.tasks=[practice]] [seed=1] [gcsearch.practice.budget=40]
+defaults:
+  - override /experiment: gcsearch
+  - override /gcsearch: pusht
+seed: 0
+wandb:
+  project: thesis-gcsearch

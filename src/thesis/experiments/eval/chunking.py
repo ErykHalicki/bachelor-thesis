@@ -120,6 +120,11 @@ class BaseDriver:
     what it commanded and replaying that as a second window.
     """
 
+    @property
+    def requires(self):
+        """The observation columns the model reads (the environment contract)."""
+        return set(self.columns)
+
     def _configure(self, columns, offsets, execute_len, action_offsets=()):
         self.columns = list(columns)
         self.offsets = list(offsets)

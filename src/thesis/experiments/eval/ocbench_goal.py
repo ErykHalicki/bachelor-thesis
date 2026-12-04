@@ -33,21 +33,12 @@ import time
 
 import numpy as np
 
-from .ocbench import OCBenchEval, episode_seed, observation_to_frames
+from thesis.envs.ocbench_env import observation_to_frames, set_world_states
+
+from .ocbench import OCBenchEval, episode_seed
 
 CUBE_XYZ = slice(14, 17)
 ARM_JOINTS = slice(0, 6)
-
-
-def set_world_states(env, qpos, qvel):
-    """Overwrite every world's state and recompute its kinematics, then return the fresh
-    (observation, info) a reset would have."""
-    raw = env.unwrapped
-    wp = raw._wp
-    raw._wp.copy(raw._data.qpos, wp.array(np.ascontiguousarray(qpos, dtype=np.float32), dtype=wp.float32))
-    raw._wp.copy(raw._data.qvel, wp.array(np.ascontiguousarray(qvel, dtype=np.float32), dtype=wp.float32))
-    raw._mjw.forward(raw._model, raw._data)
-    return raw._finish_reset()
 
 
 _TASK_CACHE = {}

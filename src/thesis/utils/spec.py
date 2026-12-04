@@ -133,3 +133,26 @@ def action_entry(modality_spec):
     if not found:
         return None
     return found[0], modality_spec[found[0]].get("from", found[0])
+
+
+# The environment contract: an environment `provides` a set of keys, whatever acts in it (a
+# learned policy, a scripted expert, a teleoperator, a training algorithm, an evaluator)
+# `requires` one, and nothing runs unless the first covers the second. Keys are the dataset
+# column names a sensor fills (`observation.state`, `observation.images.<camera>`,
+# `observation.depth.<camera>`), or `privileged.<name>` for what only a simulator knows or can
+# do: object poses, its full state, putting the world into a chosen state, judging success.
+# A real robot provides no privileged key, so nothing that needs one can be pointed at it.
+PRIVILEGED = "privileged."
+
+
+def check_requirements(requires, provides, actor="the policy", env="this environment"):
+    """Raise unless every key `actor` requires is one `env` provides."""
+    missing = sorted(set(requires) - set(provides))
+    if not missing:
+        return
+    privileged = [k for k in missing if k.startswith(PRIVILEGED)]
+    lines = [f"{actor} needs {missing}, which {env} does not provide."]
+    if privileged:
+        lines.append(f"{privileged} is privileged simulator state: only a simulator can supply it, never a real robot.")
+    lines.append(f"{env} provides: {sorted(provides)}")
+    raise ValueError("\n".join(lines))

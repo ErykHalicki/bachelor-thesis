@@ -2,9 +2,9 @@
 # uniformly random cube placements, pretrained on OCBench's released scripted episodes
 # (downloaded on first use). More cubes: env.env_name=block-lite-quadruple-task1-v0.
 #
-#   python -m thesis.algorithms.gcsearch.pretrain configs/gcsearch/ocbench_state.yaml
-#   python -m thesis.algorithms.gcsearch.practice configs/gcsearch/ocbench_state.yaml
-seed: 0
+#   python main.py run=gcsearch_ocbench_state
+#
+# Every key below sits under `gcsearch.` on the command line (gcsearch.practice.budget=40).
 
 env:
   name: ocbench
@@ -85,8 +85,3 @@ eval:
   budget: 40
   seed: 42
   planners: [search, q_rerank, policy]
-
-wandb:
-  enabled: true
-  project: thesis-gcsearch
-  name: ocbench_state

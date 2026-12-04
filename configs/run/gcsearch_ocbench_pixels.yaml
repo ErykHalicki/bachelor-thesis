@@ -1,0 +1,10 @@
+# @package _global_
+# OCBench block from camera frames (configs/gcsearch/ocbench_pixels.yaml).
+#
+#   python main.py run=gcsearch_ocbench_pixels gcsearch.pretrain.path=<shards>
+defaults:
+  - override /experiment: gcsearch
+  - override /gcsearch: ocbench_pixels
+seed: 0
+wandb:
+  project: thesis-gcsearch

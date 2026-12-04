@@ -28,8 +28,8 @@ top of `hjepa/world_model.py` and checked at build.
 
 ## Goal-conditioned search (`gcsearch/`)
 
-`gcsearch/` runs outside the Hydra registry, from its own YAML configs
-(`python -m thesis.algorithms.gcsearch.<entry> configs/gcsearch/<file>.yaml key=value ...`),
-because it drives simulators directly: a goal value, policy, Q and world model with
+`gcsearch/` runs through `main.py` as its own experiment (`run=gcsearch_*`; its stages are
+the experiment's tasks and its knobs the `gcsearch:` section, configs/gcsearch/), and
+drives whichever goal-reaching env it is handed: a goal value, policy, Q and world model with
 progressive-widening MCTS, serial practice on Push-T and OCBench from state or pixels, and
 the offline/online baselines it is compared against. See the README inside.

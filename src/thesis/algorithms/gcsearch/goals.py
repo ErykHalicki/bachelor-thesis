@@ -27,7 +27,7 @@ def observe_goals(env, encoder, snaps):
 def demo_tasks(cfg, env, encoder):
     """Start rows of the `pusht_npz` pretraining episodes and the rows `eval.demo_offset`
     decisions later in the same demonstration, budget `eval.demo_budget` decisions."""
-    from thesis.sim.states import Trajectories
+    from thesis.datasets.states import Trajectories
 
     ev, p = cfg.get("eval", {}), cfg["pretrain"]
     assert p["source"] == "pusht_npz", "demo tasks are drawn from pusht_npz pretraining data"

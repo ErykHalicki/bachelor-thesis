@@ -31,7 +31,7 @@ Every key an `eval/` config may set for a real-robot rollout
 ## Rollout recording
 
 Every kept episode is written to a LeRobotDataset under `record_root`; the per-camera mp4s
-are concatenated into the video wandb gets. Encoder keys mirror `src/thesis/scripts/b601/record.py` --
+are concatenated into the video wandb gets. Recording a dataset by teleoperation uses the same keys (`run=b601_record`) --
 lerobot's own libsvtav1 default costs far more CPU on the Pi.
 
 | key | meaning |
@@ -84,7 +84,7 @@ not one per sitting.
 
 ## Session controls
 
-Mirror `record.py` — the same keyboard backend, so arrow keys or `n`/`r`/`q` work over SSH,
+The same keyboard backend, so arrow keys or `n`/`r`/`q` work over SSH,
 and Ctrl-C routes to a graceful stop rather than unwinding mid-CAN-write.
 
 | key | effect |

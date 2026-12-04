@@ -1,5 +1,5 @@
 # camera keys are the dataset columns a policy reads back, so they must match the record
-# side's rig (scripts/b601/configs/cameras/zed_c270.yaml)
+# rig a dataset was recorded on (run=b601_record records with this same file)
 
 defaults:
   - b601_zed_only

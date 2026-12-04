@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-from thesis.experiments.eval.ocbench import OCBenchEval, episode_seed, observation_to_frames
+from thesis.envs.ocbench_env import observation_to_frames
+from thesis.experiments.eval.ocbench import OCBenchEval, episode_seed
 
 MAX_STEPS = 6
 PIXELS = dict(pixel_cameras=["front", "ur5e/wrist"], pixel_size=4, pixel_interval=2,

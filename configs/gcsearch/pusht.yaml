@@ -3,9 +3,10 @@
 # search node counts as a goal hit by its value (search.terminal: value), not by the
 # simulator's success check on the predicted state (search.terminal: oracle).
 #
-#   python -m thesis.algorithms.gcsearch.pretrain configs/gcsearch/pusht.yaml
-#   python -m thesis.algorithms.gcsearch.practice configs/gcsearch/pusht.yaml
-seed: 0
+#   python main.py run=gcsearch_pusht                                # pretrain, then practice
+#   python main.py run=gcsearch_pusht experiment.tasks=[practice]    # practice alone
+#
+# Every key below sits under `gcsearch.` on the command line (gcsearch.practice.budget=40).
 
 env:
   name: pusht
@@ -82,8 +83,3 @@ eval:
   budget: 25
   seed: 42
   planners: [search, q_rerank, policy]
-
-wandb:
-  enabled: true
-  project: thesis-gcsearch
-  name: pusht

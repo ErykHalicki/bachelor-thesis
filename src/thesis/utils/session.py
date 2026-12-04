@@ -123,3 +123,41 @@ def install_graceful_sigint_handler(events: dict) -> None:
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
     signal.signal(signal.SIGINT, handle_sigint)
+
+
+def pick_task(task_history: list[str], current_task: str | None) -> str:
+    while True:
+        print("\n" + "=" * 50)
+        print("TASK SELECTION")
+        if current_task:
+            print(f"  Current: {current_task}")
+        if task_history:
+            print("  Previous tasks:")
+            for i, t in enumerate(task_history):
+                print(f"    [{i + 1}] {t}")
+        print("  [Enter] Keep current task" if current_task else "  Type a new task description")
+        if task_history:
+            print("  [number] Select a previous task")
+        print("  [text] Type a new task")
+        print("=" * 50)
+
+        choice = prompt("Task> ").strip()
+
+        if not choice:
+            if current_task:
+                return current_task
+            print("No task set. Please type a task description.")
+            continue
+
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if 0 <= idx < len(task_history):
+                return task_history[idx]
+            print(f"Invalid number. Choose 1-{len(task_history)}.")
+            continue
+
+        if len(choice) < 5:
+            print("Task too short, please enter a real description.")
+            continue
+
+        return choice

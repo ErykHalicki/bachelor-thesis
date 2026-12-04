@@ -1,7 +1,7 @@
 """Offline episodes for pretraining: (obs dict with one row per stored observation, normalized
 env actions (n * stride, A), snapshots or None), read in the layout the env records online.
 
-    pusht_npz     states-only Push-T (`thesis.sim.states`): every env step, snapshot = the row
+    pusht_npz     states-only Push-T (`thesis.datasets.states`): every env step, snapshot = the row
     ocbench_npz   OCBench `.npz` shards (or their `-pixels.npy` sidecars). Dense state files give
                   every step; visual files store frames every `observation_interval` steps,
                   which must equal the env's obs_stride (one frame per chunk). A trailing
@@ -16,7 +16,7 @@ import torch
 
 
 def pusht_episodes(cfg, env, rng):
-    from thesis.sim.states import Trajectories
+    from thesis.datasets.states import Trajectories
 
     traj = Trajectories.load(cfg["path"])
     ids = np.arange(traj.num_episodes)

@@ -1,5 +1,5 @@
 """Camera device detection and config building shared by hardware scripts
-(src/thesis/scripts/b601/record.py, src/thesis/debug/hardware/*.py). Resolves
+(thesis.envs.robots, src/thesis/debug/hardware/*.py). Resolves
 which /dev/video* nodes belong to which physical camera and turns a plain
 `{name: {type: ..., ...}}` config into lerobot `CameraConfig` objects; does not
 open or connect anything.

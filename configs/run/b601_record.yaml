@@ -1,0 +1,19 @@
+# @package _global_
+# Teleoperated demonstrations on the real B601, recorded as a LeRobotDataset:
+#
+#   python main.py run=b601_record eval.repo_id=<hf_username>/<dataset_name>
+#   python main.py run=b601_record eval.repo_id=... eval.record_dataset=false   # rehearse, write nothing
+#
+# A dataset of its own: copy this file to run/record_<dataset>.yaml with its repo_id, task
+# and rig (`override /embodiment@eval.robot: b601_zed_only`, say). Changing the rig changes
+# the dataset's keys, so a new rig means a new dataset, not a resume.
+#
+# Ports resolve themselves (`port: auto`); the leader's comes from $THESIS_B601_LEADER_PORT
+# or the cache scripts/b601/common.sh writes. A follower left in the wrong control mode by
+# an earlier run: python -m thesis.scripts.b601.set_control_mode --port <follower> --mode mit
+defaults:
+  - override /eval: b601_record
+experiment:
+  tasks: [rollout]
+wandb:
+  mode: disabled

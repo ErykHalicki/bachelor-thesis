@@ -1,0 +1,10 @@
+# @package _global_
+# OCBench block from state (configs/gcsearch/ocbench_state.yaml).
+#
+#   python main.py run=gcsearch_ocbench_state
+defaults:
+  - override /experiment: gcsearch
+  - override /gcsearch: ocbench_state
+seed: 0
+wandb:
+  project: thesis-gcsearch

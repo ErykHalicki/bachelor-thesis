@@ -4,10 +4,10 @@ backends (`OpenCVCamera`, `ZedCamera`) rather than the hand-rolled
 cv2/py-zed-open-capture path in cameras.py.
 
 Device detection lives in thesis.utils.cameras (not here) so it stays a real,
-importable dependency for non-debug code (e.g. scripts/b601/record.py) -- this
+importable dependency for non-debug code (e.g. thesis.envs.robots) -- this
 file only owns the debug-preview-specific bit: actually connecting the cameras.
 Frames are merged for the hconcat preview by thesis.utils.stream.merge,
-shared with the preview record.py serves during a recording session.
+shared with the preview the rollout session serves.
 """
 
 from lerobot.cameras.configs import Cv2Backends

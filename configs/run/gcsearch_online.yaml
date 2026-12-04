@@ -1,0 +1,19 @@
+# @package _global_
+# An online goal-conditioned baseline in gcsearch's serial practice setting
+# (thesis.experiments.gcsearch.online lists the methods).
+#
+#   python main.py run=gcsearch_online gcsearch.online.method=sac seed=1
+defaults:
+  - override /experiment: gcsearch
+  - override /gcsearch: pusht_expert
+seed: 0
+wandb:
+  project: thesis-gcsearch-baselines
+name: online_${gcsearch.online.tag}_seed${seed}
+experiment:
+  tasks: [online_baseline]
+gcsearch:
+  online:
+    method: sac
+    tag: ${gcsearch.online.method}
+    out_dir: /mnt/hdd/gcsearch/online

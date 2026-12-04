@@ -41,8 +41,8 @@ from motorbridge_smart_servo import FashionStarServo
 
 
 def _env_port(var_name: str) -> str:
-    """Read a port from src/thesis/scripts/b601/.env (same file record.sh /
-    teleop.sh source), so this script tracks whatever port record.sh's last
+    """Read a port from src/thesis/scripts/b601/.env (written by common.sh
+    and read by the rollout session), so this script tracks whatever port the last
     auto-detection found instead of a hardcoded, machine-specific path."""
     env_path = Path(__file__).with_name(".env")
     if env_path.exists():
@@ -54,7 +54,7 @@ def _env_port(var_name: str) -> str:
     if not value:
         raise SystemExit(
             f"{var_name} not found in {env_path} or the environment. "
-            "Run record.sh or teleop.sh once to auto-detect and persist ports."
+            "Run gravity_compensation.sh dry_run=true once to auto-detect and persist ports."
         )
     return value
 

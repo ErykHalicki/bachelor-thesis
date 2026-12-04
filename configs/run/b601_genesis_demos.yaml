@@ -1,0 +1,25 @@
+# @package _global_
+# Scripted pick-and-place demonstrations in Genesis, recorded as a LeRobotDataset with the
+# real rig's keys. Unattended: the sim resets its own scene and judges success.
+#
+#   python main.py run=b601_genesis_demos eval.episodes=200 eval.record_root=/mnt/hdd/b601_genesis_demos
+#
+# The expert reads the cube's pose from the simulator (privileged state), so the same
+# actor pointed at the real arm (eval=b601_zed_and_wrist) is refused before anything moves.
+defaults:
+  - override /eval: b601_genesis
+experiment:
+  tasks: [rollout]
+wandb:
+  mode: disabled
+eval:
+  actor:
+    type: scripted
+    name: b601_pick_place
+  success: env
+  episodes: 50
+  max_episode_steps: 450   # 15 s at 30 fps; the expert lets go after ~10
+  record_task: put the red cube on the green square
+  stream_cameras: false
+  stream_metrics: false
+  stream_latency: false

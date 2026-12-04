@@ -2,7 +2,7 @@
 # Float the reBot B601-DM follower on its own gravity model so it can be pushed
 # around by hand. Wrapper around src/thesis/scripts/b601/gravity_compensation.py:
 # this handles USB port detection/persistence and control-mode reset (same as
-# teleop.sh / record.sh), then hands off to the Python script for the control
+# temperatures.sh), then hands off to the Python script for the control
 # loop.
 #
 # gravity_compensation.py is a Hydra app (config:
@@ -56,7 +56,7 @@ source "$REPO_ROOT/src/thesis/scripts/b601/common.sh"
 
 FOLLOWER_ID="${FOLLOWER_ID:-b601_follower}"
 
-# shared with teleop.sh/record.sh, so it resolves the leader too; only the
+# shared with temperatures.sh, so it resolves the leader too; only the
 # follower is used here
 resolve_ports
 

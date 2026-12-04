@@ -75,3 +75,31 @@ def resolve_arm_port(robot_type, port=None):
             "name the one to use with an explicit `port:`."
         )
     return matches[0]
+
+
+# where scripts/b601/common.sh caches the ports it detected
+PORT_CACHE = Path(__file__).resolve().parents[1] / "scripts" / "b601" / ".env"
+
+
+def resolve_leader_port(port=None, cache=PORT_CACHE):
+    """A leader arm's device path. Its USB bridge is a generic CH340 that cannot be told
+    from any other adapter by id, so `auto` takes, in order: $THESIS_B601_LEADER_PORT, the
+    port common.sh cached, or the one /dev/ttyUSB* device if there is exactly one."""
+    import os
+    import re
+
+    if port not in (None, AUTO):
+        return port
+    found = os.environ.get("THESIS_B601_LEADER_PORT")
+    if not found and Path(cache).exists():
+        match = re.search(r'THESIS_B601_LEADER_PORT="?([^"\n]+)"?', Path(cache).read_text())
+        found = match.group(1) if match else None
+    if found and Path(found).exists():
+        return found
+    usb = sorted(str(p) for p in Path("/dev").glob("ttyUSB*"))
+    if len(usb) == 1:
+        return usb[0]
+    raise ValueError(
+        f"cannot tell which serial device is the leader arm (candidates: {usb or 'none'}); "
+        "set its `port:` explicitly, or export THESIS_B601_LEADER_PORT."
+    )

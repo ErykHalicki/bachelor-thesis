@@ -3,9 +3,9 @@
 # practice is the value's claim, and the cube check is only logged and used for evaluation.
 # The pretraining shards must store a frame every `env.chunk` steps (observation_interval).
 #
-#   python -m thesis.algorithms.gcsearch.pretrain configs/gcsearch/ocbench_pixels.yaml pretrain.path=<shards>
-#   python -m thesis.algorithms.gcsearch.practice configs/gcsearch/ocbench_pixels.yaml
-seed: 0
+#   python main.py run=gcsearch_ocbench_pixels gcsearch.pretrain.path=<shards>
+#
+# Every key below sits under `gcsearch.` on the command line (gcsearch.practice.budget=40).
 
 env:
   name: ocbench
@@ -96,8 +96,3 @@ eval:
   budget: 40
   seed: 42
   planners: [search, q_rerank, policy]
-
-wandb:
-  enabled: true
-  project: thesis-gcsearch
-  name: ocbench_pixels

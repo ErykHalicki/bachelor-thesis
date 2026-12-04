@@ -2,7 +2,7 @@
 # Print the reBot B601-DM's motor temperatures and how long its thermal
 # protection reckons each motor has left. Wrapper around
 # src/thesis/scripts/b601/temperatures.py: this handles USB port
-# detection/persistence (same as teleop.sh / record.sh), then hands off.
+# detection/persistence (same as gravity_compensation.sh), then hands off.
 #
 # temperatures.py is a Hydra app (config:
 # src/thesis/scripts/b601/configs/temperatures.yaml), so anything in
@@ -41,7 +41,7 @@ source "$REPO_ROOT/src/thesis/scripts/b601/common.sh"
 
 FOLLOWER_ID="${FOLLOWER_ID:-b601_follower}"
 
-# shared with teleop.sh/record.sh, so it resolves the leader too; only the
+# shared with gravity_compensation.sh, so it resolves the leader too; only the
 # follower is used here
 resolve_ports
 

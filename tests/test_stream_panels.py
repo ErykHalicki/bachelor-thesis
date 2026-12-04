@@ -9,7 +9,6 @@ import urllib.request
 
 import numpy as np
 import pytest
-from omegaconf import OmegaConf
 
 from thesis.utils.stream.metrics import LeRobotObservationPanel, TimeSeriesPanel, group_key
 from thesis.utils.stream.server import StreamPanel, start_stream
@@ -89,8 +88,8 @@ def test_observation_panel_names_its_charts_from_lerobot_features():
 
 
 def test_push_raw_takes_teleop_dicts_and_drops_camera_frames():
-    """record.py sees the robot's and teleoperator's own dicts rather than the dataset
-    frames a rollout builds, so those need no features tracked first."""
+    """Raw robot and teleoperator dicts, rather than the dataset frames a rollout builds,
+    need no features tracked first."""
     panel = LeRobotObservationPanel()
     panel.push_raw(
         {"j1.pos": 1.0, "j1.torq": 0.5, "front": np.zeros((4, 4, 3), dtype=np.uint8)},
@@ -100,50 +99,6 @@ def test_push_raw_takes_teleop_dicts_and_drops_camera_frames():
     assert sorted(panel.snapshot()["series"]) == [
         "action.pos/j1", "state.pos/j1", "state.torq/j1",
     ]
-
-
-def test_dry_run_returns_before_the_dataset_root_is_touched(tmp_path, monkeypatch):
-    """A rehearsal must not create, resume or archive a dataset folder -- the real
-    session that follows has to find exactly what it expected to."""
-    import thesis.scripts.b601.record as record
-
-    called = {}
-
-    def forbidden(name):
-        def fail(*args, **kwargs):
-            called[name] = True
-            raise AssertionError(f"dry run reached {name}")
-        return fail
-
-    for name in ("LeRobotDataset", "LeRobotDatasetMetadata", "archive_dataset_root"):
-        monkeypatch.setattr(record, name, forbidden(name))
-    monkeypatch.setattr(record, "build_cameras", lambda cams: {})
-    monkeypatch.setattr(record, "build_arms", lambda cfg, cams: ("robot", "teleop"))
-    monkeypatch.setattr(record, "make_default_processors", lambda: (None, None, None))
-    monkeypatch.setattr(record, "teleoperate", lambda *a, **k: called.setdefault("teleop", True))
-
-    cfg = OmegaConf.structured(record.RecordConfig)
-    cfg.dry_run = True
-    cfg.repo_id = "someone/should-not-be-created"
-    cfg.root = str(tmp_path / "never")
-    cfg.stream_metrics = False
-    record.main.__wrapped__(cfg)
-
-    assert called == {"teleop": True}
-    assert not (tmp_path / "never").exists()
-
-
-def test_record_tap_passes_values_through_untouched():
-    """record_loop only calls its processors, so tapping one needs no hook in lerobot --
-    but the tapped value must reach it unchanged."""
-    from thesis.scripts.b601.record import tap
-
-    seen = []
-    processor = tap(lambda pair: {"j1.pos": pair[0]["j1.pos"] * 2}, seen.append)
-    out = processor(({"j1.pos": 3.0}, "ignored"))
-
-    assert out == {"j1.pos": 6.0}
-    assert seen == [out]
 
 
 def test_observation_panel_is_inert_until_features_are_known():

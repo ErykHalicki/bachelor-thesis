@@ -1,12 +1,11 @@
 # State Push-T from a fair base dataset: 1000 successful demonstrations of a privileged CEM
-# expert planning in the true physics (thesis.algorithms.gcsearch.expert) on uniformly random
+# expert planning in the true physics (thesis.envs.pusht_expert) on uniformly random
 # tasks, pretraining on those alone, then serial practice that starts with them in its buffer.
 #
-#   python -m thesis.algorithms.gcsearch.collect_expert configs/gcsearch/pusht_expert.yaml
-#   python -m thesis.algorithms.gcsearch.pretrain configs/gcsearch/pusht_expert.yaml
-#   python -m thesis.algorithms.gcsearch.practice configs/gcsearch/pusht_expert.yaml
-#   scripts/local/gcsearch_expert_pipeline.sh       # all three as dependent Slurm jobs
-seed: 0
+#   python main.py run=gcsearch_pusht_expert     # collect, pretrain, practice
+#   scripts/local/gcsearch_expert_pipeline.sh    # the three as dependent Slurm jobs
+#
+# Every key below sits under `gcsearch.` on the command line (gcsearch.practice.budget=40).
 
 env:
   name: pusht
@@ -103,8 +102,3 @@ eval:
   demo_offset: 5
   demo_budget: 10
   demo_tasks: 200
-
-wandb:
-  enabled: true
-  project: thesis-gcsearch
-  name: pusht_expert

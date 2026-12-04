@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 wandb = ["wandb", "pandas", "moviepy"]
-dev = ["pytest", "pytest-cov"]
+dev = ["pytest", "pytest-cov", "import-linter"]
 lerobot = ["lerobot[dataset]"]
 # Diffusion pulls in `diffusers`, which a base lerobot install does not carry
 baselines = ["bachelor-thesis[lerobot]", "lerobot[diffusion]", "lerobot[pi]", "lerobot[smolvla]"]
@@ -35,7 +35,7 @@ sim = ["bachelor-thesis[lerobot]", "genesis-world==1.5.0", "torch>=2.8"]
 # 1.5.0 and draws every URDF visual; gs-nyx 0.1.10+ breaks the plugin's imports.
 nyx = ["bachelor-thesis[sim]", "gs-nyx==0.1.9", "gs-nyx-plugin @ git+https://github.com/ErykHalicki/gs-nyx-plugin@f86c066b19909637c8412546f8e52136cdf6bd88"]
 # stable-envs Push-T for scripts/gcsearch/record_policy.py, h5py to build the states file
-# (thesis.sim.states); install with -c pinning torch to the cu126 build
+# (thesis.datasets.states); install with -c pinning torch to the cu126 build
 gcsearch = ["stable-envs[pusht] @ git+https://github.com/galilai-group/stable-envs@e2715139fd5e581f57f20cd0d2393b539351d37d", "h5py", "hdf5plugin"]
 all = ["bachelor-thesis[lerobot,dev,wandb,b601,serve,vjepa,baselines]"]
 
@@ -61,6 +61,23 @@ omit = ["*/ckpt_utils.py"]
 exclude_also = [
     "raise NotImplementedError",
     "except ImportError",
+]
+
+# The package layers AGENTS.md describes; `lint-imports` checks them (CI runs it on every push)
+[tool.importlinter]
+root_package = "thesis"
+
+[[tool.importlinter.contracts]]
+name = "Package layers"
+type = "layers"
+containers = ["thesis"]
+layers = [
+    "scripts | debug",
+    "experiments",
+    "algorithms | envs",
+    "planning",
+    "datasets",
+    "utils",
 ]
 
 [tool.pytest.ini_options]

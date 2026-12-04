@@ -1,5 +1,5 @@
 # cube_zed's cube and ZED Mini pair, with the arm on a wooden table in a furnished room
-# (src/thesis/sim/room_scene.py). The table top is the floor's z=0, so poses carry over.
+# (src/thesis/envs/room_scene.py). The table top is the floor's z=0, so poses carry over.
 defaults:
   - cube_zed
   - _self_

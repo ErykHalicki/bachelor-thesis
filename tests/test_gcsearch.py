@@ -106,8 +106,8 @@ def test_oracle_terminal_needs_feature_success():
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and STATES.exists()), reason="needs CUDA and Push-T data")
 def test_pusht_physics_matches_dataset():
-    from thesis.algorithms.gcsearch.envs.pusht import Physics, success
-    from thesis.sim.states import Trajectories
+    from thesis.envs.pusht import Physics, success
+    from thesis.datasets.states import Trajectories
 
     tr = Trajectories.load(STATES)
     rng = np.random.default_rng(0)

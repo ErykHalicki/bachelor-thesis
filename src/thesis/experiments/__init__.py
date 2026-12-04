@@ -1,5 +1,6 @@
 from .base import BaseExperiment
 from .decoder import DecoderExperiment
+from .gcsearch import GCSearchExperiment
 from .generic import GenericExperiment
 from .smoke import SmokeExperiment
 
@@ -9,6 +10,7 @@ exp_registry = dict(
     decoder=DecoderExperiment,
     robojepa=GenericExperiment,
     oxe_policy=GenericExperiment,
+    gcsearch=GCSearchExperiment,
 )
 
 
