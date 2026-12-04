@@ -5,8 +5,9 @@ server and carries the device's own config, which the server builds per session 
 `robot` and `teleop` session kinds below), so the server takes no config of its own:
 
     eval.robot='{type: remote, server: eryk-pc:8080, robot: {type: b601_genesis}}'
-    eval.actor='{type: teleop, teleop: {type: remote, server: zima:8080,
-                 teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}}'
+    actor: {type: teleop, teleop: {type: remote, server: zima:8080,
+            teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}}
+    (configs/eval/b601_genesis_remote_teleop.yaml)
 
 Camera frames cross as JPEG (`jpeg_quality`, null for raw). A remote robot shows the served
 robot's features, privileged declarations and extra methods (go_home, task_success,

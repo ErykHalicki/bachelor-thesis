@@ -27,9 +27,9 @@ python src/thesis/scripts/serve.py                                 # on any box;
 python src/thesis/scripts/serve.py --status <host>:8080            # what a running server is serving
 
 # Genesis on this machine, driven by the real leader on zima (zima runs serve.py)
-python main.py run=b601_teleop eval=b601_genesis \
-  eval.actor='{type: teleop, teleop: {type: remote, server: 100.66.100.89:8080,
-               teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}}'
+python main.py run=b601_teleop eval=b601_genesis_remote_teleop                # leader server defaults to zima
+python main.py run=b601_teleop eval=b601_genesis_remote_teleop eval.actor.teleop.server=<host>:8080
+python main.py run=b601_teleop eval=b601_genesis_teleop                       # leader plugged into this machine
 
 # Twin, on zima: the real follower plus a Genesis shadow served from <sim box>, logged side by side
 python main.py run=b601_teleop \

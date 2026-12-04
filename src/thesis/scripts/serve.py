@@ -9,8 +9,8 @@ the config of what to build (utils/wire.py), so the same process serves
     robot    any lerobot robot, real or simulated (envs/remote.py)
              client: eval.robot='{type: remote, server: <this-host>:8080, robot: {type: b601_genesis}}'
     teleop   any lerobot teleoperator, e.g. the leader arm (envs/remote.py)
-             client: eval.actor='{type: teleop, teleop: {type: remote, server: <this-host>:8080,
-                                  teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}}'
+             client: python main.py run=b601_teleop eval=b601_genesis_remote_teleop \
+                       eval.actor.teleop.server=<this-host>:8080
 
 One session per kind at a time; a second client asking for a busy kind is refused as BUSY,
 while `--status` always answers.

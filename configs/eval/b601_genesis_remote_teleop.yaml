@@ -1,0 +1,15 @@
+# The Genesis B601 here, driven by the leader arm on another machine through its remote
+# server (scripts/serve.py, which builds the leader when this session opens):
+#   python main.py run=b601_teleop eval=b601_genesis_remote_teleop
+#   python main.py run=b601_teleop eval=b601_genesis_remote_teleop eval.actor.teleop.server=<host>:8080
+defaults:
+  - b601_genesis
+  - _self_
+success: none
+actor:
+  type: teleop
+  teleop:
+    type: remote
+    server: 100.66.100.89:8080   # zima over Tailscale
+    teleop: {type: rebot_102_leader, port: auto, id: b601_leader}
+  home_tolerance_deg: 10.0

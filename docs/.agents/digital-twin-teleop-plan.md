@@ -23,8 +23,7 @@ Goal: teleoperate a simulated B601 with the real leader arm across the network. 
    - Because the existing `TeleopActor` (`envs/teleop.py`) takes any teleoperator, sim teleop then needs no new session code:
 
      ```
-     python main.py run=b601_teleop eval=b601_genesis \
-       eval.actor='{type: teleop, teleop: {type: remote, host: zima, port: ...}}'
+     python main.py run=b601_teleop eval=b601_genesis_remote_teleop
      ```
 3. **`RemoteRobot` and `scripts/robot_server.py`.** The same pattern for a whole `Robot`, so the real follower can be driven from another machine, or a sim on another machine from zima.
 4. **`TwinRobot` (in `envs`).** A lerobot `Robot` that wraps a primary (real) robot and a shadow (sim) robot. Either one may be remote.
@@ -82,9 +81,7 @@ Run it:
 python src/thesis/scripts/serve.py
 
 # M1, sim box: teleop Genesis with the remote leader; the latency summary prints on exit
-python main.py run=b601_teleop eval=b601_genesis \
-  eval.actor='{type: teleop, teleop: {type: remote, server: 100.66.100.89:8080,
-               teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}}'
+python main.py run=b601_teleop eval=b601_genesis_remote_teleop   # eval.actor.teleop.server=<host>:8080 for another box
 
 # M2, sim box: the server (it builds Genesis when the twin opens a robot session)
 python src/thesis/scripts/serve.py

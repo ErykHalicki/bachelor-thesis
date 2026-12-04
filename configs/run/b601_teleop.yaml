@@ -2,7 +2,8 @@
 # Teleoperate the real B601 with the leader, recording nothing:
 #
 #   python main.py run=b601_teleop
-#   python main.py run=b601_teleop eval=b601_genesis eval.actor='{type: teleop, teleop: {type: rebot_102_leader, port: auto, id: b601_leader}}'
+#   python main.py run=b601_teleop eval=b601_genesis_teleop           # Genesis, leader on this machine
+#   python main.py run=b601_teleop eval=b601_genesis_remote_teleop    # Genesis, leader served from zima
 #
 # [n] re-homes both arms and carries on, [q] stops.
 defaults:

@@ -1,0 +1,11 @@
+# A person teleoperating the Genesis B601 with a leader arm plugged into this machine:
+#   python main.py run=b601_teleop eval=b601_genesis_teleop
+# The leader on another machine: eval=b601_genesis_remote_teleop.
+defaults:
+  - b601_genesis
+  - _self_
+success: none
+actor:
+  type: teleop
+  teleop: {type: rebot_102_leader, port: auto, id: b601_leader}
+  home_tolerance_deg: 10.0
