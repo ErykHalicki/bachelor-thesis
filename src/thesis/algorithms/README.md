@@ -61,5 +61,5 @@ streams, so one method runs on Push-T, OCBench or the B601 unchanged.
 ## Other modules
 
 `lerobot_policy.py` wraps LeRobot's own policies (ACT, diffusion, pi0, SmolVLA) behind the
-same API. `latent_decoder.py`, `pixel_decoder.py` and `wam_decoder.py` decode latents back to
-pixels for probes and videos.
+same API. `pixel_decoder.py` decodes latents back to pixels: a pixel probe is a GenericModel config
+with a `pixel_decoder` encoder, `ae_recon` terms and `trainable:` naming only the decoder.

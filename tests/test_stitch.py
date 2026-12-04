@@ -59,7 +59,7 @@ def test_a_stitched_state_history_is_one_conditioning_token():
         "name": "generic_model",
         "model": dict(MODEL),
         "num_flow_steps": 2,
-        "encoders": {"state_enc": {"type": "chunk_mlp", "in_dim": 14, "in_steps": 36,
+        "encoders": {"state_enc": {"type": "mlp", "in_dim": 14, "in_steps": 36,
                                    "out_dim": 64, "out_steps": 1, "hidden_dim": 32,
                                    "depth": 1}},
         "conditioning": {

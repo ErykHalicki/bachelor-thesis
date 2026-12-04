@@ -1,6 +1,6 @@
 # experiments
 
-The runners. `base.py` is `BaseExperiment` (builds algo/dataset, dispatches string `tasks`
-via `exec_task`); `__init__.py` is the `exp_registry` + `build_experiment`. Concrete
-experiments (e.g. `smoke.py`) compose task mixins: `training/` supplies `TrainingMixin`,
-`eval/` supplies `EvalMixin`. An experiment only mixes the tasks it needs.
+The runners. `base.py` is `BaseExperiment` (builds algo/dataset, `init_from`, dispatches
+string `tasks` via `exec_task`); `__init__.py` is the one `Experiment`, which mixes every
+task: `training/` supplies `TrainingMixin`, `eval/` supplies `EvalMixin`, `goal/` the
+`collect` and `practice` tasks. An `experiment/` yaml is a recipe of knobs, not a class.

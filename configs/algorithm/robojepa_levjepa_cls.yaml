@@ -54,7 +54,7 @@ encoders:
     repeat: 1              # one image per clip, as V-JEPA 2.1 encodes a frame there
     attn_mode: full        # a single-frame clip has nothing to be causal over
   vision:                  # encoder_layernorm: inputs and targets alike
-    type: layernorm
+    type: norm
     input: levjepa
   action_proj:
     type: embodiment_linear
@@ -121,7 +121,7 @@ model:
   norm: rmsnorm
   qk_norm: rmsnorm
   final_norm: rmsnorm
-  init: robojepa
+  init: scaled_trunc_normal
   causal: true
   attention_window: 1.6    # 8 steps at 5 Hz
   embodiment: {field: embodiment_id, num: "${algorithm.num_embodiments}", streams: [frames]}

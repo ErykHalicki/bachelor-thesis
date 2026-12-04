@@ -39,11 +39,9 @@ __all__ = [
     "LeVJEPAEncoder",
     "ResNetEncoder",
     "AttentivePoolEncoder",
-    "LinearEncoder",
     "EmbodimentLinearEncoder",
-    "LayerNormEncoder",
+    "NormEncoder",
     "MLPEncoder",
-    "ChunkMLPEncoder",
     "ReshapeEncoder",
     "SelectEncoder",
     "PixelDecoderEncoder",
@@ -106,8 +104,8 @@ class Encoder(nn.Module):
 
     `supports_encoding_cache` marks the pixel backbones whose frozen output the
     encoding cache (utils/enc_cache.py) may precompute. It is a property of the
-    TYPE, not of `frozen`: a probe run freezes every encoder (freeze_world_model),
-    which must not turn a cheap non-visual codec (chunk_mlp on actions) into a
+    TYPE, not of `frozen`: a probe run freezes every encoder (`trainable:`),
+    which must not turn a cheap non-visual codec (an mlp on action chunks) into a
     "cacheable" stream -- the cache stores visual windows, and the dataset rejects
     a non-visual cache field.
 
@@ -739,23 +737,6 @@ class AttentivePoolEncoder(Encoder):
         return q.reshape(b, -1, q.shape[-1])
 
 
-class LinearEncoder(Encoder):
-    """Linear projection head: (..., in_dim) -> (..., out_dim). Chained after a
-    pretrained encoder (`input: <name>`), it is the cheapest trainable adapter.
-    Spec: `in_dim`, `out_dim`, `bias` (default true).
-    """
-
-    frame_local = True
-
-    def __init__(self, spec):
-        super().__init__(spec)
-        self.proj = nn.Linear(int(spec["in_dim"]), int(spec["out_dim"]),
-                              bias=bool(spec.get("bias", True)))
-
-    def forward(self, x):
-        return self.proj(x)
-
-
 class EmbodimentLinearEncoder(Encoder):
     """One linear projection per embodiment: (B, T, in_dim) -> (B, T, out_dim), the weights
     picked per sample by its embodiment id (RoboJEPA's MultiEmbodimentLinear). Every
@@ -790,41 +771,35 @@ class EmbodimentLinearEncoder(Encoder):
         return torch.einsum("btd,bde->bte", x.to(w.dtype), w) + b[:, None]
 
 
-class LayerNormEncoder(Encoder):
-    """Parameter-free LayerNorm over the last dim. Chained after a frozen backbone, it is
-    V-JEPA 2-AC / RoboJEPA's `encoder_layernorm`: both the predictor's inputs and its
-    regression targets are layer-normed features. No parameters, so `frozen` means
-    nothing here and gradients pass straight through."""
+class NormEncoder(Encoder):
+    """A normalization over the last dim, (..., dim) -> (..., dim).
 
-    frame_local = True
-
-    def forward(self, x):
-        return F.layer_norm(x.float(), (x.shape[-1],)).to(x.dtype)
-
-
-class BatchNormEncoder(Encoder):
-    """BatchNorm over the last dim: (..., dim) -> (..., dim), statistics over every other
-    axis (batch, steps, tokens). Chained after a trainable pool (`input: <name>`), it pins
-    the latent a flow stream targets to zero mean and unit variance per dim -- the scale of
-    the flow's Gaussian noise -- which an end-to-end encoder is otherwise free to shrink
-    toward, since smaller targets lower the flow loss.
-
-    Spec: `dim`, `affine` (default false: a learned per-dim scale could shrink the latent
-    all over again), `momentum` (default 0.1), `eps` (default 1e-5).
+      kind: layer  parameter-free LayerNorm. Chained after a frozen backbone it is V-JEPA
+                   2-AC's `encoder_layernorm`: predictor inputs and regression targets are
+                   both layer-normed features, and gradients pass straight through.
+      kind: batch  BatchNorm, statistics over every other axis. Chained after a trainable
+                   pool it pins a flow target to zero mean and unit variance per dim (the
+                   scale of the flow's noise), which an end-to-end encoder is otherwise free
+                   to shrink toward. `dim`, `affine` (default false: a learned scale could
+                   shrink the latent again), `momentum` (0.1), `eps` (1e-5).
     """
 
     frame_local = True
 
     def __init__(self, spec):
         super().__init__(spec)
-        self.norm = nn.BatchNorm1d(
-            int(spec["dim"]),
-            affine=bool(spec.get("affine", False)),
-            momentum=float(spec.get("momentum", 0.1)),
-            eps=float(spec.get("eps", 1e-5)),
-        )
+        self.kind = spec.get("kind", "layer")
+        if self.kind not in ("layer", "batch"):
+            raise ValueError(f"unknown norm kind '{self.kind}'; use layer or batch")
+        self.norm = None
+        if self.kind == "batch":
+            self.norm = nn.BatchNorm1d(int(spec["dim"]), affine=bool(spec.get("affine", False)),
+                                       momentum=float(spec.get("momentum", 0.1)),
+                                       eps=float(spec.get("eps", 1e-5)))
 
     def forward(self, x):
+        if self.kind == "layer":
+            return F.layer_norm(x.float(), (x.shape[-1],)).to(x.dtype)
         flat = x.reshape(-1, x.shape[-1])
         if self.training and flat.shape[0] < 2:
             # one row has no batch statistics (BatchNorm1d raises); the auto-batch probe
@@ -837,60 +812,21 @@ class BatchNormEncoder(Encoder):
 
 
 class MLPEncoder(Encoder):
-    """SwiGLU MLP over the last dim: norm(w(x)) * silu(w_gate(x)) -> Linear,
-    i.e. the trunk's make_mlp with an optional norm on the value path. Encodes a
-    raw low-dimensional field (e.g. the stacked action block conditioning the
-    trunk via AdaLN) or, chained with `input:`, adapts another encoder's output.
+    """An MLP over the last dim, optionally over chunks of rows:
+    (B, k * in_steps, in_dim) -> (B, k * out_steps, out_dim), each in_steps-row chunk
+    flattened and mapped as one vector, chunks independently.
 
-    `activation: gelu` swaps the gated hidden layer for Linear -> norm -> GELU, which with
-    `norm: batch` is the LeJEPA/LeVJEPA projector (`Projector` in external/levjepa).
+    `depth` hidden layers (default 1) of width `hidden_dim` (default 4 * out_dim), then a
+    Linear; `depth: 0` is a single Linear (`bias`, default true), the cheapest adapter after
+    a pretrained encoder. `activation: swiglu` (default) is the trunk's gated layer with an
+    optional `norm` on its value path; `gelu` is Linear -> norm -> GELU, which with `norm:
+    batch` is the LeJEPA projector. `norm`: batch | layer | null.
 
-    Spec: `in_dim`, `out_dim`, `hidden_dim` (default 4 * out_dim), `norm`
-    ("batch", "layer", or null -- default null), `activation` ("swiglu" or "gelu" --
-    default swiglu). BatchNorm sees the flattened leading dims as the batch.
-    """
-
-    frame_local = True
-
-    def __init__(self, spec):
-        super().__init__(spec)
-        in_dim, out_dim = int(spec["in_dim"]), int(spec["out_dim"])
-        hidden = int(spec.get("hidden_dim", 4 * out_dim))
-        norm = spec.get("norm")
-        norms = {"batch": nn.BatchNorm1d, "layer": nn.LayerNorm}
-        assert norm is None or norm in norms, f"unknown MLPEncoder norm '{norm}'"
-        activation = spec.get("activation", "swiglu")
-        norm_layer = norms[norm](hidden) if norm else None
-        if activation == "swiglu":
-            first = [SwiGLULinear(in_dim, hidden, norm=norm_layer)]
-        elif activation == "gelu":
-            first = [nn.Linear(in_dim, hidden), norm_layer or nn.Identity(), nn.GELU()]
-        else:
-            raise ValueError(f"unknown MLPEncoder activation '{activation}'")
-        self.mlp = nn.Sequential(*first, nn.Linear(hidden, out_dim))
-
-    def forward(self, x):
-        x = x.float()
-        lead, d = x.shape[:-1], x.shape[-1]
-        return self.mlp(x.reshape(-1, d)).reshape(*lead, -1)
-
-
-class ChunkMLPEncoder(Encoder):
-    """Chunk-level MLP codec: (B, k * in_steps, in_dim) -> (B, k * out_steps, out_dim),
-    each in_steps-row chunk flattened and mapped as one vector, chunks independently.
-
-    The building block of an action (or any low-dim window) autoencoder: one instance
-    with `in_steps: 36, out_steps: 1` is the encoder E_a compressing a whole action chunk
-    into latent token(s), its mirror with `in_steps: 1, out_steps: 36` the decoder D_a.
-    Named as a predict stream's `encoder:` it makes that stream flow in the codec's
-    latent space (the stream's `raw_index` lists the chunk's raw rows and `dim`/`grid`
-    its latent layout); named as the stream's `decoder:` it maps the ODE endpoint back
-    to raw rows; named by an `ae_recon` loss term it closes the reconstruction loop.
-
-    Spec: `in_dim`, `out_dim`, `in_steps` (rows consumed per chunk, default 1; becomes
-    `raw_steps_per_index`), `out_steps` (rows emitted per chunk, default 1), `hidden_dim`
-    (default 4 * out_dim), `depth` (hidden SwiGLU layers, default 1), `norm` ("batch",
-    "layer", or null), `frozen` (default false).
+    With `in_steps`/`out_steps` (default 1) it is a chunk codec: `in_steps: 36, out_steps: 1`
+    compresses an action chunk into one latent token, its mirror maps it back. Named as a
+    predict stream's `encoder:` the stream flows in that latent space; as its `decoder:` it
+    maps the ODE endpoint back to raw rows; named by an `ae_recon` term it closes the
+    reconstruction loop. `in_steps` becomes `raw_steps_per_index`.
     """
 
     def __init__(self, spec):
@@ -899,32 +835,43 @@ class ChunkMLPEncoder(Encoder):
         self.in_steps = int(spec.get("in_steps", 1))
         self.out_steps = int(spec.get("out_steps", 1))
         self.raw_steps_per_index = self.in_steps
+        self.frame_local = self.in_steps == self.out_steps == 1
         hidden = int(spec.get("hidden_dim", 4 * self.out_dim))
         depth = int(spec.get("depth", 1))
         norm = spec.get("norm")
         norms = {"batch": nn.BatchNorm1d, "layer": nn.LayerNorm}
-        assert norm is None or norm in norms, f"unknown ChunkMLPEncoder norm '{norm}'"
+        if norm is not None and norm not in norms:
+            raise ValueError(f"unknown mlp norm '{norm}'; use batch, layer or null")
+        activation = spec.get("activation", "swiglu")
+        if activation not in ("swiglu", "gelu"):
+            raise ValueError(f"unknown mlp activation '{activation}'; use swiglu or gelu")
         layers, width = [], self.in_steps * self.in_dim
         for _ in range(depth):
-            layers.append(SwiGLULinear(width, hidden, norm=norms[norm](hidden) if norm else None))
+            norm_layer = norms[norm](hidden) if norm else None
+            if activation == "swiglu":
+                layers.append(SwiGLULinear(width, hidden, norm=norm_layer))
+            else:
+                layers += [nn.Linear(width, hidden), norm_layer or nn.Identity(), nn.GELU()]
             width = hidden
-        layers.append(nn.Linear(width, self.out_steps * self.out_dim))
+        layers.append(nn.Linear(width, self.out_steps * self.out_dim,
+                                bias=bool(spec.get("bias", True))))
         self.net = nn.Sequential(*layers)
 
     def forward(self, x):
         x = x.float()
+        if self.frame_local:
+            lead, d = x.shape[:-1], x.shape[-1]
+            return self.net(x.reshape(-1, d)).reshape(*lead, -1)
         b, n, d = x.shape
         if n % self.in_steps:
-            raise ValueError(
-                f"chunk_mlp got {n} rows, not a multiple of in_steps={self.in_steps}"
-            )
+            raise ValueError(f"mlp got {n} rows, not a multiple of in_steps={self.in_steps}")
         k = n // self.in_steps
         z = self.net(x.reshape(b * k, self.in_steps * d))
         return z.reshape(b, k * self.out_steps, self.out_dim)
 
 
 class ReshapeEncoder(Encoder):
-    """chunk_mlp's rows/features regrouping with no network in it: (B, k * in_steps, in_dim)
+    """The mlp codec's rows/features regrouping with no network in it: (B, k * in_steps, in_dim)
     -> (B, k * out_steps, out_dim), each in_steps-row chunk read as one flat vector and
     re-split, chunks independently. `in_steps * in_dim` must equal `out_steps * out_dim`, so
     nothing is learned, lost or mixed -- only where the row/feature boundary falls moves.
@@ -933,7 +880,7 @@ class ReshapeEncoder(Encoder):
     stay in raw units: `in_steps: 8, out_steps: 1` makes the flow space the concatenated
     chunk itself, the trunk's own token_in/token_out become the only projection in or out,
     and the mirror (`in_steps: 1, in_dim: 16, out_steps: 8, out_dim: 2`) is the `decoder:`.
-    Unlike a chunk_mlp codec this needs no `ae_recon`/`sigreg` to hold it up: an exact
+    Unlike an mlp codec this needs no `ae_recon`/`sigreg` to hold it up: an exact
     bijection has nothing to collapse.
 
     Spec: `in_dim`, `out_dim`, `in_steps` (default 1; becomes `raw_steps_per_index`),
@@ -1051,12 +998,9 @@ _ENCODER_TYPES = {
     "levjepa": LeVJEPAEncoder,
     "resnet": ResNetEncoder,
     "attentive_pool": AttentivePoolEncoder,
-    "linear": LinearEncoder,
     "embodiment_linear": EmbodimentLinearEncoder,
-    "layernorm": LayerNormEncoder,
-    "batchnorm": BatchNormEncoder,
+    "norm": NormEncoder,
     "mlp": MLPEncoder,
-    "chunk_mlp": ChunkMLPEncoder,
     "reshape": ReshapeEncoder,
     "pixel_decoder": PixelDecoderEncoder,
     "smolvlm": SmolVLMEncoder,

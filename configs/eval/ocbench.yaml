@@ -14,8 +14,7 @@ video_cameras: null
 holdout: true
 
 execute_len: null               # null: the model's own
-num_flow_steps: null
-cfg_scale: null
+model_overrides: []             # e.g. [algorithm.num_flow_steps=10]
 image_size: ${dataset.image_size}
 columns: ${dataset.columns}
 slices: ${dataset.slices}           # the same dimensions training kept

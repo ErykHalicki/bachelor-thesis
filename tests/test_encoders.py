@@ -28,7 +28,7 @@ def test_resolve_chains_rejects_bad_graphs(specs, match):
 
 @pytest.mark.parametrize("frozen", [True, False])
 def test_frozen_flag_sets_grads_and_train_mode(frozen):
-    spec = {"type": "linear", "in_dim": 8, "out_dim": 4, **({"frozen": True} if frozen else {})}
+    spec = {"type": "mlp", "depth": 0, "in_dim": 8, "out_dim": 4, **({"frozen": True} if frozen else {})}
     enc = build_encoder(spec)
     assert all(p.requires_grad != frozen for p in enc.parameters())
     enc.train(True)
@@ -235,7 +235,7 @@ def test_mlp_gelu_is_the_levjepa_projector():
     ref = Projector(input_dim=32, hidden_dim=64, output_dim=16)
     enc = build_encoder({"type": "mlp", "in_dim": 32, "hidden_dim": 64, "out_dim": 16,
                          "norm": "batch", "activation": "gelu"})
-    enc.mlp.load_state_dict(ref.net.state_dict(), strict=True)
+    enc.net.load_state_dict(ref.net.state_dict(), strict=True)
     x = torch.randn(8, 3, 32)
     for mode in (True, False):
         ref.train(mode)
@@ -255,7 +255,7 @@ def chain_cfg():
         "num_flow_steps": 2,
         "encoders": {
             "vjepa": {"type": "vjepa2", "arch": "vit_tiny", "crop_size": 32, "frozen": True},
-            "head": {"type": "linear", "input": "vjepa", "in_dim": 192, "out_dim": 32},
+            "head": {"type": "mlp", "depth": 0, "input": "vjepa", "in_dim": 192, "out_dim": 32},
         },
         "conditioning": {
             "pixel_context": {
@@ -295,7 +295,7 @@ def test_chain_trains_head_but_not_backbone():
     out["loss"].backward()
 
     head = algo.encoders["head"]
-    assert head.proj.weight.grad is not None and head.proj.weight.grad.abs().sum() > 0
+    assert head.net[-1].weight.grad is not None and head.net[-1].weight.grad.abs().sum() > 0
     assert all(p.grad is None for p in algo.encoders["vjepa"].parameters())
 
     summary = algo.summary()
@@ -316,8 +316,8 @@ def test_chain_cycle_in_config_raises():
         chain_algo(cfg)
 
 
-def test_batchnorm_encoder_pins_unit_scale_over_every_axis():
-    enc = build_encoder(OmegaConf.create({"type": "batchnorm", "dim": 6}))
+def test_batch_norm_encoder_pins_unit_scale_over_every_axis():
+    enc = build_encoder(OmegaConf.create({"type": "norm", "kind": "batch", "dim": 6}))
     assert not any(p.requires_grad for p in enc.parameters())
     x = 0.2 * torch.randn(16, 3, 6) + 5.0
     y = enc(x)
@@ -329,14 +329,14 @@ def test_batchnorm_encoder_pins_unit_scale_over_every_axis():
     assert not torch.allclose(enc(x), y)   # eval reads the running statistics instead
 
 
-def test_batchnorm_encoder_affine_is_opt_in():
-    enc = build_encoder(OmegaConf.create({"type": "batchnorm", "dim": 4, "affine": True}))
+def test_batch_norm_encoder_affine_is_opt_in():
+    enc = build_encoder(OmegaConf.create({"type": "norm", "kind": "batch", "dim": 4, "affine": True}))
     assert sum(p.numel() for p in enc.parameters() if p.requires_grad) == 8
 
 
-def test_batchnorm_encoder_takes_a_single_row_in_training():
+def test_batch_norm_encoder_takes_a_single_row_in_training():
     """The auto-batch probe runs batch 1, and a future stream is one latent per sample."""
-    enc = build_encoder(OmegaConf.create({"type": "batchnorm", "dim": 5}))
+    enc = build_encoder(OmegaConf.create({"type": "norm", "kind": "batch", "dim": 5}))
     enc.train()
     before = enc.norm.running_mean.clone()
     y = enc(torch.randn(1, 1, 5))

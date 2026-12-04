@@ -1,0 +1,28 @@
+# @package _global_
+# Offline training on the Genesis B601 pick-and-place demos (run=b601_genesis_demos),
+# validated on held-out loss. The method is the algorithm (default: the HT policy):
+#
+#   THESIS_SKIP_ARTIFACTS=1 python main.py run=b601_genesis_train
+#   THESIS_SKIP_ARTIFACTS=1 python main.py run=b601_genesis_train algorithm=gc_gcsearch \
+#       algorithm/gc_env@algorithm=b601                     # any gc_<method>
+#
+# Score a checkpoint in the simulator with run=b601_genesis_rollout, or during training with
+# eval=b601_genesis_scored experiment.eval_every=2000 best_metric=success_rate best_mode=max.
+defaults:
+  - override /dataset: b601_genesis_pnp
+  - override /algorithm: ht_b601_genesis
+  - override /eval: holdout
+experiment:
+  batch_size: 128
+  effective_batch: null
+  max_steps: 15000
+  eval_every: 2000
+  save_every: 2000
+  log_every: 100
+  lr_warmup_steps: 500
+  optimizer:
+    name: adamw
+    lr: 3.0e-4
+    weight_decay: 1.0e-4
+wandb:
+  project: thesis-genesis

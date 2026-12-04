@@ -1,5 +1,6 @@
-"""The latent -> pixel probe: the decoder module, the algorithm around it, the encoder-init
-seeding that points it at a trained run, and the panel the eval renders."""
+"""The latent -> pixel probe: the decoder module, the GenericModel config around it (an
+`ae_recon` term, `trainable:` the decoder alone), the encoder-init seeding that points it
+at a trained run, and the panel the eval renders."""
 
 import numpy as np
 import pytest
@@ -55,86 +56,66 @@ def test_steps_decode_independently():
     assert torch.equal(base[:, [0, 2]], after[:, [0, 2]])
 
 
+DECODER = {"type": "pixel_decoder", "in_dim": 6, "tokens_per_step": 1, "img_size": 32,
+           "patch_size": 16, "hidden_dim": 16, "depth": 2, "num_heads": 4}
+
+
 def make_cfg(**overrides):
-    """`latents` stands in for a frozen backbone's output, so the test needs no vision model."""
+    """An encoder probe: a camera stream through a tiny ViT and a linear head, decoded back
+    to the frame it read."""
     return OmegaConf.create({
-        "name": "latent_decoder",
+        "name": "generic_model",
         "encoders": {
-            "head": {"type": "linear", "in_dim": 8, "out_dim": 6},
-            "decode": {"type": "pixel_decoder", "in_dim": 6, "tokens_per_step": 1,
-                       "img_size": 32, "patch_size": 16, "hidden_dim": 16, "depth": 2,
-                       "num_heads": 4},
+            "vit": {"type": "vit", "pooling": "cls", "dim": 8, "depth": 1, "num_heads": 2,
+                    "patch_size": 16, "img_size": 32},
+            "head": {"type": "mlp", "depth": 0, "input": "vit", "in_dim": 8, "out_dim": 6},
+            "decode": DECODER,
         },
         "conditioning": {
-            "latent": {"from": "latents", "encoder": "head", "dim": 6,
+            "latent": {"from": "observation.images.cam", "encoder": "head", "dim": 6,
                        "index": "0", "fps": 1.0, "grid": [1, 1]},
         },
-        "predict": {
-            "pixels": {"from": "observation.images.cam", "input": "latent",
-                       "decoder": "decode", "type": "prediction", "index": "0", "fps": 1.0},
-        },
+        "predict": {},
+        "trainable": ["decode"],
+        "losses": [{"type": "ae_recon", "stream": "latent", "decoder": "decode", "norm": "mse"}],
         **overrides,
     })
 
 
 def make_batch(b=2, size=48):
     torch.manual_seed(0)
-    return {
-        "latents": torch.randn(b, 1, 8),
-        "observation.images.cam": (torch.rand(b, 1, 3, size, size) * 255).to(torch.uint8),
-    }
+    return {"observation.images.cam": (torch.rand(b, 1, 3, size, size) * 255).to(torch.uint8)}
 
 
-def test_loss_trains_the_decoder():
+def test_loss_trains_only_the_decoder():
     algo = build_algorithm(make_cfg())
     out = algo.loss(make_batch())
-    assert out["loss"].isfinite() and "loss/pixels" in out
+    assert out["loss"].isfinite() and "loss/ae_latent" in out
     out["loss"].backward()
-    grads = [p.grad for p in algo.encoders["decode"].parameters()]
-    assert any(g is not None and g.abs().sum() > 0 for g in grads)
-
-
-def test_target_is_the_resized_frame_and_loss_is_the_per_pixel_mse():
-    algo = build_algorithm(make_cfg())
-    batch = make_batch(size=48)
-    ctx = algo._build_context(batch)
-    assert ctx["pred"]["pixels"].shape == ctx["target"]["pixels"].shape == (2, 1, 3, 32, 32)
-    assert 0.0 <= ctx["target"]["pixels"].min() and ctx["target"]["pixels"].max() <= 1.0
-    expected = (ctx["pred"]["pixels"] - ctx["target"]["pixels"]).square().mean()
-    assert torch.allclose(algo.loss(batch)["loss/pixels"], expected)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0
+               for p in algo.encoders["decode"].parameters())
+    assert all(p.grad is None for p in algo.encoders["head"].parameters())
+    assert algo.summary()["frozen"] == "vit, head"
 
 
 def test_reconstruct_returns_displayable_columns():
     algo = build_algorithm(make_cfg())
     algo.train()
-    columns = algo.reconstruct(make_batch())["pixels"]
+    columns = algo.reconstruct(make_batch())["latent"]
     assert list(columns) == ["frame", "decoded latent"], "the real frame comes first"
     for image in columns.values():
         assert image.shape == (2, 1, 3, 32, 32) and image.dtype == torch.uint8
     assert algo.training, "reconstruct must restore train mode: it runs mid-training"
 
 
-def test_frozen_encoders_are_reported_and_do_not_train():
-    cfg = make_cfg()
-    cfg.encoders.head.frozen = True
-    algo = build_algorithm(cfg)
-    assert algo.summary()["encoders/frozen"] == "head"
-    algo.loss(make_batch())["loss"].backward()
-    assert all(p.grad is None for p in algo.encoders["head"].parameters())
-
-
-def _drop_input(cfg):
-    del cfg.predict.pixels.input
-
-
 @pytest.mark.parametrize("break_cfg,match", [
-    (_drop_input, "input"),
-    (lambda cfg: setattr(cfg.predict.pixels, "input", "ghost"), "not a conditioning stream"),
-    (lambda cfg: setattr(cfg.predict.pixels, "decoder", "ghost"), "unknown decoder"),
+    (lambda cfg: setattr(cfg.losses[0], "decoder", "ghost"), "not an `encoders:` entry"),
+    (lambda cfg: setattr(cfg.losses[0], "stream", "ghost"), "not spec streams"),
+    (lambda cfg: setattr(cfg, "trainable", ["ghost"]), "not encoders or nets"),
     # width and tokens per step are stated twice; a drift must fail at build, not mid-run
     (lambda cfg: setattr(cfg.encoders.decode, "in_dim", 5), "in_dim is 5"),
     (lambda cfg: setattr(cfg.conditioning.latent, "grid", [2, 2]), "tokens_per_step"),
-], ids=["no_input", "ghost_input", "ghost_decoder", "in_dim_drift", "tokens_drift"])
+], ids=["ghost_decoder", "ghost_stream", "ghost_trainable", "in_dim_drift", "tokens_drift"])
 def test_bad_probe_config_is_a_build_error(break_cfg, match):
     cfg = make_cfg()
     break_cfg(cfg)
@@ -148,28 +129,28 @@ def save_model(tmp_path, state, **extra):
     return path
 
 
-def test_encoder_init_copies_matching_encoder_weights(tmp_path):
+def test_init_from_copies_matching_encoder_weights(tmp_path):
     trained, probe = build_algorithm(make_cfg()), build_algorithm(make_cfg())
     with torch.no_grad():
-        trained.encoders["head"].proj.weight.add_(1.0)
+        trained.encoders["head"].net[0].weight.add_(1.0)
     path = save_model(tmp_path, trained.state_dict())
 
     before = probe.encoders["decode"].decoder.head.weight.clone()
     loaded, kept = load_pretrained_weights(probe, path)
-    assert loaded == ["encoders.decode", "encoders.head"] and kept == []
-    assert torch.equal(probe.encoders["head"].proj.weight,
-                       trained.encoders["head"].proj.weight)
+    assert loaded == ["encoders.decode", "encoders.head", "encoders.vit"] and kept == []
+    assert torch.equal(probe.encoders["head"].net[0].weight,
+                       trained.encoders["head"].net[0].weight)
     assert not torch.equal(probe.encoders["decode"].decoder.head.weight, before)
 
 
-def test_encoder_init_reports_what_the_checkpoint_lacks(tmp_path):
+def test_init_from_reports_what_the_checkpoint_lacks(tmp_path):
     probe = build_algorithm(make_cfg())
     state = {k: v for k, v in probe.state_dict().items() if k.startswith("encoders.head.")}
     path = save_model(tmp_path, state)
-    assert load_pretrained_weights(probe, path) == (["encoders.head"], ["encoders.decode"])
+    assert load_pretrained_weights(probe, path) == (["encoders.head"], ["encoders.decode", "encoders.vit"])
 
 
-def test_encoder_init_carries_the_normalization_the_weights_trained_under(tmp_path):
+def test_init_from_carries_the_normalization_the_weights_trained_under(tmp_path):
     probe = build_algorithm(make_cfg())
     stats = {"action": {"mean": [0.0], "std": [1.0]}}
     path = save_model(tmp_path, probe.state_dict(), norm_stats=stats, norm_method="percentile")
@@ -177,7 +158,7 @@ def test_encoder_init_carries_the_normalization_the_weights_trained_under(tmp_pa
     assert probe.norm_stats == stats and probe.norm_method == "percentile"
 
 
-def test_encoder_init_rejects_a_stack_that_is_not_the_one_that_trained(tmp_path):
+def test_init_from_rejects_a_stack_that_is_not_the_one_that_trained(tmp_path):
     other = make_cfg()
     other.encoders.head.out_dim = 6
     other.encoders.head.in_dim = 12
@@ -189,23 +170,20 @@ def test_encoder_init_rejects_a_stack_that_is_not_the_one_that_trained(tmp_path)
         load_pretrained_weights(build_algorithm(make_cfg()), path)
 
 
-def test_encoder_init_rejects_an_unrelated_checkpoint(tmp_path):
+def test_init_from_rejects_an_unrelated_checkpoint(tmp_path):
     path = save_model(tmp_path, {"rope": ROPE, "nothing.in.common": torch.zeros(2, 2)})
     with pytest.raises(ValueError, match="shares no weights"):
         load_pretrained_weights(build_algorithm(make_cfg()), path)
 
 
-def make_wam_cfg(**overrides):
-    return OmegaConf.create({
-        "name": "wam_decoder",
-        "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4},
+def make_wam_cfg(probe=True, **overrides):
+    cfg = OmegaConf.create({
+        "name": "generic_model",
+        "model": {"rope": ROPE, "model_dim": 64, "depth": 2, "num_heads": 4, "dropout": 0.1},
         "num_flow_steps": 2,
         "encoders": {
             "vit": {"type": "vit", "pooling": "cls", "dim": 6, "depth": 1, "num_heads": 2,
-                    "patch_size": 16, "img_size": 32, "frozen": True},
-            "decode": {"type": "pixel_decoder", "in_dim": 6, "tokens_per_step": 1,
-                       "img_size": 32, "patch_size": 16, "hidden_dim": 16, "depth": 2,
-                       "num_heads": 4},
+                    "patch_size": 16, "img_size": 32},
         },
         "conditioning": {
             "context": {"from": "observation.images.cam", "encoder": "vit", "dim": 6,
@@ -217,10 +195,17 @@ def make_wam_cfg(**overrides):
             "action": {"from": "action", "type": "flow", "dim": 4, "index": "0..2",
                        "fps": 3.0},
         },
-        "decode": {"scene": {"stream": "future", "decoder": "decode"}},
-        "losses": [{"type": "prediction", "stream": "scene", "weight": 1.0}],
+        "losses": [{"type": "flow", "stream": "future", "weight": 1.0}],
         **overrides,
     })
+    if probe:
+        cfg = OmegaConf.merge(cfg, {
+            "encoders": {"decode": DECODER},
+            "trainable": ["decode"],
+            "losses": [{"type": "ae_recon", "stream": "future", "decoder": "decode",
+                        "norm": "mse"}],
+        })
+    return cfg
 
 
 def make_wam_batch(b=2, size=48):
@@ -231,35 +216,41 @@ def make_wam_batch(b=2, size=48):
     }
 
 
-def test_wam_probe_trains_only_the_decoder():
+def test_wam_probe_trains_only_the_decoder_without_running_the_trunk(monkeypatch):
     algo = build_algorithm(make_wam_cfg())
+    monkeypatch.setattr(algo, "_forward_train", lambda *a, **k: pytest.fail("trunk ran"))
     out = algo.loss(make_wam_batch())
-    assert out["loss"].isfinite() and "loss/scene" in out
+    assert out["loss"].isfinite() and "loss/ae_future" in out
     out["loss"].backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0
                for p in algo.encoders["decode"].parameters())
-    assert all(p.grad is None for p in algo.predictor.parameters())
     assert all(not p.requires_grad for p in algo.predictor.parameters())
+    assert all(not p.requires_grad for p in algo.encoders["vit"].parameters())
 
 
-def test_wam_probe_keeps_the_trunk_in_eval_mode():
+def test_wam_probe_holds_the_frozen_modules_in_eval_mode():
+    """The probed run's encoders were training there; `trainable:` must hold them still
+    itself rather than ask the config to restate `frozen: true`, and keep dropout off."""
     algo = build_algorithm(make_wam_cfg())
     algo.train()
     assert algo.training and not algo.predictor.training
+    assert algo.encoders["vit"].frozen and not algo.encoders["vit"].training
+    assert algo.encoders["decode"].training
 
 
 def test_wam_probe_keeps_decode_target_pixels_under_the_cache():
-    """Every stream on the camera is cacheable (frozen root), but the probe's LOSS reads
-    the raw frames of its decode targets -- their fields must stay pixel-served
-    (keys+pixels mode), or a cached run dies on a KeyError at the first loss."""
-    algo = build_algorithm(make_wam_cfg())
+    """The decoded stream is cacheable (its encoder is frozen), but `ae_recon` compares
+    against its raw frames, so the field must keep arriving as pixels (keys+pixels mode)."""
+    cfg = make_wam_cfg()
+    cfg.encoders.vit.frozen = True
+    algo = build_algorithm(cfg)
     assert "future" in algo.cacheable_streams()
     assert "observation.images.cam" in algo.raw_pixel_fields()
 
 
 def test_wam_probe_decodes_prediction_next_to_encoded_latent():
     algo = build_algorithm(make_wam_cfg())
-    columns = algo.reconstruct(make_wam_batch())["scene"]
+    columns = algo.reconstruct(make_wam_batch())["future"]
     assert list(columns) == ["frame", "decoded latent", "decoded prediction"]
     for image in columns.values():
         assert image.shape == (2, 2, 3, 32, 32) and image.dtype == torch.uint8
@@ -269,50 +260,15 @@ def test_wam_probe_decodes_prediction_next_to_encoded_latent():
 def test_wam_probe_scores_the_prediction_in_pixels():
     algo = build_algorithm(make_wam_cfg())
     errors = algo.prediction_errors(make_wam_batch())
-    assert list(errors) == ["scene"]
-    assert errors["scene"].isfinite() and errors["scene"] > 0
+    assert list(errors) == ["future"]
+    assert errors["future"].isfinite() and errors["future"] > 0
     assert algo.training  # scoring restores the mode it found the probe in
 
 
-def test_wam_probe_rejects_a_loss_that_would_train_the_model():
-    cfg = make_wam_cfg()
-    cfg.losses = [{"type": "flow", "stream": "future", "weight": 1.0}]
-    with pytest.raises(ValueError, match="may only name decoders"):
-        build_algorithm(cfg)
-
-
-def test_wam_probe_freezes_an_encoder_the_probed_run_was_training():
-    """The spec here is the probed run's, where the encoders were training; the probe has
-    to hold them still itself rather than ask the config to restate `frozen: true`."""
-    cfg = make_wam_cfg()
-    cfg.encoders.vit.frozen = False
-    algo = build_algorithm(cfg)
-    assert algo.encoders["vit"].frozen and not algo.encoders["vit"].training
-    assert all(not p.requires_grad for p in algo.encoders["vit"].parameters())
-    assert algo.summary()["encoders/trainable"] == "decode"
-    cfg.freeze_world_model = False
-    assert all(p.requires_grad for p in build_algorithm(cfg).encoders["vit"].parameters())
-
-
-def test_wam_probe_rejects_a_decode_entry_naming_no_stream():
-    cfg = make_wam_cfg()
-    cfg.decode.scene.stream = "ghost"
-    with pytest.raises(ValueError, match="neither"):
-        build_algorithm(cfg)
-
-
 def test_wam_probe_weights_line_up_with_the_run_it_probes(tmp_path):
-    """The probe rebuilds the WAM from the same config, so a WAM checkpoint fills its
-    encoders AND its trunk by name; only the decoders keep their init."""
-    from thesis.algorithms.generic_model import GenericModel
-
-    wam_cfg = make_wam_cfg()
-    del wam_cfg.decode
-    wam_cfg.name = "generic_model"
-    wam_cfg.encoders = {k: v for k, v in wam_cfg.encoders.items() if k != "decode"}
-    wam_cfg.losses = [{"type": "flow", "stream": "future", "weight": 1.0}]
-    wam = build_algorithm(wam_cfg)
-    assert isinstance(wam, GenericModel)
+    """The probe is the WAM's config plus a decoder, so a WAM checkpoint fills its
+    encoders AND its trunk by name; only the decoder keeps its init."""
+    wam = build_algorithm(make_wam_cfg(probe=False))
     path = save_model(tmp_path, wam.state_dict())
 
     probe = build_algorithm(make_wam_cfg())
@@ -323,13 +279,13 @@ def test_wam_probe_weights_line_up_with_the_run_it_probes(tmp_path):
         assert torch.equal(probe.predictor.state_dict()[key], value)
 
 
-def probe_experiment(algorithm, encoder_init, monkeypatch, stored=None):
-    from thesis.experiments import decoder as decoder_mod
+def probe_experiment(algorithm, init_from, monkeypatch, stored=None):
+    from thesis.experiments import Experiment
     from thesis.utils import ckpt_utils
 
     root = OmegaConf.create({
         "algorithm": algorithm,
-        "experiment": {"encoder_init": encoder_init},
+        "experiment": {"init_from": init_from},
         "wandb": {"entity": "team", "project": "proj"},
     })
     if stored is not None:
@@ -337,34 +293,42 @@ def probe_experiment(algorithm, encoder_init, monkeypatch, stored=None):
             ckpt_utils, "fetch_run_config",
             lambda path: OmegaConf.create({"algorithm": stored}),
         )
-    return decoder_mod.DecoderExperiment(root, output_dir=".")
+    return Experiment(root, output_dir=".")
 
 
 def test_probe_inherits_the_spec_of_the_run_it_measures(monkeypatch):
-    """The probe declares only its decoders; the model comes from the run, so the two can
-    never drift -- and the decoders survive the merge into the run's `encoders:`."""
+    """The probe declares only its decoder; the model comes from the run, so the two can
+    never drift -- and the decoder survives the merge into the run's `encoders:`."""
     probe_cfg = OmegaConf.create({
-        "name": "wam_decoder",
-        "encoders": {"decode": {"type": "pixel_decoder", "in_dim": 6}},
-        "decode": {"scene": {"stream": "future", "decoder": "decode"}},
-        "losses": [{"type": "prediction", "stream": "scene", "weight": 1.0}],
+        "name": "generic_model",
+        "encoders": {"decode": DECODER},
+        "trainable": ["decode"],
+        "losses": [{"type": "ae_recon", "stream": "future", "decoder": "decode"}],
     })
-    stored = make_wam_cfg()
-    stored.name = "generic_model"
+    stored = make_wam_cfg(probe=False)
     stored.model.depth = 5
-    del stored.decode
-    del stored.encoders["decode"]
 
     exp = probe_experiment(probe_cfg, "abcd1234", monkeypatch, stored=stored)
     exp._inherit_algorithm()
 
     algo = exp.root_cfg.algorithm
-    assert algo.name == "wam_decoder", "the probe stays the probe"
     assert algo.model.depth == 5, "the trunk comes from the run"
     assert set(algo.encoders) == {"vit", "decode"}
     assert list(algo.conditioning) == ["context"] and "future" in algo.predict
-    assert algo.decode.scene.stream == "future"
-    assert [t["stream"] for t in algo.losses] == ["scene"]
+    assert list(algo.trainable) == ["decode"]
+    assert [t["type"] for t in algo.losses] == ["ae_recon"]
+
+
+def test_init_from_is_a_delta_on_the_stored_config(monkeypatch):
+    """What the local config states wins; what it leaves out comes from the run."""
+    stored = make_wam_cfg(probe=False)
+    stored.model.depth = 5
+    local = OmegaConf.create({"model": {"dropout": 0.0}})
+    exp = probe_experiment(local, "abcd1234", monkeypatch, stored=stored)
+    exp._inherit_algorithm()
+    algo = exp.root_cfg.algorithm
+    assert algo.model.depth == 5 and algo.model.dropout == 0.0
+    assert algo.name == "generic_model"
 
 
 def test_probe_falls_back_to_its_own_config_when_the_run_cannot_be_read(monkeypatch):
@@ -385,7 +349,7 @@ def test_probe_of_a_local_checkpoint_keeps_its_composed_config(monkeypatch):
     cfg = make_wam_cfg()
     exp = probe_experiment(cfg, "/tmp/model.pt", monkeypatch, stored=make_cfg())
     exp._inherit_algorithm()
-    assert exp.root_cfg.algorithm.name == "wam_decoder"
+    assert list(exp.root_cfg.algorithm.conditioning) == ["context"]
 
 
 def test_panel_lays_columns_out_side_by_side():

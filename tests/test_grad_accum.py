@@ -10,7 +10,7 @@ from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.dummy import DummyAlgorithm
-from thesis.experiments.smoke import SmokeExperiment
+from thesis.experiments import Experiment
 from thesis.experiments.training.base import TrainingMixin
 
 from test_generic_model import lewm_cfg, make_batch
@@ -81,7 +81,7 @@ def _run(tmp_path, monkeypatch, **experiment):
 
     monkeypatch.setattr(torch.optim.AdamW, "step", counted("opt", torch.optim.AdamW.step))
     monkeypatch.setattr(DummyAlgorithm, "loss", counted("micro", DummyAlgorithm.loss))
-    SmokeExperiment(cfg, tmp_path).exec_task("training")
+    Experiment(cfg, tmp_path).exec_task("training")
     return steps
 
 

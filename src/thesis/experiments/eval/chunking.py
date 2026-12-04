@@ -29,33 +29,6 @@ def _filter_kwargs(cfg):
     return opts if opts.pop("enabled", False) else None
 
 
-SAMPLING_KNOBS = {"num_flow_steps": int, "cfg_scale": float}
-
-
-def _apply_sampling(model, cfg):
-    """Set the eval config's sampling knobs on the model; `None` keeps the trained value.
-    Returns the effective values.
-
-    The trained values must be stashed on first use, not read back each time: the server
-    reuses one cached model, so an omitted override would inherit the previous client's.
-    """
-    trained = getattr(model, "_trained_sampling", None)
-    if trained is None:
-        trained = {k: getattr(model, k) for k in SAMPLING_KNOBS if hasattr(model, k)}
-        model._trained_sampling = trained
-    effective = {}
-    for knob, cast in SAMPLING_KNOBS.items():
-        if knob not in trained:
-            continue
-        override = cfg.get(knob)
-        value = trained[knob] if override is None else cast(override)
-        if knob == "num_flow_steps" and value < 1:
-            raise ValueError(f"eval num_flow_steps={value} must be at least 1")
-        setattr(model, knob, value)
-        effective[knob] = value
-    return effective
-
-
 def _plain(cfg):
     """A config node as plain containers, safe to pickle across the wire."""
     if cfg is None:
@@ -211,7 +184,6 @@ class ChunkDriver(BaseDriver):
         size = cfg.get("image_size")
         self.image_size = tuple(int(v) for v in size) if size else None
         self.action_filter = _filter_kwargs(cfg)
-        self.sampling = _apply_sampling(model, cfg)
 
         self.action_stream = model.action_stream
         self.action_field = model.action_field
@@ -612,10 +584,8 @@ class RemoteDriver(BaseDriver):
             "goal_state": list(cfg.goal_state) if cfg.get("goal_state") is not None else None,
             "act": _plain(cfg.get("actor") or {}).get("act"),
             "model_overrides": self._model_overrides(cfg),
-            **{knob: cfg.get(knob) for knob in SAMPLING_KNOBS},
         })
         self.checkpoint_step = ack.get("step")
-        self.sampling = ack.get("sampling") or {}
         self.visual = {
             c for c in ack["columns"] if obs_features[c]["dtype"] in ("video", "image")
         }

@@ -1,7 +1,7 @@
 # @package _global_
 # run=collect_pusht_expert with the camera on: every row also stores `observation.image`,
 # drawn as LeWM's Push-T dataset draws it, for pixel goal-conditioned models
-# (run=gc_pusht_pixels). Frames are written as PNGs, so this is slower than the state run.
+# (run=goal_pusht_pixels). Frames are written as PNGs, so this is slower than the state run.
 #
 #   python main.py run=collect_pusht_expert_pixels
 defaults:

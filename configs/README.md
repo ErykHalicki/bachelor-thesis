@@ -1,48 +1,42 @@
 # configs
 
-Hydra config groups. Everything runnable is one file in `configs/run/`, which selects the
-dataset, algorithm and eval together — so one name is a whole run.
+Hydra config groups. A command picks one option per group; a `run/` file is a workflow
+entry point that pre-selects the groups a workflow always uses, and the rest stay open:
 
 ```bash
 source .venv/bin/activate
-python main.py run=flow_wam_b601_pnpt
+python main.py run=goal_pusht algorithm=gc_gcbc          # goal reaching on Push-T, GCBC
+python main.py run=b601_genesis_train algorithm=ht_b601_genesis
+python main.py experiment=base dataset=pusht_expert algorithm=lewm_pusht eval=holdout
 ```
 
-`base.yaml` is Hydra's default config and the entry point, so `run=` is the whole command
-line. It owns the run-level keys — `debug`, `wandb`, `resume`/`load`, `posthoc_prefix` —
-and any of them can be overridden on the CLI or by a run config.
+`base.yaml` is Hydra's default config and the entry point. It owns the run-level keys
+(`debug`, `wandb`, `resume`/`load`, `posthoc_prefix`, `seed`), and any of them can be
+overridden on the CLI or by a run config.
 
-New variants are new yaml files, not code branches.
+The groups other than `run/` hold types: a method, a dataset, an eval, a rig. A study's
+runs live in `run/`, one subfolder per study.
 
 ## The groups
 
 | group | holds |
 | --- | --- |
-| `run/` | one file per runnable arm; the only thing `run=` accepts |
-| `algorithm/` | the model: its modality spec, encoders and losses |
+| `run/` | workflow entry points (training per environment, collection, recording, teleop, the real-arm eval, smoke) and study runs; subfolders group a study's runs: `run/<study>/<arm>.yaml` is `run=<study>/<arm>`, and an arm can build on another with `- /run/<name>` in its defaults |
+| `algorithm/` | a method: its modality spec, encoders, losses and actor. `*_common` files are a family's shared body; `gc_env/` and `jepa_env/` say what a state, goal or frame is in each environment |
 | `dataset/` | which repo, which episodes, which columns |
-| `eval/` | how a trained model is scored |
-| `experiment/` | training-loop knobs (batch size, steps, checkpoint cadence) |
+| `eval/` | how a trained model is scored: held-out loss, goal reaching in a sim, rollouts on a rig |
+| `experiment/` | training-loop recipes (batch size, steps, checkpoint cadence); `experiment.tasks` picks the stages |
 | `embodiment/` | the physical rig an on-robot eval drives |
-| `sim_scene/` | the Genesis world around a simulated arm: floor or room (`world`), cube ranges, fixed cameras |
+| `mixture/` | the embodiments and RLDS datasets a cross-embodiment mixture reads |
+| `sim/`, `sim_scene/` | simulator settings; the Genesis world around a simulated arm |
 
 `algorithm/vision/` is a group nested inside `algorithm/`: it holds the camera head,
 chosen with `- override vision: <option>` at the END of an algorithm's defaults list.
 
-## Sweeps
-
-A `configs/sweep_*.yaml` lists its arms in `hydra.sweeper.params.run`.
-
-```bash
-python main.py run=<arm>                                    # one arm of it
-```
-
-A sweep config must also name one arm with `- override /run:`, because the test suite
-composes every top-level config with no `run=` and a config that trains but selects no
-algorithm is an error. Multirun arms share one process, so a crash in the third takes the
-rest with it; loop over `run=` in the shell when you want process isolation.
+A finished run is changed by `algorithm.*` overrides (CLI or an eval's `model_overrides`),
+never by editing its yaml: a post-hoc eval rebuilds the model from the config the run stored.
 
 ## Reference
 
-- **[docs/.agents/config-spec.md](../docs/.agents/config-spec.md)** — every key of the modality spec:
+- **[docs/.agents/config-spec.md](../docs/.agents/config-spec.md)**: every key of the modality spec:
   `conditioning`/`predict` entries, encoders, losses, A2A sources, augmentation, probes.

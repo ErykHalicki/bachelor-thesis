@@ -16,7 +16,7 @@ macro_dim: 4
 
 encoders:
   lift: {type: mlp, input: proj, in_dim: "${algorithm.embed_dim}", hidden_dim: 384, out_dim: "${algorithm.embed_dim}", activation: gelu}
-  macro: {type: chunk_mlp, in_dim: "${algorithm.action_dim}", in_steps: "${algorithm.stride_rows}", out_dim: "${algorithm.macro_dim}", out_steps: 1}
+  macro: {type: mlp, in_dim: "${algorithm.action_dim}", in_steps: "${algorithm.stride_rows}", out_dim: "${algorithm.macro_dim}", out_steps: 1}
 
 conditioning:
   frames2:  {like: frames, encoder: lift, index: "-2..0", raw_index: "${algorithm.frames2_raw}"}

@@ -5,8 +5,8 @@ episodes: 30
 fps: 30                # must match the fps the policy was trained at
 max_episode_steps: 5400
 execute_len: 18
-num_flow_steps: 10
-cfg_scale: null
+# model knobs, on the run's stored algorithm config (and sent to a remote server)
+model_overrides: [algorithm.num_flow_steps=10]
 image_size: null       # [H, W]; MUST match the dataset config
 columns: {}
 slices: {}

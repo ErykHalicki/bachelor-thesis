@@ -2,7 +2,7 @@
 # ended on success or after 450 steps, nothing streamed. As a mid-training eval it is one
 # knob on any B601 training run:
 #
-#   python main.py run=ht_b601_genesis eval=b601_genesis_scored experiment.eval_every=2000 \
+#   python main.py run=b601_genesis_train algorithm=ht_b601_genesis eval=b601_genesis_scored experiment.eval_every=2000 \
 #       best_metric=success_rate best_mode=max
 #
 # The scene is built once and kept between evals (keep_sim), reseeded so every eval scores

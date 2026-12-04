@@ -1,7 +1,7 @@
 """
 Entry point. Builds and runs experiments, resolving checkpoints from wandb when asked.
 
-The execution flow (experiment registry, Hydra runtime.choices -> `_name` stamping, the
+The execution flow (Hydra runtime.choices -> `_name` stamping, the
 tasks loop, and resume/load) is adapted from Boyuan Chen's research template
 (https://github.com/buoyancy99/research-template, MIT). The SLURM/cluster submission layer
 is intentionally omitted.
@@ -36,8 +36,9 @@ for _var, _sub in (("WANDB_CACHE_DIR", "cache"), ("WANDB_DATA_DIR", "data"), ("W
 
 def _restore_source_sections(cfg, eval_source, task_overrides, checkpoint_path=None):
     """Replace cfg.algorithm and cfg.dataset with the source run's stored versions, keeping
-    any explicit `algorithm.*` / `dataset.*` CLI overrides on top (e.g. attn_backend for the
-    eval machine). A section whose GROUP was named on the CLI (`dataset=<config>`) is left
+    any explicit `algorithm.*` / `dataset.*` overrides on top: the CLI's (e.g. attn_backend
+    for the eval machine), then the eval config's `model_overrides` (a flow model's
+    `algorithm.num_flow_steps=10`, say), the same list a remote eval sends its server. A section whose GROUP was named on the CLI (`dataset=<config>`) is left
     alone: that is an explicit request to score the model against something else.
 
     The already-downloaded checkpoint is the preferred source: it embeds the config with
@@ -74,9 +75,10 @@ def _restore_source_sections(cfg, eval_source, task_overrides, checkpoint_path=N
                 continue
             # the dotlist merges into the section itself, so the `<section>.` prefix must
             # come off: left on, it merges as a nested key of that name and changes nothing
+            requested = [*task_overrides, *((cfg.get("eval") or {}).get("model_overrides") or [])]
             overrides = [
-                o.lstrip("+").split(".", 1)[1] for o in task_overrides
-                if not o.startswith("~") and o.lstrip("+").startswith(f"{section}.")
+                str(o).lstrip("+").split(".", 1)[1] for o in requested
+                if not str(o).startswith("~") and str(o).lstrip("+").startswith(f"{section}.")
             ]
             cfg[section] = OmegaConf.merge(
                 stored[section], OmegaConf.from_dotlist(overrides)

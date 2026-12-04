@@ -8,10 +8,4 @@ def build_algorithm(cfg):
     if cfg.name == "lerobot_policy":
         from .lerobot_policy import LeRobotPolicy
         return LeRobotPolicy(cfg)
-    if cfg.name == "latent_decoder":
-        from .latent_decoder import LatentPixelDecoder
-        return LatentPixelDecoder(cfg)
-    if cfg.name == "wam_decoder":
-        from .wam_decoder import WAMPixelDecoder
-        return WAMPixelDecoder(cfg)
     raise ValueError(f"unknown algorithm '{cfg.name}'")

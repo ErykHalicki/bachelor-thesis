@@ -3,7 +3,7 @@ from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
 from thesis.experiments.eval.base import EvalResult
-from thesis.experiments.smoke import SmokeExperiment
+from thesis.experiments import Experiment
 from thesis.utils.wandb import (
     finish_wandb,
     init_wandb,
@@ -132,7 +132,7 @@ def test_experiment_logs_to_offline_wandb(monkeypatch, tmp_path):
                            "max_steps": 12})
     cfg.wandb = {"entity": None, "project": "test", "mode": "offline"}
     init_wandb(cfg)
-    SmokeExperiment(cfg, tmp_path / "runs").exec_task("training")
+    Experiment(cfg, tmp_path / "runs").exec_task("training")
     finish_wandb()
 
     assert list(tmp_path.glob("wandb/offline-run-*")), "experiment did not create a wandb run"

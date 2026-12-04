@@ -34,7 +34,7 @@ execute_len: ${algorithm.chunk_len}
 
 encoders:
   state_enc:
-    type: chunk_mlp
+    type: mlp
     in_dim: ${algorithm.state_dim}
     in_steps: ${algorithm.state_steps}
     out_dim: 512

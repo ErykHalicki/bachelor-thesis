@@ -136,26 +136,21 @@ class LeRobotEval:
     def __init__(self, cfg):
         self.cfg = cfg
         self.checkpoint_step = None
-        self.sampling = {}
 
     def _make_driver(self, model, obs_features):
         """Local inference, or the remote server named by `server:` (see chunking.py)."""
         if not self.cfg.get("server"):
-            driver = make_driver(model, self.cfg, obs_features)
-            self.sampling = driver.sampling
-            return driver
+            return make_driver(model, self.cfg, obs_features)
         run = self.cfg.get("run")
         driver = RemoteDriver(self.cfg, obs_features, run)
         self.checkpoint_step = driver.checkpoint_step
-        self.sampling = driver.sampling
         announce(
             f"Remote inference: {self.cfg.server} serving {run}"
             + (f" @ step {driver.checkpoint_step}" if driver.checkpoint_step else ""),
             CYAN,
         )
         announce(
-            f"  execute_len={driver.execute_len} "
-            + " ".join(f"{k}={v}" for k, v in driver.sampling.items()),
+            f"  execute_len={driver.execute_len}",
             CYAN,
         )
         return driver

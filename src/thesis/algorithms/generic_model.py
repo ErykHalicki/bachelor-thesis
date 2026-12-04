@@ -47,13 +47,16 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..utils.spec import action_entry, is_sampled, parse_index, tokens_per_step
 from .block import DiTBlock, MoTBlock, PreNormBlock
+from .encoders import PixelDecoderEncoder
 from .layers import (
     FinalLayer, InputLayer, LinearHead, MLPFinalLayer, MLPInputLayer, TimestepEmbedder,
     make_mlp,
 )
+from .losses import AEReconLoss, target_frames
 from .masking import (assert_no_attention_path, block_causal_flex_mask,
                       block_causal_mask, block_intervals, build_stream_visibility)
 from .nets import (FlowSolver, MLPTrunk, NetGroup, ema_update, frozen_call, head_dim,
@@ -62,6 +65,11 @@ from .predictive_model import PredictiveModel
 from .rope import RopeND, axes_from_positions, make_pos_ids
 
 __all__ = ["GenericModel", "TransformerTrunk"]
+
+
+def to_uint8(images):
+    """Decoded pixels -> displayable uint8, clamping what a linear head overshot."""
+    return (images.detach().float().clamp(0.0, 1.0) * 255).round().to(torch.uint8)
 
 
 def _resolve_attn_backend(backend):
@@ -308,7 +316,7 @@ class TransformerTrunk(FlowSolver, nn.Module):
         """Beyond the DiT defaults (see the module docstring), a few keys build other
         trunks from the same spec -- RoboJEPA's predictor is `block: prenorm`,
         `qk_norm: rmsnorm`, `final_norm: rmsnorm`, `attention_window: <seconds>`,
-        `embodiment:`/`camera:` conditioning and `init: robojepa`:
+        `embodiment:`/`camera:` conditioning and `init: scaled_trunc_normal`:
 
           block             dit (adaLN-modulated, the default) | prenorm (plain ViT block,
                             no cond; flow, cross and cond streams need dit)
@@ -330,7 +338,7 @@ class TransformerTrunk(FlowSolver, nn.Module):
                             table indexed by a per-slot id unique to each physical camera
                             (the mixture's `camera_uid`), so two cameras sharing a semantic
                             view (four `default` cameras on one rig) stay distinguishable
-          init              null (each module's own) | robojepa: trunc-normal(0.02) on
+          init              null (each module's own) | scaled_trunc_normal: trunc-normal(0.02) on
                             every Linear, zero biases, and each block's attention output
                             and second MLP layer scaled by 1/sqrt(2 * layer)
         """
@@ -717,10 +725,10 @@ class TransformerTrunk(FlowSolver, nn.Module):
             self.final_norm = nn.LayerNorm(model_dim, eps=1e-6)
         elif final_norm is not None:
             raise ValueError(f"unknown final_norm '{final_norm}'")
-        if init == "robojepa":
-            self._robojepa_init()
+        if init == "scaled_trunc_normal":
+            self._scaled_trunc_normal_init()
         elif init is not None:
-            raise ValueError(f"unknown init '{init}'; use null or robojepa")
+            raise ValueError(f"unknown init '{init}'; use null or scaled_trunc_normal")
 
     def _build_ids(self, embodiment, camera, model_dim):
         """Per-sample identity conditioning (`model.embodiment`, `model.camera`): which
@@ -767,11 +775,11 @@ class TransformerTrunk(FlowSolver, nn.Module):
                 nn.init.zeros_(self.camera_instance_embed.weight)
                 self.meta_fields.append(str(self.camera_instance["field"]))
 
-    def _robojepa_init(self):
+    def _scaled_trunc_normal_init(self):
         """RoboJEPA / V-JEPA predictor init: trunc-normal(0.02) Linear weights, zero biases,
         and the residual-branch outputs of block i scaled by 1/sqrt(2i). The zero-init
         identity tables are left alone."""
-        assert self.block_type == "prenorm", "init: robojepa is the prenorm trunk's init"
+        assert self.block_type == "prenorm", "init: scaled_trunc_normal is the prenorm trunk's init"
         for group in (self.blocks, self.clean_proj, self.noisy_proj, self.heads):
             for mod in group.modules():
                 if isinstance(mod, nn.Linear):
@@ -1200,6 +1208,12 @@ class GenericModel(PredictiveModel):
     An `integration` loss term additionally runs that same solve WITH gradients during
     training (`_forward_integrate`), so the sampler's endpoint -- not just the velocity at a
     random t -- is supervised, at the cost of `num_steps` extra trunk passes per step.
+
+    `trainable: [names]` (encoders and nets) freezes everything else, held in eval mode. A
+    pixel probe is a finished run's config with a `pixel_decoder` added, `trainable:
+    [decoder]`, and `ae_recon` terms on the streams to decode: the trunk is not run in
+    training (no term reads it), and `reconstruct` / `prediction_errors` set the decoded
+    latent beside the decoded prediction (experiments/eval/reconstruction.py).
     """
 
     def __init__(self, cfg):
@@ -1242,6 +1256,47 @@ class GenericModel(PredictiveModel):
         self.actor_cfg = self._config_actor = _plain(cfg.get("actor")) or None
         self._actor = None
         self.last_value = None
+        self._check_decoders()
+        self._frozen = []
+        if cfg.get("trainable") is not None:
+            self._freeze_except([str(n) for n in cfg.trainable])
+
+    def _check_decoders(self):
+        """A pixel decoder and its stream state the latent width and tokens per step in two
+        places; a drift fails here, not as a shape error thousands of steps in."""
+        specs = {**self.conditioning, **self.predict_spec}
+        for term in self._decode_terms():
+            dec, spec = term.decoder, specs[term.stream]
+            if not isinstance(dec, PixelDecoderEncoder):
+                continue
+            if "dim" in spec and dec.in_dim != int(spec["dim"]):
+                raise ValueError(f"ae_recon decodes '{term.stream}' ({spec['dim']}-dim) with a "
+                                 f"decoder whose in_dim is {dec.in_dim}")
+            if dec.tokens_per_step != tokens_per_step(spec):
+                raise ValueError(f"ae_recon decodes '{term.stream}' ({tokens_per_step(spec)} "
+                                 f"tokens per step) with a decoder whose tokens_per_step is "
+                                 f"{dec.tokens_per_step}")
+
+    def _freeze_except(self, names):
+        modules = {**dict(self.encoders), **self.trunks()}
+        unknown = [n for n in names if n not in modules]
+        if unknown:
+            raise ValueError(f"trainable names {unknown}, not encoders or nets ({sorted(modules)})")
+        self.requires_grad_(False)
+        for name, module in modules.items():
+            if name in names:
+                module.requires_grad_(True)
+                continue
+            if name in self.encoders:
+                module.frozen = True
+            self._frozen.append(module)
+        self.train(self.training)
+
+    def train(self, mode=True):
+        super().train(mode)
+        for module in getattr(self, "_frozen", ()):
+            module.eval()
+        return self
 
     @staticmethod
     def _dstd(name):
@@ -1284,6 +1339,9 @@ class GenericModel(PredictiveModel):
         nets = _plain(cfg.get("nets"))
         every = [n for n, s in self.conditioning.items() if s.get("via", "tokens") is not None]
         self.token_inputs = set()
+        if not self.predict_spec:
+            self.net_of, self.net_inputs, self.net_cond = {}, {}, {}
+            return NetGroup({})
         if not nets:
             self.net_of = {s: "main" for s in self.predict_spec}
             self.net_inputs = {"main": every}
@@ -1799,9 +1857,64 @@ class GenericModel(PredictiveModel):
             latent = torch.cat([latent, last], dim=1)[:, -ctx_tokens:]
         return last[:, -per_frame:]
 
+    def _decode_terms(self):
+        return [t for t in self.loss_terms if isinstance(t, AEReconLoss)]
+
+    @torch.no_grad()
+    def reconstruct(self, batch):
+        """{stream: {frame, decoded latent[, decoded prediction]}}, uint8 (B, steps, 3, H, W),
+        one entry per `ae_recon` term. The frame against the decoded latent is what the
+        encoder dropped; the decoded latent against the decoded prediction (a full rollout,
+        as `predict` runs it) is what the trunk got wrong."""
+        was_training = self.training
+        try:
+            rolled = self.predict(batch) if self._trunk_streams() else {}
+            out = {}
+            for term in self._decode_terms():
+                latent, frames = self._encoded_and_frames(term, batch)
+                decoded = term.decoder(latent)
+                out[term.stream] = {"frame": to_uint8(target_frames(frames, decoded.shape)),
+                                    "decoded latent": to_uint8(decoded)}
+                if term.stream in rolled:
+                    out[term.stream]["decoded prediction"] = to_uint8(term.decoder(rolled[term.stream]))
+        finally:
+            self.train(was_training)
+        return out
+
+    @torch.no_grad()
+    def prediction_errors(self, batch):
+        """{stream: per-pixel MSE of the decoded prediction against the frames}, in the
+        `ae_recon` terms' [0, 1] units."""
+        if not self._trunk_streams():
+            return {}
+        was_training = self.training
+        try:
+            rolled = self.predict(batch)
+            out = {}
+            for term in self._decode_terms():
+                if term.stream not in rolled:
+                    continue
+                pred = term.decoder(rolled[term.stream]).float()
+                _, frames = self._encoded_and_frames(term, batch, encode=False)
+                out[term.stream] = F.mse_loss(pred, target_frames(frames, pred.shape))
+        finally:
+            self.train(was_training)
+        return out
+
+    def _trunk_streams(self):
+        return [t.stream for t in self._decode_terms() if t.stream in self.predict_spec]
+
+    def _encoded_and_frames(self, term, batch, encode=True):
+        spec = {**self.conditioning, **self.predict_spec}[term.stream]
+        raw = self._raw(term.stream, spec, batch)
+        frames = raw.float() / 255 if raw.dtype == torch.uint8 else raw.float()
+        return (self._encode(term.stream, spec, batch) if encode else None), frames
+
     def summary(self):
+        frozen = [n for n, m in {**dict(self.encoders), **self.trunks()}.items() if m in self._frozen]
         return {
             **super().summary(),
+            **({"frozen": ", ".join(frozen)} if self._frozen else {}),
             "num_tokens": self.predictor.num_tokens,
             "num_flow_steps": self.num_flow_steps,
             "experts": list(self.predictor.expert_names) or None,

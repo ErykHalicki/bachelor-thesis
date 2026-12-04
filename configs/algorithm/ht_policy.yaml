@@ -1,17 +1,15 @@
 # A minimal pi(a|o) trained from scratch with heteroscedastic Student-t regression (Zhou
 # et al. 2026): the last two state vectors in as tokens, one learned query token per action
 # step out, read in a single forward pass. A readout token predicts the chunk's residual
-# scale for the `ht` loss and is dropped at inference. Fill the ??? from the dataset:
-#
-#   algorithm=ht_policy algorithm.state_dim=28 algorithm.action_dim=7 \
-#     algorithm.action_index="0..24" algorithm.action_fps=50
+# scale for the `ht` loss and is dropped at inference. The shapes default to OCBench's
+# state task; set them from another dataset on the CLI (algorithm.state_dim=..., etc.).
 name: generic_model
 
 obs_field: observation.state
-state_dim: ???
-action_dim: ???
-action_index: ???        # the predicted chunk, e.g. "0..15" for 16 steps
-action_fps: ???
+state_dim: 28
+action_dim: 7
+action_index: "0..24"    # the predicted chunk: OCBench's 25 steps
+action_fps: 50
 
 model:
   model_dim: 256

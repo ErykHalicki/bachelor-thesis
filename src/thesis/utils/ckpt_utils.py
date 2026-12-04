@@ -197,7 +197,7 @@ def download_latest_checkpoint(run_path, download_dir, alias=None):
 
 
 def source_run_name(run_path, checkpoint_path=None):
-    """The training run's own name (`flow_wam_b601_pnpt`), so a post-hoc eval can be named
+    """The training run's own name (`goal_pusht`), so a post-hoc eval can be named
     after the model it scores instead of an opaque run id. The checkpoint's baked config is
     tried first (no network); wandb's display name is the fallback, None if neither answers.
     """

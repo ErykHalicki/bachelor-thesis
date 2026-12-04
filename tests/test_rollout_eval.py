@@ -9,7 +9,7 @@ import torch
 from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
-from thesis.experiments.smoke import SmokeExperiment
+from thesis.experiments import Experiment
 from thesis.utils.checkpoint import save_checkpoint
 
 
@@ -28,7 +28,7 @@ def test_validation_captures_result_and_step(tmp_path, monkeypatch):
     opt = torch.optim.SGD(algo.parameters(), lr=0.0)
     ckpt_path = save_checkpoint(algo, opt, tmp_path, step=7)
 
-    exp = SmokeExperiment(cfg, tmp_path, ckpt_path=ckpt_path)
+    exp = Experiment(cfg, tmp_path, ckpt_path=ckpt_path)
     exp.validation()
 
     assert "mse" in exp.last_eval_result.metrics
@@ -48,3 +48,24 @@ def test_resumed_eval_run_id_comes_from_the_rollout_dir(tmp_path):
     assert _resumed_eval_run_id(cfg) == "9q9o9bc3"
 
     assert _resumed_eval_run_id(OmegaConf.create({"eval": {"resume": None}})) is None
+
+
+def test_posthoc_eval_applies_the_eval_model_overrides(monkeypatch):
+    """A finished run's algorithm is restored from its stored config, then the CLI's
+    `algorithm.*` overrides and the eval config's `model_overrides` land on top: how an eval
+    sets a model knob (a flow model's step count) without the eval layer naming it."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import main
+    from thesis.utils import ckpt_utils
+
+    stored = OmegaConf.create({"algorithm": {"num_flow_steps": 1, "cfg_scale": 1.0},
+                               "dataset": {"root": "stored"}})
+    monkeypatch.setattr(ckpt_utils, "fetch_run_config", lambda path: stored)
+    cfg = OmegaConf.create({
+        "wandb": {"entity": "e", "project": "p"},
+        "algorithm": {"num_flow_steps": 7}, "dataset": {"root": "local"},
+        "eval": {"model_overrides": ["algorithm.num_flow_steps=10"]},
+    })
+    main._restore_source_sections(cfg, "abcd1234", ["algorithm.cfg_scale=2.0"])
+    assert cfg.algorithm.num_flow_steps == 10 and cfg.algorithm.cfg_scale == 2.0
+    assert cfg.dataset.root == "stored"

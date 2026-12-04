@@ -14,7 +14,13 @@ CONFIG_DIR = pathlib.Path(__file__).resolve().parents[1] / "configs"
 # top-level files are scaffolding
 SCAFFOLD = ("base",)
 TOP_LEVEL = sorted(p.stem for p in CONFIG_DIR.glob("*.yaml") if p.stem not in SCAFFOLD)
-RUNS = sorted(p.stem for p in (CONFIG_DIR / "run").glob("*.yaml"))
+# subfolders group related runs (`run/<study>/<arm>.yaml`, selected as run=<study>/<arm>)
+RUNS = sorted(p.relative_to(CONFIG_DIR / "run").with_suffix("").as_posix()
+              for p in (CONFIG_DIR / "run").rglob("*.yaml"))
+# every selectable method: a family's `*_common` body and partial mixins (no `name`) are
+# composed through the files that select them
+ALGORITHMS = sorted(p.stem for p in (CONFIG_DIR / "algorithm").glob("*.yaml")
+                    if not p.stem.endswith("_common") and p.stem != "dims_b601")
 
 
 def _compose(param):
@@ -121,3 +127,27 @@ def test_lerobot_policies_get_their_normalization_from_the_dataset(cfg):
 def test_effective_batch_is_a_positive_int(cfg):
     effective_batch = cfg.experiment.get("effective_batch")
     assert effective_batch is None or int(effective_batch) > 0
+
+
+@pytest.mark.parametrize("name", ALGORITHMS)
+def test_every_method_composes_complete(name):
+    """A method selected on its own leaves no `???` unfilled: an env file, a dims mixin or
+    the method itself states every required value. With few run files, this is what keeps
+    each method config from rotting."""
+    from omegaconf import OmegaConf
+
+    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
+        cfg = compose(config_name="base", overrides=[f"algorithm={name}"])
+    assert cfg.algorithm.get("name"), f"algorithm/{name} names no model"
+
+    def unfilled(node, path):
+        container = OmegaConf.to_container(node, resolve=False)
+        items = container.items() if isinstance(container, dict) else enumerate(container)
+        for key, value in items:
+            if value == "???":
+                yield f"{path}{key}"
+            elif isinstance(value, (dict, list)):
+                yield from unfilled(OmegaConf.create(value), f"{path}{key}.")
+
+    assert not list(unfilled(cfg.algorithm, "")), (
+        f"algorithm/{name} leaves {list(unfilled(cfg.algorithm, ''))} unfilled")

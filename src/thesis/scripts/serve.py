@@ -97,18 +97,15 @@ def load_model(run_path, device, cache, overrides=()):
 
 def handle_init(msg, device, cache):
     """Client handshake -> (driver, ack). The client's own eval knobs (image_size,
-    columns, slices, action_filter, and the sampling knobs) and its robot's observation
-    schema arrive here, so every field and column decision is made once, on this side, and
-    the client is told only which columns to buffer and at which offsets.
-
-    The sampling knobs are applied per handshake, on a model this process caches across
-    sessions, so each client gets what it asked for and an omitted knob is restored to the
-    value the run trained with rather than inherited from the previous client.
+    columns, slices, action_filter) and its robot's observation schema arrive here, so
+    every field and column decision is made once, on this side, and the client is told
+    only which columns to buffer and at which offsets. Model knobs (a flow model's
+    `num_flow_steps`, say) arrive as `model_overrides` and pick the cached build.
     """
-    from thesis.experiments.eval.chunking import SAMPLING_KNOBS, ChunkDriver
+    from thesis.experiments.eval.chunking import ChunkDriver
 
     keys = ("image_size", "columns", "slices", "action_filter", "execute_len", "task",
-            "goal_state", *SAMPLING_KNOBS)
+            "goal_state")
     model, step = load_model(msg["run"], device, cache,
                              overrides=msg.get("model_overrides") or ())
     cfg = {k: msg.get(k) for k in keys}
@@ -119,8 +116,7 @@ def handle_init(msg, device, cache):
     elif msg.get("act") is not None:
         raise ValueError(f"{type(model).__name__} has one way to act; it takes no eval actor")
     driver = ChunkDriver(model, cfg, msg["obs_features"])
-    print(f"session: execute_len={driver.execute_len} "
-          + " ".join(f"{k}={v}" for k, v in driver.sampling.items()), flush=True)
+    print(f"session: execute_len={driver.execute_len}", flush=True)
     return driver, {
         "ok": True,
         "run": msg["run"],
@@ -128,7 +124,6 @@ def handle_init(msg, device, cache):
         "columns": driver.columns,
         "offsets": driver.offsets,
         "execute_len": driver.execute_len,
-        "sampling": driver.sampling,
         # only the client knows where an episode started, so it is told which offsets to
         # send rather than the server guessing
         "action_offsets": driver.action_offsets,

@@ -175,7 +175,7 @@ def test_fingerprint_ignores_encoders_the_cache_never_runs():
     used_only = cache_fingerprint(encoder_specs={"enc": {"type": "vit"}}, **base)
     with_codec = cache_fingerprint(
         encoder_specs={"enc": {"type": "vit"},
-                       "act_enc": {"type": "chunk_mlp", "in_dim": 7}},
+                       "act_enc": {"type": "mlp", "in_dim": 7}},
         **base,
     )
     assert used_only == with_codec

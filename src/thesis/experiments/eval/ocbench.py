@@ -66,14 +66,13 @@ class OCBenchEval:
                          beside the third-person one, at `video_stride`; null (the default) records every
                          camera the policy reads. Needs `pixel_cameras`.
       holdout            also report the held-out loss (needs dataset.validation_split).
-    plus the ChunkDriver knobs every rollout backend takes (execute_len, num_flow_steps,
-    cfg_scale, image_size, columns, server, ...).
+    plus the ChunkDriver knobs every rollout backend takes (execute_len, image_size,
+    columns, server, model_overrides, ...).
     """
 
     def __init__(self, cfg, make_env=make_ocbench):
         self.cfg = cfg
         self.checkpoint_step = None
-        self.sampling = {}
         self._make_env = make_env
 
     def _env_spec(self):
@@ -131,7 +130,6 @@ class OCBenchEval:
     def _make_driver(self, model, obs_features, num_envs):
         if not self.cfg.get("server"):
             driver = make_driver(model, self.cfg, obs_features)
-            self.sampling = driver.sampling
             return driver, BatchDriver(driver, num_envs)
         if num_envs != 1:
             raise ValueError(
@@ -140,7 +138,6 @@ class OCBenchEval:
             )
         driver = RemoteDriver(self.cfg, obs_features, self.cfg.get("run"))
         self.checkpoint_step = driver.checkpoint_step
-        self.sampling = driver.sampling
         return driver, _SerialBatch(driver)
 
     def run(self, model):

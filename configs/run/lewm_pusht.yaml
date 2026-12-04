@@ -1,7 +1,0 @@
-# @package _global_
-# Flat LeWorldModel on the LeWM Push-T expert data: H-JEPA's level 1 alone, the baseline the
-# hierarchy is measured against on the same data, encoder and planner.
-defaults:
-  - hjepa_pusht
-  - override /algorithm: lewm_pusht
-  - _self_

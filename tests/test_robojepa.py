@@ -58,7 +58,7 @@ def spec(window=None, views=2):
                         "token_out": {"type": "linear", "norm": "layernorm"}},
     }
     model = dict(model_dim=16, depth=2, num_heads=2, block="prenorm", qk_norm="rmsnorm",
-                 final_norm="rmsnorm", init="robojepa", causal=True, attn_backend="sdpa",
+                 final_norm="rmsnorm", init="scaled_trunc_normal", causal=True, attn_backend="sdpa",
                  attention_window=window,
                  embodiment={"field": "embodiment_id", "num": 4, "streams": ["frames"]},
                  camera={"field": "view_id", "num": 7, "streams": ["frames"],
@@ -161,7 +161,7 @@ def algorithm_cfg(steps_eval=4):
         "encoders": {
             "pix": {"type": "vit", "in_channels": 3, "dim": 8, "patch_size": 8, "depth": 1,
                     "num_heads": 2, "img_size": 16, "pooling": "cls"},
-            "vision": {"type": "layernorm", "input": "pix"},
+            "vision": {"type": "norm", "input": "pix"},
             "act": {"type": "embodiment_linear", "in_dim": 4, "out_dim": 16, "num": 4},
         },
         "conditioning": {

@@ -3,7 +3,7 @@
 # data): one world, random goal states, success claimed by the model's value. A cube off
 # the table is an intervention.
 #
-#   python main.py run=gc_ocbench_state [algorithm=gc_<method>]
+#   python main.py run=goal_ocbench_state [algorithm=gc_<method>]
 defaults:
   - override /experiment: goal
   - override /algorithm: gc_gcsearch

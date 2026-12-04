@@ -151,9 +151,9 @@ def _codec_model(enc_dim=4):
          "chunk_len": 8, "encoder": "act_enc", "decoder": "act_dec", "fps": 30,
          "block_size": 1},
         encoders={
-            "act_enc": {"type": "chunk_mlp", "in_dim": enc_dim, "in_steps": 8, "out_dim": 64,
+            "act_enc": {"type": "mlp", "in_dim": enc_dim, "in_steps": 8, "out_dim": 64,
                         "out_steps": 1, "hidden_dim": 32, "depth": 2, "norm": "layer"},
-            "act_dec": {"type": "chunk_mlp", "in_dim": 64, "in_steps": 1, "out_dim": 4,
+            "act_dec": {"type": "mlp", "in_dim": 64, "in_steps": 1, "out_dim": 4,
                         "out_steps": 8, "hidden_dim": 32, "depth": 2, "norm": "layer"},
         },
     )

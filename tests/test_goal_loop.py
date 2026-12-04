@@ -176,16 +176,16 @@ def test_replay_serves_the_rows_every_method_reads(name, env):
 
 
 def test_practice_acts_records_and_trains(tmp_path):
-    from thesis.experiments.generic import GoalExperiment
+    from thesis.experiments import Experiment
     from thesis.experiments.goal.practice import Practice
 
-    cfg = compose_run("gc_pusht_practice", "algorithm=gc_gcbc", *small_overrides(),
+    cfg = compose_run("goal_pusht_practice", "algorithm=gc_gcbc", *small_overrides(),
                       "experiment.practice.demos=null", "experiment.practice.success=env",
                       "experiment.practice.decisions=6", "experiment.practice.budget=3",
                       "experiment.practice.num_envs=2", "experiment.practice.steps_between_episodes=2",
                       "experiment.practice.batch=8", "experiment.practice.eval_every=100",
                       "eval.tasks=4", "eval.budget=2")
-    p = Practice(GoalExperiment(cfg, tmp_path))
+    p = Practice(Experiment(cfg, tmp_path))
     assert p.model.norm_stats is not None
     before = [x.detach().clone() for x in p.model.parameters()]
     p.loop()
@@ -198,13 +198,13 @@ def test_practice_acts_records_and_trains(tmp_path):
 
 
 def test_practice_continues_each_world_where_it_stopped(tmp_path):
-    from thesis.experiments.generic import GoalExperiment
+    from thesis.experiments import Experiment
     from thesis.experiments.goal.practice import Practice
 
-    cfg = compose_run("gc_pusht_practice", "algorithm=gc_gcbc", *small_overrides(),
+    cfg = compose_run("goal_pusht_practice", "algorithm=gc_gcbc", *small_overrides(),
                       "experiment.practice.demos=null", "experiment.practice.success=env",
                       "experiment.practice.budget=2", "~eval")
-    p = Practice(GoalExperiment(cfg, tmp_path))
+    p = Practice(Experiment(cfg, tmp_path))
     p.episode()
     last = p.replay.data("observation.state")[-1].clone()
     p.episode()
@@ -215,13 +215,13 @@ def test_practice_continues_each_world_where_it_stopped(tmp_path):
 def test_collect_writes_a_dataset_the_replay_buffer_reads(tmp_path):
     pytest.importorskip("lerobot")
     from thesis.datasets.replay import load_lerobot_episodes
-    from thesis.experiments.generic import GoalExperiment
+    from thesis.experiments import Experiment
     from thesis.experiments.goal.collect import run as collect
     from thesis.utils.checkpoint import save_checkpoint
 
     root = tmp_path / "data"
-    cfg = compose_run("gc_pusht", "algorithm=gc_gcbc", *small_overrides())
-    exp = GoalExperiment(cfg, tmp_path)
+    cfg = compose_run("goal_pusht", "algorithm=gc_gcbc", *small_overrides())
+    exp = Experiment(cfg, tmp_path)
     model = exp._build_algo()
     model.norm_stats, model.norm_method = default_stats(pusht()), "mean_std"
     save_checkpoint(model, torch.optim.SGD(model.parameters(), lr=0.0), tmp_path / "ck", 0, config=cfg)
@@ -230,7 +230,7 @@ def test_collect_writes_a_dataset_the_replay_buffer_reads(tmp_path):
                       f"experiment.collect.root={root}", "experiment.collect.episodes=3",
                       "experiment.collect.batch=2", "experiment.collect.budget=2",
                       "experiment.collect.keep_failures=true", "experiment.collect.actor={type: model}")
-    collect(GoalExperiment(cfg, tmp_path, ckpt_path=ck))
+    collect(Experiment(cfg, tmp_path, ckpt_path=ck))
     eps = load_lerobot_episodes("local/data", ["observation.state", "action"], root=root)
     assert len(eps) == 3
     for ep in eps:
@@ -311,19 +311,19 @@ def _goal_dataset(root):
 def test_training_scores_the_model_in_the_simulator_every_eval_every_steps(tmp_path, monkeypatch):
     pytest.importorskip("lerobot")
     import thesis.experiments.training.base as training
-    from thesis.experiments.generic import GoalExperiment
+    from thesis.experiments import Experiment
 
     _goal_dataset(tmp_path / "data")
     logged = []
     monkeypatch.setattr(training, "log_eval", lambda result, step=None: logged.append((step, result.metrics)))
-    cfg = compose_run("gc_pusht", "algorithm=gc_gcbc", *small_overrides(),
+    cfg = compose_run("goal_pusht", "algorithm=gc_gcbc", *small_overrides(),
                       "dataset.repo_id=local/goal_tiny", f"dataset.root={tmp_path / 'data'}",
                       "dataset.device=cpu", "experiment.tasks=[training]",
                       "experiment.max_steps=4", "experiment.eval_every=2", "experiment.save_every=0",
                       "experiment.batch_size=8", "experiment.num_workers=0",
                       "experiment.mixed_precision=no", "experiment.lr_warmup_steps=1",
                       "eval.tasks=4", "eval.budget=2")
-    exp = GoalExperiment(cfg, tmp_path / "out")
+    exp = Experiment(cfg, tmp_path / "out")
     exp.training()
     steps = [s for s, _ in logged]
     assert steps[:2] == [2, 4]

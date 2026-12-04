@@ -34,11 +34,9 @@ The Genesis pipeline, end to end (each a run config):
 
 ```
 python main.py run=b601_genesis_demos                                   # 1000 scripted demos
-THESIS_SKIP_ARTIFACTS=1 python main.py run=gc_b601_genesis [algorithm=gc_<method>]  # goal-conditioned
-python main.py run=gc_b601_genesis_rollout load=<best.pt> eval.record_root=<dir>      # scored, recorded
-THESIS_SKIP_ARTIFACTS=1 python main.py run=ht_b601_genesis              # HT policy, frozen ResNet
-THESIS_SKIP_ARTIFACTS=1 python main.py run=ht_b601_genesis_finetune     # HT policy, ResNet trained
-python main.py run=b601_genesis_rollout_ht load=<best.pt> eval.record_root=<dir>
+THESIS_SKIP_ARTIFACTS=1 python main.py run=b601_genesis_train algorithm=gc_gcsearch algorithm/gc_env@algorithm=b601
+THESIS_SKIP_ARTIFACTS=1 python main.py run=b601_genesis_train                            # HT policy, frozen ResNet
+python main.py run=b601_genesis_rollout load=<best.pt> eval.record_root=<dir>              # scored, recorded
 ```
 
 Both rollout configs fix `robot.scene.seed`, so every method meets the same scenes. Demo
@@ -48,13 +46,12 @@ collection parallelizes: run several collectors with their own `eval.repo_id` an
 whole). Each episode's `report` (closest the gripper came to the cube, highest lift, closest
 the cube came to the target) says how far a failure got.
 
-## Model inputs and sampling
+## Model inputs and knobs
 
 | key | meaning |
 | --- | --- |
 | `execute_len` | steps of each predicted chunk to execute before replanning; null keeps the trained horizon |
-| `num_flow_steps` | Euler steps per replan; null keeps the trained value |
-| `cfg_scale` | classifier-free guidance scale; null keeps the trained value |
+| `model_overrides` | `algorithm.*` dotlist applied to the run's stored algorithm config before the model is built (locally, or by the server): any model knob, e.g. `algorithm.num_flow_steps=10` for a flow model |
 | `image_size` | `[H, W]` resize for the model's visual inputs, which must match the dataset config the model trained on; null keeps native size |
 | `columns` | `{model_field: dataset column}` remap, in the dataset backend's vocabulary. Default identity |
 | `slices` | `{model_field: name patterns}` keeping only some `observation.state` dims, matching the dataset backend's `slices` |

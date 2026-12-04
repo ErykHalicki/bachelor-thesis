@@ -1,4 +1,4 @@
-"""A2A flow sources (per-stream `source:` blocks), the chunk_mlp codec, and the ae_recon
+"""A2A flow sources (per-stream `source:` blocks), the mlp chunk codec, and the ae_recon
 term. The seed replaces the Gaussian x0 of a flow stream in training and rollout."""
 
 import pytest
@@ -53,7 +53,7 @@ def wam_cfg():
 
 
 def ae_cfg():
-    """The action chunk flows in a chunk_mlp codec latent, seeded from the encoded previous
+    """The action chunk flows in an mlp codec latent, seeded from the encoded previous
     chunk, with L1 recon grounding."""
     return _cfg({
         "action_chunk": {
@@ -67,9 +67,9 @@ def ae_cfg():
         {"type": "ae_recon", "stream": "action_chunk", "decoder": "act_dec",
          "weight": 1.0, "norm": "l1"},
     ],
-        act_enc={"type": "chunk_mlp", "in_dim": 2, "in_steps": 4, "out_dim": 32,
+        act_enc={"type": "mlp", "in_dim": 2, "in_steps": 4, "out_dim": 32,
                  "out_steps": 1, "hidden_dim": 32, "depth": 1},
-        act_dec={"type": "chunk_mlp", "in_dim": 32, "in_steps": 1, "out_dim": 2,
+        act_dec={"type": "mlp", "in_dim": 32, "in_steps": 1, "out_dim": 2,
                  "out_steps": 4, "hidden_dim": 32, "depth": 1})
 
 
@@ -90,8 +90,8 @@ def make_obs(b=2):
     }
 
 
-def test_chunk_mlp_shapes_and_chunk_independence():
-    enc = build_encoder({"type": "chunk_mlp", "in_dim": 2, "in_steps": 4, "out_dim": 8,
+def test_mlp_codec_shapes_and_chunk_independence():
+    enc = build_encoder({"type": "mlp", "in_dim": 2, "in_steps": 4, "out_dim": 8,
                          "out_steps": 3, "hidden_dim": 16, "depth": 1})
     x = torch.randn(5, 8, 2)
     z = enc(x)

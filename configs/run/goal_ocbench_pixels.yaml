@@ -5,7 +5,7 @@
 # visual datasets store frames, so every control step is a row; the replay buffer keeps
 # each rendered frame once.
 #
-#   python main.py run=gc_ocbench_pixels [algorithm=gc_<method>]
+#   python main.py run=goal_ocbench_pixels [algorithm=gc_<method>]
 defaults:
   - override /experiment: goal
   - override /algorithm: gc_gcsearch

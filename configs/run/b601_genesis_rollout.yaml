@@ -1,0 +1,13 @@
+# @package _global_
+# A checkpoint driving the Genesis B601 on 50 fixed scenes, scored by the simulator and
+# recorded. The model is rebuilt from the config the checkpoint embeds:
+#
+#   python main.py run=b601_genesis_rollout load=outputs/checkpoints/<run id>/best.pt eval.record_root=<dir>
+defaults:
+  - override /dataset: b601_genesis_pnp
+  - override /eval: b601_genesis_scored
+experiment:
+  tasks: [rollout]
+wandb:
+  mode: disabled
+  project: thesis-genesis

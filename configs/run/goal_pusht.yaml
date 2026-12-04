@@ -4,7 +4,7 @@
 # the simulator. The method is the algorithm (default gcsearch); every gc_<method> reads the
 # same data:
 #
-#   python main.py run=gc_pusht [algorithm=gc_gcbc|gc_flow_gcbc|gc_gciql|gc_hiql|gc_crl|gc_sac|gc_dreamer]
+#   python main.py run=goal_pusht [algorithm=gc_gcbc|gc_flow_gcbc|gc_gciql|gc_hiql|gc_crl|gc_sac|gc_dreamer]
 defaults:
   - override /experiment: goal
   - override /dataset: pusht_goal

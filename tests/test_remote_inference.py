@@ -150,20 +150,6 @@ def test_execute_len_override_crosses_the_wire(server, monkeypatch):
     assert len(server.model.values) == 1
 
 
-def test_sampling_overrides_cross_the_wire(server, monkeypatch):
-    """The server caches one model across sessions, so a knob the next client leaves
-    unset must fall back to the trained value, not inherit the previous client's."""
-    server.model.num_flow_steps, server.model.cfg_scale = 10, 1.0
-    cfg = remote_cfg(server, episodes=1, num_flow_steps=2, cfg_scale=1.5)
-    ev, _ = run_eval(cfg, FakeRobot(), None, monkeypatch, ["", "y"])
-    assert server.model.num_flow_steps == 2
-    assert server.model.cfg_scale == 1.5
-    assert ev.sampling == {"num_flow_steps": 2, "cfg_scale": 1.5}
-
-    run_eval(remote_cfg(server, episodes=1), FakeRobot(), None, monkeypatch, ["", "y"])
-    assert server.model.num_flow_steps == 10
-
-
 def test_action_filter_is_applied_server_side(server, monkeypatch):
     zigzag = torch.tensor([[0.0, 0.0], [3.0, -3.0], [0.0, 0.0], [3.0, -3.0]]).unsqueeze(0)
     server.model.predict = lambda obs: {"action": zigzag.clone()}

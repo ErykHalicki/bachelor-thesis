@@ -5,9 +5,8 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from thesis.experiments import build_experiment, exp_registry
 from thesis.experiments.base import BaseExperiment
-from thesis.experiments.smoke import SmokeExperiment
+from thesis.experiments import Experiment
 from thesis.experiments.training.base import TrainingMixin
 from thesis.utils.optim import build_lr_scheduler
 
@@ -45,28 +44,28 @@ def _cfg(conditioning=("observation",)):
 
 
 def test_smoke(tmp_path):
-    exp = SmokeExperiment(_cfg(), tmp_path)
+    exp = Experiment(_cfg(), tmp_path)
     exp.exec_task("training")
     exp.exec_task("validation")
     assert (tmp_path / "model.pt").exists()
 
 
 def test_modality_handshake_fails(tmp_path):
-    exp = SmokeExperiment(_cfg(conditioning=("observation", "language")), tmp_path)
+    exp = Experiment(_cfg(conditioning=("observation", "language")), tmp_path)
     with pytest.raises(ValueError, match="lacks modalities"):
         exp.exec_task("training")
 
 
 def test_exec_task_unknown_raises(tmp_path):
     with pytest.raises(ValueError, match="not defined"):
-        SmokeExperiment(_cfg(), tmp_path).exec_task("nonexistent")
+        Experiment(_cfg(), tmp_path).exec_task("nonexistent")
 
 
 @pytest.mark.parametrize("task", ["training", "validation"])
 def test_task_loads_checkpoint(tmp_path, task):
-    SmokeExperiment(_cfg(), tmp_path).exec_task("training")
+    Experiment(_cfg(), tmp_path).exec_task("training")
     ckpt = tmp_path / "model.pt"
-    SmokeExperiment(_cfg(), tmp_path, ckpt_path=ckpt).exec_task(task)
+    Experiment(_cfg(), tmp_path, ckpt_path=ckpt).exec_task(task)
     assert ckpt.exists()
 
 
@@ -88,15 +87,3 @@ def test_lr_schedule_advances_past_warmup():
     for _ in range(5000):
         sched.step()
     assert abs(sched.get_last_lr()[0] - start) > 1e-6
-
-
-def test_build_experiment_returns_registered_class():
-    exp = build_experiment(OmegaConf.create({"experiment": {"_name": "smoke"}}), output_dir="runs")
-    assert exp.__class__.__name__ == "SmokeExperiment"
-
-
-def test_every_experiment_yaml_is_registered():
-    # a yaml missing from exp_registry fails only at runtime on the cluster
-    yamls = {p.stem for p in (Path(__file__).parent.parent / "configs" / "experiment").glob("*.yaml")}
-    missing = yamls - set(exp_registry)
-    assert not missing, f"experiment yamls without a registry entry: {sorted(missing)}"

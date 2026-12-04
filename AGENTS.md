@@ -6,7 +6,7 @@
 scripts | debug      scripts, job files and one-off tools | hardware checks
 experiments          the Hydra runs main.py builds: training, evaluation, rollouts and recording, goal practice and collection
 algorithms | envs    models, losses, policies | environments, scripted experts, teleoperators
-planning             CEM, MPC, gradient and hierarchical planners
+planning             actors over a model: policy, CEM/MPC, hierarchical, MCTS
 datasets             recorded data: LeRobot, OCBench, Push-T states
 utils                checkpoints, normalization, cameras, streaming, sessions
 ```

@@ -338,7 +338,16 @@ class RolloutLoss(nn.Module):
         return sum(means[1:]) / self.steps
 
 
-class AEReconLoss(nn.Module):
+class SharedDecoder:
+    """`self.decoder`: an `encoders:` module held by reference, not registered, so a
+    checkpoint stores it once, under `encoders.`."""
+
+    @property
+    def decoder(self):
+        return self._shared[0]
+
+
+class AEReconLoss(SharedDecoder, nn.Module):
     """Autoencoder reconstruction over one predict stream (A2A's L_AE): decode the
     stream's ENCODER latent -- the same x1 the flow term regresses toward -- back through
     `decoder` and penalize the error against the raw window (`ctx["raw"]`, the stream's
@@ -349,25 +358,48 @@ class AEReconLoss(nn.Module):
     `decoder` is a shared reference to an `encoders:` entry (usually the same module the
     stream names as its `decoder:`), so this term trains the exact codec inference uses.
     `norm` picks l1 (the A2A paper's choice, default) or mse.
+
+    The same term is the pixel probe: a `pixel_decoder` on a frozen model's stream (with
+    `trainable:` naming only the decoder) learns a fixed readout of that latent, scored in
+    [0, 1] per-pixel units against the frame each step is at (`target_frames`).
     """
+
+    reads_pred = False
 
     def __init__(self, stream, decoder, weight, norm="l1"):
         super().__init__()
         assert norm in ("l1", "mse"), f"unknown ae_recon norm '{norm}'"
         self.streams = [stream]
         self.stream = stream
-        self.decoder = decoder
+        self._shared = [decoder]
         self.weight = weight
         self.norm = norm
         self.label = f"ae_{stream}"
 
     def forward(self, ctx):
-        recon = self.decoder(ctx["latent"][self.stream])
+        recon = self.decoder(ctx["latent"][self.stream]).float()
         raw = ctx["raw"][self.stream]
+        if recon.ndim == 5:
+            raw = target_frames(raw, recon.shape)
         return F.l1_loss(recon, raw) if self.norm == "l1" else F.mse_loss(recon, raw)
 
 
-class IntegrationLoss(nn.Module):
+def target_frames(raw, shape):
+    """A stream's raw (B, rows, C, H, W) window -> the frame each decoded step is at, resized
+    to the decoder's `shape` (B, steps, C, H, W). An encoder reading several rows per step
+    (a V-JEPA tubelet) describes the last of them."""
+    steps = shape[1]
+    if raw.shape[1] != steps:
+        if raw.shape[1] % steps:
+            raise ValueError(f"{raw.shape[1]} raw rows do not split into {steps} decoded steps")
+        raw = raw.unflatten(1, (steps, raw.shape[1] // steps))[:, :, -1]
+    if tuple(raw.shape[-2:]) != tuple(shape[-2:]):
+        raw = F.interpolate(raw.flatten(0, 1), size=tuple(shape[-2:]), mode="bilinear",
+                            antialias=True).unflatten(0, raw.shape[:2])
+    return raw
+
+
+class IntegrationLoss(SharedDecoder, nn.Module):
     """Inference-consistency over one flow stream: score the endpoint the SAMPLER produces,
     not the velocity at a random t.
 
@@ -397,7 +429,7 @@ class IntegrationLoss(nn.Module):
         )
         self.streams = [stream]
         self.stream = stream
-        self.decoder = decoder
+        self._shared = [decoder]
         self.weight = weight
         self.norm = norm
         self.units = units
@@ -508,6 +540,8 @@ class SIGRegLoss(nn.Module):
     legal but a square linear head starts as the identity, so supply and demand watch
     nearly the same tensor.
     """
+
+    reads_pred = False
 
     CONCAT_DIMS = {"batch": 0, "temporal": 1, "spatial": 2}
 

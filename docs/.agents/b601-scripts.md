@@ -232,8 +232,8 @@ python main.py run=b601_irl load=<run_id> eval.server=<gpu-box>:8080
 
 (`run/b601_irl` is the real-arm rollout of whatever run `load=` names: the rig, the `irl/*`
 prefix and eval-only tasks come from it, and the model plus the data contract come from that
-run's stored config. A training arm whose own config selects a b601 eval (e.g. `flow_wam_b601_pnpt` with
-`eval=b601_pnpt`) also works, with `experiment.tasks=[validation]` spelled out.)
+run's stored config. Any training command that selects a b601 eval (e.g. `eval=b601_pnpt`) also
+works, with `experiment.tasks=[validation]` spelled out.)
 
 Everything else about the rollout is unchanged — same episode controls, same
 human success tagging, same homing between episodes, same wandb write-back — and

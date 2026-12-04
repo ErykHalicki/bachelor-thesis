@@ -46,7 +46,7 @@ class ReconstructionEval(OfflineEval):
 
     The metrics are OfflineEval's, so `eval/loss` stays comparable with `train/loss`, with
     a PSNR per stream derived from it: the decoder's loss terms are a plain per-pixel MSE
-    in [0, 1] units (see algorithms/latent_decoder.py), which makes -10*log10(mse) the
+    in [0, 1] units (`ae_recon` on an image decoder), which makes -10*log10(mse) the
     honest dB figure and saves a second pass over the split to compute it.
 
     The panel is drawn from a fixed, seeded set of held-out samples and cached, and the
@@ -58,9 +58,7 @@ class ReconstructionEval(OfflineEval):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.panel_rows = int(cfg.get("panel_rows", 6))
-        self.ar_windows = int(cfg.get("ar_windows", 0))
         self._panel_batch = None
-        self._ar_batches = None
 
     def _samples(self, dataset):
         import torch
@@ -83,7 +81,7 @@ class ReconstructionEval(OfflineEval):
         # a world-model probe also scores the decoded ROLLOUT against the real future
         # frames, over the same split and seed as the loss pass -- the decoder metrics
         # above bound what the latent keeps, these bound what the predictor gets right
-        if hasattr(model, "prediction_errors"):
+        if getattr(model, "_trunk_streams", lambda: [])():
             from torch.utils.data import DataLoader
 
             loader = DataLoader(
@@ -121,7 +119,7 @@ class ReconstructionEval(OfflineEval):
             raise ValueError(
                 f"the reconstruction eval renders what a model decodes, which "
                 f"{type(model).__name__} does not do; it needs a `reconstruct(batch)` "
-                f"(algorithm=latent_decoder or wam_decoder), or use eval=holdout for the "
+                f"(a generic_model with `ae_recon` terms), or use eval=holdout for the "
                 f"loss alone"
             )
         device = next(model.parameters()).device
@@ -135,45 +133,4 @@ class ReconstructionEval(OfflineEval):
             decoded = model.reconstruct(batch)
         for name, columns in decoded.items():
             result.images[name] = panel(columns)
-
-        # the same panel, autoregressively over consecutive windows: window k's context
-        # comes from window k-1's predictions, so the columns show compounding error
-        if self.ar_windows > 1 and hasattr(model, "reconstruct_ar"):
-            batches = [
-                {k: v.to(device) if torch.is_tensor(v) else v for k, v in b.items()}
-                for b in self._ar_samples(self._build(model), model)
-            ]
-            with torch.random.fork_rng(devices=devices):
-                torch.manual_seed(self.seed)
-                decoded = model.reconstruct_ar(batches)
-            for name, columns in decoded.items():
-                result.images[f"{name}_ar"] = panel(columns)
         return result
-
-    def _ar_samples(self, dataset, model):
-        """`ar_windows` aligned batches, each one prediction-horizon later: rows are
-        held-out moments whose whole 3-window future exists inside one episode."""
-        import torch
-        from torch.utils.data import default_collate
-
-        if self._ar_batches is not None:
-            return self._ar_batches
-        src = dataset
-        while not hasattr(src, "_index") and hasattr(src, "dataset"):
-            src = src.dataset
-        by_frame = {entry[0]: i for i, entry in enumerate(src._index)}
-        episode = {entry[0]: entry[2] for entry in src._index}
-        stride = model.ar_window_stride()
-        frames = sorted(by_frame)
-        good = [f for f in frames
-                if all(f + k * stride in by_frame
-                       and episode[f + k * stride] == episode[f]
-                       for k in range(self.ar_windows))]
-        generator = torch.Generator().manual_seed(self.seed)
-        picked = [good[int(i)] for i in
-                  torch.randperm(len(good), generator=generator)[: self.panel_rows]]
-        self._ar_batches = [
-            default_collate([dataset[by_frame[f + k * stride]] for f in picked])
-            for k in range(self.ar_windows)
-        ]
-        return self._ar_batches

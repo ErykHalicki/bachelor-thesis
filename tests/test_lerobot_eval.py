@@ -362,21 +362,3 @@ def test_panels_are_opt_out_individually(monkeypatch, over, names):
     started = capture_stream(monkeypatch)
     run_eval(_cfg(episodes=1, **over), FakeRobot(), FakePolicy(), monkeypatch, ["", "y"])
     assert [p.name for p in started["panels"]] == names
-
-
-@pytest.mark.parametrize("over,expected", [
-    ({"num_flow_steps": 2, "cfg_scale": 1.5}, (2, 1.5)),
-    ({}, (10, 1.0)),
-])
-def test_sampling_overrides_reach_the_model(monkeypatch, over, expected):
-    model = FakePolicy()
-    model.num_flow_steps, model.cfg_scale = 10, 1.0
-    run_eval(_cfg(**over), FakeRobot(), model, monkeypatch, ["", "", "", ""])
-    assert (model.num_flow_steps, model.cfg_scale) == expected
-
-
-def test_zero_flow_steps_is_a_clear_error(monkeypatch):
-    model = FakePolicy()
-    model.num_flow_steps = 10
-    with pytest.raises(ValueError, match="num_flow_steps"):
-        run_eval(_cfg(num_flow_steps=0), FakeRobot(), model, monkeypatch, [""])

@@ -125,10 +125,11 @@ their one state token per chunk.
 `algorithm.encoders` declares named encoder modules; a spec entry's `encoder:` key names the
 one that turns its raw field into trunk-ready tokens. Types: `vit` (from scratch, trained end
 to end), `vjepa2` (pretrained V-JEPA 2.1 video backbone, any published size via `arch`),
-`resnet` (torchvision ResNet, optional ImageNet weights), `linear` / `mlp` (projection
-heads), `chunk_mlp` (chunk-level codec, `in_steps` rows in, `out_steps` out), `reshape`
-(the same regrouping with no network: an exact, parameter-free bijection between rows and
-features), `attentive_pool` (learned-query pooling, the CLS a backbone never had),
+`resnet` (torchvision ResNet, optional ImageNet weights), `levjepa`, `mlp` (projection
+heads, `depth: 0` a single Linear; with `in_steps`/`out_steps` a chunk-level codec),
+`norm` (`kind: layer | batch`), `embodiment_linear` (a projection per embodiment id),
+`reshape` (the codec's regrouping with no network: an exact, parameter-free bijection
+between rows and features), `attentive_pool` (learned-query pooling, the CLS a backbone never had),
 `pixel_decoder` (latents back to an image — see Pixel probes below), `smolvlm` (stub). Two
 keys every entry understands make them composable:
 
@@ -141,7 +142,7 @@ keys every entry understands make them composable:
 ```yaml
 encoders:
   vjepa: { type: vjepa2, arch: vit_large, checkpoint: /path/to/vjepa21.pt, crop_size: 96 }
-  head:  { type: linear, input: vjepa, in_dim: 1024, out_dim: 256 }
+  head:  { type: mlp, depth: 0, input: vjepa, in_dim: 1024, out_dim: 256 }
 conditioning:
   pixel_context: { from: observation.images.pixels, encoder: head, dim: 256, ... }
 ```
@@ -385,70 +386,61 @@ latent, never a prediction. See `algorithms/losses.py`.
 
 ## Pixel probes
 
-Two algorithms exist only to answer what a latent is holding, by decoding it back to an
-image with a `pixel_decoder` (learnable per-patch queries cross-attending the latent; see
-`algorithms/pixel_decoder.py`). Neither ever feeds a policy — they are diagnostics, and both
-run under the `decoder` experiment (`experiments/decoder.py`), which adds one key:
-`encoder_init: <run id | .pt>`, the finished run being probed. Their eval is the
-`reconstruction` backend (`experiments/eval/reconstruction.py`): the held-out loss, a PSNR
-per stream, and a panel image per decoded stream logged to wandb. No probe configs ship in
-`configs/`; a probe needs `experiment/decoder.yaml`, an `eval/` config with
-`backend: reconstruction`, and a `latent_decoder` or `wam_decoder` algorithm config.
-
-| algorithm | decodes | panel columns |
-| --- | --- | --- |
-| `latent_decoder` | an encoder's output | `frame \| decoded latent` |
-| `wam_decoder` | a frozen world model's encoded **and predicted** latents | `frame \| decoded latent \| decoded prediction` |
-
-Each panel row is one held-out sample, drawn from a fixed seeded subset so successive
-evals show the same frames. Reading the columns pairwise is the point: frame against
-decoded latent is what the encoder threw away, decoded latent against decoded prediction is
-what the predictor got wrong.
-
-`encoder_init` brings across both halves of the model being probed, so a probe config never
-restates one: the **weights** (every parameter the two share, by name — encoders and trunk
-— plus the normalization stats they trained under) and, for a run id, the **stored
-algorithm config**, which supersedes what the probe composed. That is the same guarantee
-post-hoc eval gives: the probe measures what actually trained, not what the yaml says
-today. A local `.pt` carries no config, so there the composed one stands, as it does when
-wandb cannot be reached (with a warning).
-
-`latent_decoder` reuses the two spec sections directly — `conditioning:` is the latent,
-`predict:` is the frame it came from, and each predict entry names both (`input:` a
-conditioning stream, `decoder:` an `encoders:` entry). That is the arm for a stack no run
-declares, such as a bare pretrained V-JEPA grid.
-
-`wam_decoder` declares nothing but the probe: it composes the WAM's algorithm config
-(`defaults: [flow_wam_b601, _self_]`) and adds its decoders to that `encoders:` map, a `decode:`
-section, and its own losses.
+A pixel probe answers what a latent is holding by decoding it back to an image with a
+`pixel_decoder` (learnable per-patch queries cross-attending the latent; see
+`algorithms/pixel_decoder.py`). It is not its own algorithm: it is a `generic_model` config
+with a decoder added to `encoders:`, an `ae_recon` term per stream to decode, and
+`trainable:` naming only the decoders.
 
 ```yaml
-decode:
-  scene: {stream: scene_future, decoder: decode_scene}   # a predict stream: all 3 columns
+# with experiment.init_from=<run id>: a delta on that run's stored algorithm config
+encoders:
+  decode_scene: {type: pixel_decoder, in_dim: 1024, tokens_per_step: 1, img_size: 224}
+trainable: [decode_scene]                 # everything else frozen, held in eval mode
 losses:
-  - {type: prediction, stream: scene, weight: 1.0}       # only decoders may be named
+  - {type: ae_recon, stream: scene_future, decoder: decode_scene, norm: mse}
 ```
 
-Naming a *conditioning* stream instead renders the two columns an encoder probe can show,
-so the encoder-only question needs no separate run — it is already the middle column.
+`trainable:` overrides whatever `frozen:` the probed run's config declared: its encoders
+were legitimately training there, and here a decoder's gradient would move the
+representation being measured. The decoder trains on the *encoded* latent, never on a
+prediction, or the prediction column would flatter the model. No term reads the trunk, so
+a training step is encode + decode. `ae_recon` scores an image decoder in [0, 1] per-pixel
+units against the frame each step is at, resized to the decoder's output; it may name a
+conditioning stream (an encoder alone) or a predict stream. A decoder's `in_dim` and
+`tokens_per_step` must match its stream's `dim` and tokens per step, checked at build.
 
-Only the decoders train. `freeze_world_model` (default true) freezes everything else and
-pins the trunk and encoders in eval mode, overriding whatever `frozen:` the probed run's
-config declared: those encoders were legitimately training there, and here a decoder's
-gradient would move the representation being measured. Decoders train on the *encoded*
-latent, never on a prediction, or the third column would flatter the model. A decoder's
-`in_dim` and `tokens_per_step` must match its stream's `dim` and grid area; both are
-checked at build time and in `tests/test_configs.py`.
+`experiment.init_from: <run id | .pt>` names the finished run being probed (any experiment
+takes it; fine-tuning is the same key). It brings across both halves of that model: the
+**weights** (every parameter the two share, by name, plus the normalization stats they
+trained under) and, for a run id, the **stored algorithm config**, which becomes the base
+the local `algorithm:` is merged onto as a delta. A local `.pt` carries no config, so
+there the composed one stands, as it does when wandb cannot be reached (with a warning).
+
+The eval is the `reconstruction` backend (`experiments/eval/reconstruction.py`): the
+held-out loss, a PSNR per stream, and a panel per decoded stream, one held-out sample per
+row from a fixed seeded subset:
+
+| stream decoded | panel columns |
+| --- | --- |
+| a conditioning stream | `frame \| decoded latent` |
+| a predict stream | `frame \| decoded latent \| decoded prediction` |
+
+Frame against decoded latent is what the encoder threw away; decoded latent against decoded
+prediction (a full rollout) is what the predictor got wrong. For a predict stream the eval
+also logs `loss/pred_<stream>` and its PSNR over the split.
 
 ## Experiment-owned knobs
 
 Training tuning lives in `experiment/`, not in the algorithm spec. `execute_len` in the
 algorithm yaml sets how much of a predicted action chunk eval executes per replan.
 
-`execute_len`, `num_flow_steps` and `cfg_scale` are also eval knobs (`eval/b601.yaml`),
-where `null` keeps the algorithm yaml's value. A post-hoc eval replaces the whole algorithm
-section with the config its run stored, so editing the algorithm yaml after training does
-nothing — the eval override is what changes a finished run, and it is the only one that
-reaches an inference server, which never sees the client's algorithm config at all.
+A post-hoc eval replaces the whole algorithm section with the config its run stored, so
+editing the algorithm yaml after training does nothing. What changes a finished run is an
+`algorithm.*` override: on the CLI, or in the eval config's `model_overrides` list (e.g.
+`[algorithm.num_flow_steps=10]` for a flow model, in `eval/b601.yaml`). Both are applied to
+the stored config before the model is built, and both reach an inference server, which never
+sees the client's algorithm config. `execute_len` is the eval's own knob: how much of a
+predicted chunk runs before replanning.
 
 Every key of a real-robot rollout eval: [lerobot-eval-knobs.md](lerobot-eval-knobs.md).

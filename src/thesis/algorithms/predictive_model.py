@@ -346,9 +346,9 @@ class PredictiveModel(BaseAlgorithm):
         self._raw_loss_streams_scored = _raw_streams(
             [term for term, keep in zip(loss_cfg, scored) if keep]
         )
-        unknown = self._raw_loss_streams - set(self.predict_spec)
+        unknown = self._raw_loss_streams - set(self.predict_spec) - set(self.conditioning)
         if unknown:
-            raise ValueError(f"ae_recon names {sorted(unknown)}, not predict streams")
+            raise ValueError(f"ae_recon names {sorted(unknown)}, not spec streams")
 
         # every integration term reads one shared solve, so num_steps is one setting
         self._integration = None
@@ -513,7 +513,7 @@ class PredictiveModel(BaseAlgorithm):
         entries = {**dict(self.conditioning), **dict(self.predict_spec), **self._parts,
                    **self._source_entries}
         for name, spec in entries.items():
-            if has_data(spec) and name not in cacheable:
+            if has_data(spec) and (name not in cacheable or name in self._raw_loss_streams):
                 needed.update(spec_fields(name, spec))
         return needed
 
@@ -830,9 +830,12 @@ class PredictiveModel(BaseAlgorithm):
         # `via: null` streams some net reads as its own tokens (GenericModel `nets:`)
         tokens = {**clean, **{k: v for k, v in hidden.items()
                               if k in getattr(self, "token_inputs", ())}}
-        # a paradigm with `scale:` streams also returns their raw residual scales
-        pred, target, *scale = self._forward_train(tokens, sources, cond, targets,
-                                                   seeds=seeds, **extra)
+        # a paradigm with `scale:` streams also returns their raw residual scales; when no
+        # term this pass runs reads predictions (a decoder probe), the trunk is not run
+        pred, target, scale = {}, {}, []
+        if self._trunk_needed():
+            pred, target, *scale = self._forward_train(tokens, sources, cond, targets,
+                                                       seeds=seeds, **extra)
         ctx = {"latent": latent, "pred": pred, "target": target, "model": self,
                "sample": {n: batch[f"sample.{n}"] for n in self.samples if f"sample.{n}" in batch}}
         if scale and scale[0]:
@@ -841,7 +844,7 @@ class PredictiveModel(BaseAlgorithm):
         # read as a prediction of the next step (input position p predicts target p)
         copy = {name: latent[spec["input"]] for name, spec in self.predict_spec.items()
                 if spec.get("type") == "direct" and spec.get("input") in latent
-                and latent[spec["input"]].shape == target[name].shape}
+                and name in target and latent[spec["input"]].shape == target[name].shape}
         if copy:
             ctx["copy"] = copy
         target_valid = {}
@@ -876,10 +879,11 @@ class PredictiveModel(BaseAlgorithm):
         raw_streams = (self._raw_loss_streams_scored if self.training
                        else self._raw_loss_streams)
         if raw_streams:
-            ctx["raw"] = {
-                name: self._raw(name, self.predict_spec[name], batch).float()
-                for name in raw_streams
-            }
+            specs = {**self.conditioning, **self.predict_spec}
+            ctx["raw"] = {}
+            for name in raw_streams:
+                raw = self._raw(name, specs[name], batch)
+                ctx["raw"][name] = raw.float() / 255 if raw.dtype == torch.uint8 else raw.float()
         if self._integration is not None and (
             self._integration["scored"] or not self.training
         ):
@@ -972,6 +976,12 @@ class PredictiveModel(BaseAlgorithm):
         var = ((z - mu).square() * w).sum(dim, keepdim=True) / (n - 1).clamp_min(1)
         ok = (n > 1).expand_as(var)
         return var[ok].mean() if ok.any() else None
+
+    def _trunk_needed(self):
+        """Whether a term this pass runs reads the trunk's predictions (`reads_pred`, true
+        unless a term scores encoder latents alone, as `ae_recon` and `sigreg` do)."""
+        return any(getattr(term, "reads_pred", True) for term in self.loss_terms
+                   if not (self.training and term.weight == 0.0))
 
     def loss(self, batch):
         ctx = self._build_context(batch)

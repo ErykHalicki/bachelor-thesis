@@ -1,26 +1,29 @@
 from .base import BaseExperiment
-from .decoder import DecoderExperiment
-from .generic import GenericExperiment, GoalExperiment
-from .smoke import SmokeExperiment
+from .eval.base import EvalMixin
+from .training.base import TrainingMixin
 
-exp_registry = dict(
-    base=GenericExperiment,
-    smoke=SmokeExperiment,
-    decoder=DecoderExperiment,
-    robojepa=GenericExperiment,
-    oxe_policy=GenericExperiment,
-    goal=GoalExperiment,
-)
+
+class Experiment(TrainingMixin, EvalMixin, BaseExperiment):
+    """The one experiment: `experiment.tasks` names the stages it runs, each a method.
+
+      training    the Accelerate loop (training/base.py), with eval every `eval_every`
+      validation  the configured eval backend (eval/)
+      collect     demonstrations in a goal env, as a LeRobot dataset (goal/collect.py)
+      practice    a model acting toward proposed goals, training online (goal/practice.py)
+
+    Everything else (dataset, algorithm, eval world, `init_from`) comes from config; an
+    `experiment/` yaml is a recipe of knobs, not a class."""
+
+    def collect(self):
+        from .goal.collect import run
+
+        run(self)
+
+    def practice(self):
+        from .goal.practice import run
+
+        run(self)
 
 
 def build_experiment(cfg, output_dir=None, ckpt_path=None):
-    """Look up the experiment class by the selected experiment yaml (cfg.experiment._name,
-    stamped in main.py from Hydra's group choices) and instantiate it.
-    """
-    name = cfg.experiment.get("_name", None)
-    if name not in exp_registry:
-        raise ValueError(
-            f"experiment '{name}' not found in registry {list(exp_registry.keys())}. "
-            "Register it in experiments/__init__.py under the same name as its yaml file."
-        )
-    return exp_registry[name](cfg, output_dir, ckpt_path)
+    return Experiment(cfg, output_dir, ckpt_path)
