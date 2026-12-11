@@ -22,6 +22,13 @@ GC = ["gc_gcbc", "gc_flow_gcbc", "gc_gciql", "gc_hiql", "gc_crl", "gc_sac", "gc_
 PUSHT = {"name": "pusht", "chunk": 10, "control_hz": 10.0}
 
 
+@pytest.fixture(autouse=True)
+def no_wandb(monkeypatch):
+    """Practice and training log through utils.wandb, which only reads WANDB_MODE; the
+    `wandb.mode` config key reaches it through init_wandb, which these tests never call."""
+    monkeypatch.setenv("WANDB_MODE", "disabled")
+
+
 def pusht(n=4, seed=0):
     return make_env(PUSHT, n, "cpu", seed)
 

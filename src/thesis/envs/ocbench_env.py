@@ -13,8 +13,16 @@ a row, so a recording and a dataset have the same layout. The cubes reach the mo
 through the frames.
 """
 
+import os
+import sys
+
 import numpy as np
 import torch
+
+# MuJoCo picks its GL backend when it is first imported; a headless Linux box (a Slurm job,
+# ssh) has no display for GLFW, so render through EGL there unless the caller chose one
+if sys.platform.startswith("linux") and "DISPLAY" not in os.environ:
+    os.environ.setdefault("MUJOCO_GL", "egl")
 
 ROBOT_JOINTS = 14
 STATE_COLUMN = "observation.state"

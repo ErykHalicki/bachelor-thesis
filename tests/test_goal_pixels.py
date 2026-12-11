@@ -2,7 +2,10 @@
 between renders, pixel goals in the goal-reaching eval, and LeWM's dataset task draw."""
 
 import math
+import os
 import pathlib
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -12,6 +15,8 @@ from omegaconf import OmegaConf
 from thesis.envs import make_env
 from thesis.envs.goal_env import env_provides
 from thesis.envs.pusht_render import AGENT, GOAL, PushTRenderer, light
+
+FRESH_PROCESS = "THESIS_TEST_FRESH_PROCESS"
 
 PUSHT_VAL = pathlib.Path("/mnt/hdd/pusht/pusht_expert_val.h5")
 
@@ -143,6 +148,15 @@ def test_dataset_tasks_pair_a_row_with_the_row_goal_offset_later(tmp_path):
 
 def test_ocbench_pixel_rows_hold_each_render():
     pytest.importorskip("ocbench")
+    if os.environ.get(FRESH_PROCESS) != "1":
+        # dm_control's EGL renderer cannot open a headless display once a Genesis scene has
+        # rendered in the same process (they share PyOpenGL's EGL state), so in a full suite
+        # this runs in a fresh interpreter; nothing outside tests mixes the two renderers
+        child = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                f"{__file__}::test_ocbench_pixel_rows_hold_each_render"],
+                               env={**os.environ, FRESH_PROCESS: "1"}, capture_output=True, text=True)
+        assert child.returncode == 0, child.stdout[-4000:] + child.stderr[-2000:]
+        return
     env = make_env({"name": "ocbench", "env_name": "block-lite-single-task1-v0",
                     "observation": "pixels", "cameras": ["front"], "image_size": 64, "chunk": 4,
                     "render_every": 2}, 2, "cuda" if torch.cuda.is_available() else "cpu", 0)

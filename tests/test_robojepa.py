@@ -3,6 +3,7 @@ and the mixture backend that feeds it, on synthetic LeRobot v3.0 datasets."""
 
 import json
 import math
+import pathlib
 import subprocess
 
 import numpy as np
@@ -475,6 +476,8 @@ def test_spec_windows_must_share_the_clip_origin(mixture):
         MixtureSource(cfg, split="train")
 
 
+@pytest.mark.skipif(not (pathlib.Path(__file__).resolve().parents[1] / "external/levjepa/module.py").exists(),
+                    reason="external/levjepa submodule not initialised")
 def test_unfrozen_levjepa_checkpoints_its_blocks():
     enc = build_encoder({"type": "levjepa", "arch": "vit_tiny", "crop_size": [32, 48],
                          "repeat": 1, "attn_mode": "full", "frozen": False})
