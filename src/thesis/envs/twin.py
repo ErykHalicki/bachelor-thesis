@@ -60,8 +60,11 @@ class TwinRobot(Robot):
         self.primary = make_robot(config.primary)
         self.shadow = make_robot(config.shadow)
         self.name = self.primary.name
+        # the session reads robot.config.cameras (fps check, the libjpeg stderr filter)
+        self.config.cameras = getattr(getattr(self.primary, "config", None), "cameras", None) or {}
         self.shadow_ok = True
         self.shadow_state = {}
+        self.shadow_step = 0
         self.real_state = {}
         self.queue = queue.Queue()
         self.worker = None
@@ -123,28 +126,34 @@ class TwinRobot(Robot):
             announce(f"twin: shadow failed and is dropped for this session: {err!r}", YELLOW)
             return None
 
-    def _shadow_step(self, action):
+    def _shadow_step(self, step, action, observe=True):
         def run():
             self.shadow.send_action(action)
-            return _scalars(self.shadow.get_observation())
+            return _scalars(self.shadow.get_observation()) if observe else None
         state = self._shadow_call(run)
         if state is not None:
-            self.shadow_state = state
+            self.shadow_state, self.shadow_step = state, step
 
     def _drain(self):
+        """Every action reaches the shadow in order; its state is read only once it has
+        caught up, so a link slower than the control rate can't make the backlog grow."""
         while True:
             item = self.queue.get()
             if item is None:
                 return
             step, action, real = item
-            self._shadow_step(action)
+            # caught up: nothing left but, at most, the stop marker disconnect() queued
+            caught_up = all(item is None for item in list(self.queue.queue))
+            self._shadow_step(step, action, observe=caught_up)
             self._write(step, action, real, self.queue.qsize())
 
     def _write(self, step, action, real, lag):
+        """`sim` is the shadow's state as of step `sim_step` (behind `step` while it catches up)."""
         if self.log is None:
             return
         line = {"t": time.time(), "step": step, "action": action, "real": real,
-                "sim": self.shadow_state if self.shadow_ok else None, "lag_steps": lag}
+                "sim": self.shadow_state if self.shadow_ok else None, "sim_step": self.shadow_step,
+                "lag_steps": lag}
         self.log.write(json.dumps(line) + "\n")
 
     def get_observation(self) -> dict:
@@ -159,7 +168,7 @@ class TwinRobot(Robot):
         if self.config.pacing == "async":
             self.queue.put((self.step, action, self.real_state))
         else:
-            self._shadow_step(action)
+            self._shadow_step(self.step, action)
             self._write(self.step, action, self.real_state, 0)
         return sent
 

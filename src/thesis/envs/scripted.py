@@ -8,14 +8,22 @@ there before anything moves. Select one with `eval.actor: {type: scripted, name:
 SCRIPTED>, ...its keyword arguments}`.
 """
 
+from functools import cache
+
 import numpy as np
 
-from thesis.envs import b601_kinematics as kinematics
+from thesis.utils.kinematics import Chain, rpy_matrix
 
 OPEN_DEG, CLOSED_DEG = -270.0, 0.0
 ARM = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
 # end_link's x pointing straight down: a top-down grasp, fingers closing along world y
-TOP_DOWN = kinematics.rpy_matrix(0.0, np.pi / 2, 0.0)
+TOP_DOWN = rpy_matrix(0.0, np.pi / 2, 0.0)
+
+
+@cache
+def _chain():
+    return Chain("assets/rebot_urdf/urdf/ReBot_Arm_DM.urdf", "end_link",
+                 {f"joint{i + 1}": f"{m}.pos" for i, m in enumerate(ARM)})
 
 
 def _yaw(quat_wxyz):
@@ -51,7 +59,7 @@ class B601PickPlace:
     def _ik(self, pos, yaw, seed):
         c, s = np.cos(yaw), np.sin(yaw)
         rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ TOP_DOWN
-        return kinematics.inverse(pos, rot, seed)
+        return _chain().inverse(pos, rot, seed)
 
     def _plan(self, frame):
         state = dict(zip(self.state_names, np.asarray(frame["observation.state"], dtype=float)))

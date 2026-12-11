@@ -31,6 +31,9 @@ def decode_robot_config(raw):
             return False
 
     raw = dict(raw)
+    # the kinematic chains an embodiment declares are read by whoever steers them, not by lerobot
+    raw.pop("effectors", None)
+    raw.pop("stereo", None)
     if raw.get("twin"):
         # `twin: {shadow, pacing, log_path}` on any robot config makes it a twin's primary
         twin = dict(raw.pop("twin"))

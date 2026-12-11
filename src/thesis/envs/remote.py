@@ -59,7 +59,13 @@ class RobotSession(ObjectSession):
 
         self.robot = make_robot(body["robot"])
         super().__init__(self.robot, body.get("jpeg_quality"))
+        if getattr(getattr(self.robot, "config", None), "cameras", None):
+            from thesis.utils.stderr_filter import CORRUPT_JPEG, suppress_stderr_lines
+
+            suppress_stderr_lines([CORRUPT_JPEG])
         self.state_only = bool(body.get("state_only"))
+        self.stream_port = body.get("stream_port")
+        self.stream = None
         self.label = self.robot.name
         self.accepted = {
             "name": self.robot.name,
@@ -74,9 +80,27 @@ class RobotSession(ObjectSession):
     def call(self, method, args):
         if method == "get_observation" and self.state_only:
             return {k: v for k, v in self.robot.get_observation().items() if np.ndim(v) < 2}
-        return super().call(method, args)
+        result = super().call(method, args)
+        if method == "connect":
+            self._start_stream()
+        return result
+
+    def _start_stream(self):
+        """The served robot's cameras on a page of its own, on the machine it runs on, so a
+        shadow sim can be watched without its frames crossing the network."""
+        cameras = getattr(self.robot, "cameras", None) or {}
+        if self.stream is not None or not cameras or not self.stream_port:
+            return
+        from thesis.utils.stream import CameraPanel, start_stream
+
+        self.stream = start_stream([CameraPanel(cameras, height=360, fps=15, quality=85)], port=int(self.stream_port))
+        if self.stream is not None:
+            print(f"watch {self.robot.name}: {self.stream.url}", flush=True)
 
     def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
         if self.robot.is_connected:
             self.robot.disconnect()
 
@@ -238,6 +262,8 @@ class RemoteRobotConfig(RobotConfig):
     jpeg_quality: int | None = 90
     # drop camera frames from observations: for a shadow sim whose images nobody reads
     state_only: bool = False
+    # the served robot's cameras on a page served from its own machine (null: none)
+    stream_port: int | None = 8091
     timeout_s: float = 10.0
     # connecting may build a sim scene or home an arm
     connect_timeout_s: float = 600.0
@@ -251,7 +277,8 @@ class RemoteRobot(Robot):
         super().__init__(config)
         self.config = config
         self.session = Session(config.server, "robot", {"robot": config.robot, "jpeg_quality": config.jpeg_quality,
-                                                        "state_only": config.state_only}, timeout=config.timeout_s)
+                                                        "state_only": config.state_only, "stream_port": config.stream_port},
+                               timeout=config.timeout_s)
         self.info = self.session.info
         self.name = self.info["name"]
         features = features_from_wire(self.info["observation_features"])

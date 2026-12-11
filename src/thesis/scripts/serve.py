@@ -11,6 +11,8 @@ the config of what to build (utils/wire.py), so the same process serves
     teleop   any lerobot teleoperator, e.g. the leader arm (envs/remote.py)
              client: python main.py run=b601_teleop eval=b601_genesis_remote_teleop \
                        eval.actor.teleop.server=<this-host>:8080
+    stereo   a stereo matcher (Fast-FoundationStereo) for the agent harness's arm.depth()
+             (utils/stereo.py); client: `server: <this-host>:8080` in the robot's `stereo:` block
 
 One session per kind at a time; a second client asking for a busy kind is refused as BUSY,
 while `--status` always answers.
@@ -33,6 +35,7 @@ KINDS = {
     "policy": "thesis.experiments.eval.serving:PolicySession",
     "robot": "thesis.envs.remote:RobotSession",
     "teleop": "thesis.envs.remote:TeleopSession",
+    "stereo": "thesis.utils.stereo:MatcherSession",
 }
 
 
@@ -40,7 +43,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", default="0.0.0.0", help="interface to bind (default: all)")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--device", default=None, help="torch device for policies (default: cuda if available)")
+    p.add_argument("--device", default=None, help="torch device for policies and stereo matchers (default: cuda if available)")
     p.add_argument("--override", action="append", default=[], metavar="KEY=VALUE",
                    help="dotlist override applied to every served checkpoint's stored "
                         "config before the model builds, e.g. "

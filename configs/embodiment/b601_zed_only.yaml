@@ -7,3 +7,19 @@ defaults:
 cameras:
   zed_left:  {type: zed, side: left,  width: 672, height: 376, fps: 30}
   zed_right: {type: zed, side: right, width: 672, height: 376, fps: 30}
+
+# stereo depth for the agent harness's arm.depth()/arm.points(): computed on request from the
+# ZED pair with its factory calibration (utils/stereo.py); never recorded. The matcher is
+# Fast-FoundationStereo (weights: scripts/fetch_stereo_weights.py; `matcher: sgbm` for OpenCV's)
+stereo:
+  zed_left:
+    right: zed_right
+    calibration: assets/calibration/zed_SN13925480.conf
+    matcher: foundation_stereo
+    server: null               # host:port of a scripts/serve.py to run the matcher on (e.g. eryk-pc:8080); null = here
+    jpeg_quality: 95           # with a server: the pair crosses as JPEG (~50 kB vs 1.5 MB raw; null = raw)
+    checkpoint: weights/fast_foundationstereo/23-36-37/model_best_bp2_serialize.pth
+    device: auto               # cuda, then mps, then cpu (a server's --device, if it has one)
+    valid_iters: 8             # refinement updates; 4 is faster and a little coarser
+    max_disp: 192              # ~0.13 m nearest depth at 672x376
+    scale: 1.0                 # < 1 runs on a downscaled pair

@@ -49,8 +49,8 @@ robot_recovery_delay_s: 2.0
 profile_log: null
 
 stream_cameras: true
-stream_port: 8090
-stream_fps: 15
+stream_port: 8080
+stream_fps: 30
 stream_height: 360
 stream_quality: 85
 

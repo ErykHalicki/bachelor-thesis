@@ -72,6 +72,12 @@ class SimSceneConfig:
     place_tolerance: float = 0.03
     seed: int | None = None
     viewer: bool = False
+    # Genesis backend: gpu (CUDA, or Metal on a Mac) or cpu, which is faster for one small
+    # scene on a Mac (one action, 3 substeps: Metal ~99 ms)
+    backend: str = "gpu"
+    # render the cameras at most this often (Hz of sim time), reusing the last frames in
+    # between like a slower camera; null renders on every observation
+    render_fps: float | None = None
 
 
 @RobotConfig.register_subclass("b601_genesis")
@@ -189,7 +195,7 @@ class B601Genesis(Robot):
             from thesis.envs.room_scene import build
         else:
             raise ValueError(f"unknown sim world {c.scene.world!r}: cube or room")
-        self.scene, self.arm, self.cube, cams = build(viewer=c.scene.viewer, dt=dt, cameras=cameras,
+        self.scene, self.arm, self.cube, cams = build(viewer=c.scene.viewer, dt=dt, cameras=cameras, backend=c.scene.backend,
                                                       extra=self._add_target)
         for name, v in c.views.items():
             cams[name].attach(self.arm.entity.get_link(v.link), _look_at(v.pos, v.lookat, v.up))
@@ -232,7 +238,12 @@ class B601Genesis(Robot):
     def get_observation(self) -> dict:
         if self._reset_pending:
             self._reset()
-        return self.arm.get_observation() | {name: view.render() for name, view in self.cameras.items()}
+            self._frames = None
+        every = self.config.scene.render_fps and self.config.fps / self.config.scene.render_fps
+        if getattr(self, "_frames", None) is None or not every or self._since_render >= every:
+            self._frames = {name: view.render() for name, view in self.cameras.items()}
+            self._since_render = 0
+        return self.arm.get_observation() | self._frames
 
     def privileged_observation(self) -> dict:
         """The privileged features, in the arm's base frame (the arm stands at the world origin)."""
@@ -256,6 +267,7 @@ class B601Genesis(Robot):
             self.arm.send_action({f"{m}.pos": x for m, x in zip(MOTORS, self.smoothed)})
             self.scene.step()
         self._track()
+        self._since_render = getattr(self, "_since_render", 0) + 1
         return {f"{m}.pos": float(x) for m, x in zip(MOTORS, self.goal)}
 
     def _track(self):

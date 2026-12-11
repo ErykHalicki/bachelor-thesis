@@ -1,0 +1,28 @@
+# Digital twin on zima: the real follower (and its cameras) as primary, driven by the leader
+# as in b601_record, with a Genesis B601 shadow served from another machine
+# (`python src/thesis/scripts/serve.py` there) and logged side by side:
+#   python main.py run=b601_teleop eval=b601_twin
+#   python main.py run=b601_teleop eval=b601_twin eval.robot.twin.shadow.server=<sim box>:8080
+# The sim's cameras stream from the sim machine itself, http://<sim box>:8091/, so its frames
+# never cross the network (the real cameras stay on zima's page, :8090).
+# async pacing keeps the real arm's loop at its own rate while the sim drains the actions in
+# order; each log line records how many steps the sim is behind. lockstep waits every step.
+defaults:
+  - b601_record
+  - /embodiment@robot.twin.shadow.robot: b601_genesis_wrist
+  - /sim_scene@robot.twin.shadow.robot.scene: cube_zed
+  - _self_
+robot:
+  twin:
+    shadow:
+      type: remote
+      server: 100.124.95.31:8080   # the Mac over Tailscale
+      robot:
+        fps: ${eval.control_fps}   # one sim step per real control tick, so sim time keeps pace
+        scene:
+          backend: cpu       # one small scene: CPU physics ~2.4 ms/action vs ~99 ms on Metal
+          render_fps: 15     # cameras only feed the sim's stream page; rendering every tick caps the sim near 40 Hz
+      state_only: true
+      stream_port: 8091
+    pacing: async
+    log_path: outputs/twin/run.jsonl

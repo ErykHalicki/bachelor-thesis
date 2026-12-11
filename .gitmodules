@@ -17,3 +17,6 @@
 [submodule "external/h-jepa"]
 	path = external/h-jepa
 	url = https://github.com/kevinghst/H-JEPA
+[submodule "external/fast-foundationstereo"]
+	path = external/fast-foundationstereo
+	url = https://github.com/NVlabs/Fast-FoundationStereo

@@ -10,6 +10,7 @@ class Experiment(TrainingMixin, EvalMixin, BaseExperiment):
       validation  the configured eval backend (eval/)
       collect     demonstrations in a goal env, as a LeRobot dataset (goal/collect.py)
       practice    a model acting toward proposed goals, training online (goal/practice.py)
+      agent_server  the code-writing agent's robot harness, served until Ctrl-C (agent/server.py)
 
     Everything else (dataset, algorithm, eval world, `init_from`) comes from config; an
     `experiment/` yaml is a recipe of knobs, not a class."""
@@ -21,6 +22,11 @@ class Experiment(TrainingMixin, EvalMixin, BaseExperiment):
 
     def practice(self):
         from .goal.practice import run
+
+        run(self)
+
+    def agent_server(self):
+        from .agent.server import run
 
         run(self)
 

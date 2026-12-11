@@ -22,11 +22,18 @@ LIBAV_TAGGED = rb"^\[[\w,.\-/ ]+ @ 0x[0-9a-f]+\]"
 # source, and this catches builds that ignore the env var. [warn]/[error] pass through.
 SVT_INFO = rb"^Svt\[info\]"
 
+_matchers = None
+
 
 def suppress_stderr_lines(patterns) -> None:
-    """Call once, as early as possible (before any camera connects or any video
-    is encoded). `patterns` are bytes regexes matched against each line."""
-    matchers = [re.compile(p) for p in patterns]
+    """Call as early as possible (before any camera connects or any video is
+    encoded). `patterns` are bytes regexes matched against each line. A second call
+    adds its patterns to the running filter instead of stacking another pipe."""
+    global _matchers
+    if _matchers is not None:
+        _matchers.extend(re.compile(p) for p in patterns if re.compile(p) not in _matchers)
+        return
+    matchers = _matchers = [re.compile(p) for p in patterns]
 
     def dropped(line: bytes) -> bool:
         return any(m.match(line) for m in matchers)

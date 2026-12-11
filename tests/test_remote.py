@@ -272,3 +272,116 @@ def test_a_twin_key_wraps_any_robot_config_as_the_primary():
 
     cfg = decode_robot_config({"type": "a", "port": "x", "twin": {"shadow": {"type": "remote"}, "pacing": "async"}})
     assert cfg.type == "twin" and cfg.primary == {"type": "a", "port": "x"} and cfg.pacing == "async"
+
+
+def test_the_twin_shows_its_primarys_cameras_so_the_session_filters_their_stderr(monkeypatch):
+    real, sim = Real(), Sim()
+    real.config = types.SimpleNamespace(cameras={"wrist_cam": types.SimpleNamespace(fps=30)})
+    monkeypatch.setattr(twin_mod, "make_robot", lambda raw: real if raw["type"] == "real" else sim)
+    twin = twin_mod.TwinRobot(twin_mod.TwinRobotConfig(primary={"type": "real"}, shadow={"type": "sim"}))
+    assert set(twin.config.cameras) == {"wrist_cam"}
+
+
+def test_the_stderr_filter_installs_once_and_drops_corrupt_jpeg_lines():
+    import subprocess
+    import sys
+
+    code = """
+import os, time
+from thesis.utils.stderr_filter import CORRUPT_JPEG, SVT_INFO, suppress_stderr_lines
+suppress_stderr_lines([CORRUPT_JPEG])
+suppress_stderr_lines([CORRUPT_JPEG, SVT_INFO])
+os.write(2, b"Corrupt JPEG data: 3 extraneous bytes before marker 0xd5\\nSvt[info] banner\\nkeep me\\n")
+time.sleep(0.2)
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30)
+    assert out.stderr.decode().strip().splitlines() == ["keep me"]
+
+
+def test_a_served_robot_with_cameras_streams_them_from_its_own_machine(server):
+    import urllib.request
+
+    class View:
+        def read_latest(self):
+            return np.full((8, 8, 3), 100, dtype=np.uint8)
+
+    sim = Sim()
+    sim.cameras = {"zed_left": View()}
+    server.devices["sim"] = sim
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    robot = _remote_robot(server, "sim", stream_port=port)
+    robot.connect()
+    page = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read()
+    assert page
+    robot.disconnect()
+    time.sleep(0.2)
+    with pytest.raises(OSError):
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2)
+
+
+def test_an_async_shadow_behind_skips_reads_but_applies_every_action(monkeypatch, tmp_path):
+    real, sim = Real(), Sim()
+    sim.reads, sim.applied = 0, []
+    slow_send = sim.send_action
+
+    def send(action):
+        time.sleep(0.01)
+        sim.applied.append(action["j1.pos"])
+        return slow_send(action)
+
+    def observe():
+        sim.reads += 1
+        return Sim.get_observation(sim)
+
+    sim.send_action, sim.get_observation = send, observe
+    monkeypatch.setattr(twin_mod, "make_robot", lambda raw: real if raw["type"] == "real" else sim)
+    log = tmp_path / "twin.jsonl"
+    twin = twin_mod.TwinRobot(twin_mod.TwinRobotConfig(primary={"type": "real"}, shadow={"type": "sim"},
+                                                       pacing="async", log_path=str(log)))
+    twin.connect()
+    for i in range(30):
+        twin.send_action({"j1.pos": float(i), "j2.pos": 0.0})
+    twin.disconnect()
+    lines = [json.loads(x) for x in log.read_text().splitlines()]
+    assert sim.applied == [float(i) for i in range(30)]
+    assert sim.reads < 30 and lines[-1]["sim_step"] == 30 and lines[-1]["sim"]["j1.pos"] == 29.0
+    assert all(x["sim_step"] <= x["step"] for x in lines)
+
+
+def test_a_served_stereo_matcher_gives_the_local_depth():
+    from thesis.utils.stereo import MatcherSession, Stereo
+
+    server_kinds = {"stereo": MatcherSession}
+    stop, ready = threading.Event(), threading.Event()
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    threading.Thread(target=wire.serve, args=(wire.Server(server_kinds), "127.0.0.1", port),
+                     kwargs={"ready": ready, "stop": stop}, daemon=True).start()
+    assert ready.wait(5)
+    try:
+        K = np.array([[100.0, 0, 64], [0, 100.0, 48], [0, 0, 1]])
+        args = (K, np.zeros(5), K, np.zeros(5), np.eye(3), np.array([-0.06, 0, 0]), (128, 96))
+        rng = np.random.default_rng(0)
+        right = rng.integers(0, 255, (96, 128, 3), dtype=np.uint8)
+        left = np.roll(right, 8, axis=1)
+        local = Stereo(*args, matcher="sgbm", num_disparities=16)
+        remote = Stereo(*args, matcher="sgbm", num_disparities=16, server=f"127.0.0.1:{port}",
+                        jpeg_quality=None)
+        remote.warmup()
+        d_local, p_local = local.compute(left, right)
+        d_remote, p_remote = remote.compute(left, right)
+        np.testing.assert_array_equal(d_local, d_remote)
+        np.testing.assert_array_equal(p_local, p_remote)
+        assert np.isfinite(d_remote).mean() > 0.5
+        remote.matcher.session._drop()
+        np.testing.assert_array_equal(remote.compute(left, right)[0], d_local)
+        remote.matcher.close()
+        lossy = Stereo(*args, matcher="sgbm", num_disparities=16, server=f"127.0.0.1:{port}")
+        assert np.isfinite(lossy.compute(left, right)[0]).mean() > 0.3
+        lossy.matcher.close()
+    finally:
+        stop.set()

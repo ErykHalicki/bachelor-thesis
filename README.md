@@ -31,10 +31,10 @@ python main.py run=b601_teleop eval=b601_genesis_remote_teleop                # 
 python main.py run=b601_teleop eval=b601_genesis_remote_teleop eval.actor.teleop.server=<host>:8080
 python main.py run=b601_teleop eval=b601_genesis_teleop                       # leader plugged into this machine
 
-# Twin, on zima: the real follower plus a Genesis shadow served from <sim box>, logged side by side
-python main.py run=b601_teleop \
-  +eval.robot.twin='{shadow: {type: remote, server: <sim box>:8080, robot: {type: b601_genesis},
-                     state_only: true}, pacing: lockstep, log_path: outputs/twin/run.jsonl}'
+# Twin: serve.py on the Mac (the Genesis shadow), then on zima the real follower + leader,
+# logged side by side to outputs/twin/run.jsonl
+python main.py run=b601_teleop eval=b601_twin                                  # shadow defaults to the Mac
+python main.py run=b601_teleop eval=b601_twin eval.robot.twin.shadow.server=<sim box>:8080
 ```
 
 ## Simulation and training (eryk-pc, through Slurm)

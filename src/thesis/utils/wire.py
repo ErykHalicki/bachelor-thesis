@@ -1,5 +1,5 @@
 """The remote link: one server process on any box hosts sessions of registered kinds (a
-policy, a robot, a teleoperator), and clients open them over the network
+policy, a robot, a teleoperator, a stereo matcher), and clients open them over the network
 (`scripts/serve.py` <-> `Session`: experiments/eval/chunking.py `RemoteDriver`,
 envs/remote.py `RemoteRobot` and `RemoteTeleoperator`).
 

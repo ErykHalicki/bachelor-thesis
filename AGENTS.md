@@ -45,3 +45,7 @@ CI checks the layer rule with lint-imports.
 # Reference docs
 
 `docs/.agents/` holds agent-facing references for specific parts of the system: the config and modality spec, the rollout (`backend: lerobot`) eval keys, running on a V100, the B601 operator scripts, B601 hardware lessons (motor, leader and recording failure modes and their fixes), and working plans. Read the relevant one when you need detail on that part; you don't need to read them all up front.
+
+# Server Wire Details
+
+Try to never transfer raw image data over networks. it's almost always better to encode to 90 or 95 quality jpeg and decode. 

@@ -1,0 +1,36 @@
+# @package _global_
+# The code-writing agent's robot harness on the Genesis B601 (src/thesis/experiments/agent/):
+# a long-lived server that clients (the agent runner, the Claude Code MCP server, the REPL)
+# open `agent` sessions on, driving episodes through execute_code. Runs until Ctrl-C, which
+# stops the arm, saves an active episode and finalizes the dataset.
+#
+#   python main.py run=agent_genesis                               # Genesis, served on :8765
+#   python main.py run=agent_genesis eval=b601_genesis_small       # the small two-camera sim rig
+#   python main.py run=agent_genesis eval=b601_zed_and_wrist       # the real arm (operator resets)
+#
+# `eval=` picks the rig: the robot (with its `effectors:` block), cameras and fps come from it.
+defaults:
+  - override /eval: b601_genesis
+experiment:
+  tasks: [agent_server]
+wandb:
+  mode: disabled
+agent:
+  host: 0.0.0.0
+  port: 8765
+  effector: arm                # which entry of the robot config's `effectors:` the arm API steers
+  cameras: null                # camera names the model may use; null = all of the robot's
+  record: true                 # record every episode, with its transcript, as a LeRobotDataset
+  record_root: null            # null = outputs/agent/<timestamp>; an existing dataset is resumed
+  repo_id: local/agent_sessions
+  exec_timeout_s: 120          # wall-clock cap on one execute_code call
+  max_joint_speed_deg_s: 45    # default joint speed of a move (speed=1)
+  min_move_s: 0.3              # shortest duration of one move leg
+  settle_s: 0.2                # hold after a move before it returns
+  gripper_s: 1.2               # duration of a full set_gripper motion (the real gripper needs ~1 s)
+  max_wait_s: 30               # arm.wait() is capped at this
+  show_max_side: 672           # show() and observation images are downscaled to this longest side (672 = the cameras' native width)
+  show_per_call: 4             # show() calls allowed per execute_code call
+  goal_camera: zed_left        # a sim's own goal render used when start_episode gets no goal image
+  operator_reset: null         # wait for ENTER at the console after each reset; null = only without a sim reset
+  save_aborted: true           # save an episode cut short by a new start_episode or shutdown

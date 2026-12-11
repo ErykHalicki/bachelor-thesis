@@ -8,7 +8,11 @@ b601/              operator tools for the real arm
   temperatures.sh              read the follower's motor temperatures
   set_control_mode.py          force and store the follower motors' Damiao control mode (MIT)
 serve.py / serve.sh            the remote server: policies (action chunks for on-robot rollouts), robots
-                               (Genesis, the follower) and teleoperators (the leader), built per client session
+                               (Genesis, the follower), teleoperators (the leader) and stereo matchers
+                               (the agent harness's arm.depth()), built per client session
+agent_repl.py                  drive the agent harness server by typing Python (a person's client)
+agent_mcp.py                   the agent harness as MCP tools, for Claude Code (needs the `agent` extra)
+fetch_stereo_weights.py        Fast-FoundationStereo checkpoints into weights/ (the agent harness's arm.depth())
 data/              LeRobot dataset maintenance and one-time conversions of external data into LeRobot v3
   reencode_dataset.py          re-encode a dataset's videos to short-GOP h264, optionally resized
   collect_ocbench_visual.py    OCBench scripted demos (MJWarp; a V100 needs docs/.agents/v100.md)
@@ -46,6 +50,14 @@ python main.py run=b601_genesis_demos                            # scripted demo
 The b601 scripts need the `b601` extra (`uv pip install -e ".[b601]"`). They detect the
 arms' USB ports on first run and cache them in `src/thesis/scripts/b601/.env` — delete it
 to force re-detection after a cable swap.
+
+The agent harness (docs/agent-rl-plan.md) is a server any client drives with Python:
+
+```bash
+python main.py run=agent_genesis                                 # the harness server, on Genesis
+python -m thesis.scripts.agent_repl --server localhost:8765      # type code at it
+claude mcp add robot-harness -- $PWD/.venv/bin/python -m thesis.scripts.agent_mcp --server localhost:8765
+```
 
 Full operating reference, including the recording workflow:
 **[docs/.agents/b601-scripts.md](../../../docs/.agents/b601-scripts.md)**.

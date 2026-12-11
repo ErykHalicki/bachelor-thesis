@@ -22,12 +22,12 @@ CUBE = 0.04
 DEMO_CAMERA = {"res": (640, 480), "pos": (0.95, -0.85, 0.65), "lookat": (0.15, 0.0, 0.2), "fov": 40}
 
 
-def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, extra=None):
+def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, extra=None, backend="gpu"):
     """Scene with the arm at home and the cube at `cube_xy`. `cameras` maps a name to
     `scene.add_camera` kwargs; `extra(scene)` adds more entities before the build. Returns
     (scene, arm, cube, {name: camera})."""
     if not gs._initialized:
-        gs.init(backend=gs.gpu, logging_level="warning")
+        gs.init(backend=getattr(gs, backend), logging_level="warning")
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(dt=dt, substeps=4),
         viewer_options=gs.options.ViewerOptions(camera_pos=DEMO_CAMERA["pos"], camera_lookat=DEMO_CAMERA["lookat"]),

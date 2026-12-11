@@ -7,3 +7,12 @@ id: b601_genesis
 fps: 30
 steps_per_action: 3
 views: {}
+
+# the chains the agent harness steers by fingertip pose (thesis.utils.kinematics)
+effectors:
+  arm:
+    urdf: assets/rebot_urdf/urdf/ReBot_Arm_DM.urdf
+    tool_link: end_link
+    joints: {joint1: shoulder_pan.pos, joint2: shoulder_lift.pos, joint3: elbow_flex.pos, joint4: wrist_flex.pos, joint5: wrist_yaw.pos, joint6: wrist_roll.pos}
+    gripper: {key: gripper.pos, closed: 0.0, open: -270.0}
+    workspace: {x: [0.05, 0.5], y: [-0.4, 0.4], z: [0.005, 0.5]}

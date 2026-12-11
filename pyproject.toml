@@ -27,7 +27,12 @@ b601 = ["bachelor-thesis[lerobot]", "lerobot[rebot,hardware,zed]"]
 vjepa = ["timm>=1.0,<1.1"]
 # OCBench's GPU (MJWarp) envs. A V100 needs the CUDA 12 warp-lang build: docs/.agents/v100.md
 ocbench = ["ocbench[mjwarp]"]
-serve = ["bachelor-thesis[wandb,lerobot]"]
+serve = ["bachelor-thesis[wandb,lerobot,stereo]"]
+# Fast-FoundationStereo (utils/stereo.py): the external/fast-foundationstereo submodule is read
+# off sys.path, so its imports are listed here; gdown fetches its weights
+stereo = ["timm>=1.0,<1.1", "imageio", "pyyaml", "gdown"]
+# the agent harness's Claude Code client (scripts/agent_mcp.py) and its stereo depth
+agent = ["bachelor-thesis[lerobot,stereo]", "mcp>=1.2,<2"]
 # Genesis 1.5 needs torch>=2.8; uv.toml drops its opencv-python (clashes with lerobot's
 # headless cv2) and gs-madrona (needs CUDA 12.8 libs, cu126 torch pins 12.6). Pinned exactly:
 # the Nyx renderer patch for 1.5 reaches into Genesis internals that patch releases move.

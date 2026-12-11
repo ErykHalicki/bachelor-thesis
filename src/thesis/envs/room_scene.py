@@ -122,7 +122,7 @@ def _nyx_camera(scene, arm, kw, shared, spp, out_dir):
 
 
 def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, nyx=False, spp=16, out_dir="outputs/sim",
-          hdri=HDRI, hdri_gain=1.0, extra=None):
+          hdri=HDRI, hdri_gain=1.0, extra=None, backend="gpu"):
     """Scene with the arm at home and the cube at `cube_xy` on the table; returns (scene, arm,
     cube, {name: camera}). `cameras` maps a name to `scene.add_camera` kwargs, plus optionally
     `mount: (link, 4x4 pose in the link's frame)`. With `nyx`, cameras are Nyx path tracers
@@ -132,7 +132,7 @@ def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, nyx=False, s
     `extra(scene)` adds more entities before the build."""
     hdri = find_hdri(hdri)
     if not gs._initialized:
-        gs.init(backend=gs.gpu, logging_level="warning")
+        gs.init(backend=getattr(gs, backend), logging_level="warning")
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(dt=dt, substeps=4),
         viewer_options=gs.options.ViewerOptions(camera_pos=DEMO_CAMERA["pos"], camera_lookat=DEMO_CAMERA["lookat"]),
