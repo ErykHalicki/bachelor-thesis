@@ -11,7 +11,9 @@
 # Env knobs: TASKS (place bin stack color), PAR (tasks at once), SEEDS (1000..1009), BUDGET (context tokens per
 # episode), MAX_TURNS, THINK (reasoning tokens per reply), PY (a python with Genesis and
 # lerobot), LLAMA (llama-server), GGUF, MMPROJ, LORA (a GGUF adapter from the fine-tune's export, applied at scale 1;
-# unset serves the base model). Each task records a LeRobot dataset under
+# unset serves the base model), STREAM (1 by default: the runners stream replies to the harnesses' live view; 0 off).
+# Watch it live from the Mac: python -m thesis.debug.agent_live --ssh pc --out $OUT (reads $OUT/logs/harness_ports).
+# Each task records a LeRobot dataset under
 # $OUT/<task> (agent_episodes.jsonl holds the sim's task_success) and the runner's outcome
 # lines in $OUT/<task>/rollouts.jsonl; logs go to $OUT/logs.
 #SBATCH --partition=main
@@ -39,6 +41,7 @@ MMPROJ=${MMPROJ:-$HOME/projects/DeformGuava/.cache/models/qwen4-35b-a3b/mmproj-Q
 [ -f "$MMPROJ" ] || MMPROJ=$SNAP/mmproj-F16.gguf
 PORT=8093
 PAR=${PAR:-2}
+STREAM=${STREAM:-1}
 NP=$(( $(echo $TASKS | wc -w) < PAR ? $(echo $TASKS | wc -w) : PAR ))
 mkdir -p "$OUT/logs"
 export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
@@ -110,12 +113,15 @@ run_group() {
         i=$((i + 1))
     done
     echo "harnesses [$*] up after $(( $(date +%s) - T0 )) s"
+    i=0
+    : > "$OUT/logs/harness_ports"
+    for t in "$@"; do echo "$t ${ports[$i]}" >> "$OUT/logs/harness_ports"; i=$((i + 1)); done
     local runners=()
     i=0
     for t in "$@"; do
         "$PY" -m thesis.experiments.agent.runner --harness 127.0.0.1:${ports[$i]} \
             --endpoint http://127.0.0.1:$PORT/v1 --model qwen4 --seeds $SEEDS \
-            --token-budget "$BUDGET" --max-turns "$MAX_TURNS" --out "$OUT/$t/rollouts.jsonl" \
+            --token-budget "$BUDGET" --max-turns "$MAX_TURNS" --out "$OUT/$t/rollouts.jsonl" $([ "$STREAM" = 1 ] && echo --stream) \
             > "$OUT/logs/runner_$t.log" 2>&1 &
         runners+=($!)
         i=$((i + 1))

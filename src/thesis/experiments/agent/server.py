@@ -29,6 +29,12 @@ per call: `elapsed_s` (its run time) and `think_s` (the gap since the previous r
 meta/info.json, the goal image once per episode under goals/, and each episode's outcome
 in agent_episodes.jsonl beside the dataset.
 
+Watching: a second session kind, `watch`, serves `watch(generation, cursor)` without taking
+the episode lock, so it answers while a call runs: the latest frames of the model's cameras
+and the episode's live log since `cursor` (the task and first views, the reply as the
+runner streams it in through `live()`, each call's code, result and show()n views, the
+outcome). Nothing in the live log is recorded; debug/agent_live.py draws it.
+
 Resets: a simulator that resets its own scene (`privileged.reset_scene`) does so on
 go_home(); a real arm homes and the operator resets the scene, confirming with ENTER at
 the server's console (`agent.operator_reset`, by default on for robots without a reset).
@@ -190,6 +196,8 @@ class Harness:
         self.last_return = None
         self.calls = 0
         self.seed = None
+        self.live_lock = threading.Lock()
+        self.live_log, self.live_generation = [], 0
 
     def _calibration(self, effector):
         """{camera: {K, pose, link}} for the cameras whose intrinsics and pose the robot knows
@@ -320,10 +328,41 @@ class Harness:
         print(f"episode {self.episode_index} ended: success={success} task_success={privileged.get('task_success')} "
               f"saved={record['saved']} "
               f"frames={frames} ({summary or 'no summary'})", flush=True)
+        self._live({"kind": "end", "success": success, "task_success": privileged.get("task_success"),
+                    "summary": summary})
         self.active = False
         self.episode_index = self.recorder.num_episodes if self.recorder is not None else self.episode_index + 1
         return {"episode_index": index, "root": None if self.record_root is None else str(self.record_root),
                 "frames": frames, **privileged}
+
+    def _live(self, entry, new=False):
+        with self.live_lock:
+            if new:
+                self.live_log, self.live_generation = [], self.live_generation + 1
+            self.live_log.append(entry)
+
+    def watch(self, generation=None, cursor=0, max_side=672):
+        """The live log since `cursor` (all of it when `generation` is not the current
+        episode's), and the latest frames of the model's first two cameras."""
+        with self.live_lock:
+            fresh = generation != self.live_generation
+            entries = self.live_log if fresh else self.live_log[int(cursor):]
+            out = {"generation": self.live_generation, "cursor": len(self.live_log), "reset": fresh,
+                   "entries": list(entries)}
+        try:
+            obs, _ = self.controller.latest_observation()
+            out["frames"] = {cam: downscale(np.asarray(obs[cam], dtype=np.uint8), int(max_side))
+                             for cam in self.cameras[:2]}
+        except Exception as err:  # noqa: BLE001 - a watcher must not take the harness down
+            out["frames"], out["frames_error"] = {}, repr(err)
+        out["active"], out["episode_index"] = self.active, self.episode_index
+        return out
+
+    def live(self, entries):
+        """Add the client's streamed pieces to the live log: {"kind": "turn"}, {"kind": "delta",
+        "style": reasoning|content|code, "text"}, {"kind": "restart"}. Never recorded."""
+        for entry in entries or []:
+            self._live(dict(entry))
 
     # the session API (api.py)
 
@@ -369,6 +408,8 @@ class Harness:
             print(f"episode {self.episode_index} started: {task}", flush=True)
             images = ([{"label": "goal", "image": downscale(goal, int(self.opts["show_max_side"]))}]
                       if goal is not None else [])
+            self._live({"kind": "start", "task": task, "seed": self.seed, "episode_index": int(self.episode_index),
+                        "images": images + self._views()}, new=True)
             text = (f"{task}\n{self._status_line()}\n"
                     + ("The first image is the goal; the others are the cameras now.\n" if goal is not None else "")
                     + "Act by calling execute_code; call done(success, summary) in your code when finished.")
@@ -386,6 +427,7 @@ class Harness:
             call = {"type": "function", "function": {"name": "execute_code", "arguments": json.dumps({"code": code})}}
             self.controller.enqueue_events([_row("assistant", None, [call])])
             self.arm.begin_call()
+            self._live({"kind": "code", "code": code})
             t0 = time.monotonic()
             think = t0 - (self.last_return or t0)
             try:
@@ -408,6 +450,7 @@ class Harness:
             self.controller.enqueue_events([_row("tool", json.dumps({
                 "output": output, "error": error, "status": status, "shown": refs, "elapsed_s": round(elapsed, 3),
                 "think_s": round(think, 3)}))])
+            self._live({"kind": "result", "output": output, "error": error, "images": shown})
             out = {"output": output, "error": error, "status": status, "elapsed_s": round(elapsed, 3),
                    "think_s": round(think, 3),
                    "images": shown, "done": False, "success": None, "summary": None, "episode_active": True}
@@ -426,6 +469,7 @@ class Harness:
                 print(f"log_message with no active episode ignored ({role})", flush=True)
                 return None
             content, reasoning = _joined(content), _joined(reasoning)
+            self._live({"kind": "message", "role": str(role), "content": content, "reasoning": reasoning})
             if reasoning:
                 content = f"{THINK_OPEN}{reasoning}{THINK_CLOSE}{content or ''}"
             self.controller.enqueue_events([_row(str(role), content)])
@@ -482,7 +526,7 @@ class AgentSession:
     Closing it (or the client dropping) stops motion but keeps the episode, so a client
     that reconnects carries on where it was."""
 
-    METHODS = ("start_episode", "execute_code", "log_message", "end_episode", "stop", "status")
+    METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "stop", "status")
 
     def __init__(self, harness, body):
         self.harness = harness
@@ -500,6 +544,25 @@ class AgentSession:
 
     def close(self):
         self.harness.controller.stop()
+
+
+class WatchSession:
+    """The `watch` session kind: the live log and camera frames (Harness.watch), as JPEG."""
+
+    label = "watch"
+
+    def __init__(self, harness, body):
+        self.harness = harness
+        self.quality = body.get("jpeg_quality", 85)
+        self.accepted = {"robot": harness.robot.name, "cameras": list(harness.cameras[:2]), "fps": harness.fps}
+
+    def call(self, method, args):
+        if method != "watch":
+            raise wire.ProtocolError(wire.ErrorCode.UNSUPPORTED, f"{method!r} is not served; methods: ['watch']")
+        return wire.jpeg(self.harness.watch(*args), self.quality)
+
+    def close(self):
+        pass
 
 
 def run(experiment):
@@ -520,7 +583,8 @@ def run(experiment):
           f"({'resets itself' if harness.self_resetting else 'homes; operator resets the scene'})\n"
           f"  cameras  {', '.join(harness.cameras) or 'none'}\n"
           f"  records  {harness.record_root or 'nothing (agent.record=false)'}", flush=True)
-    server = wire.Server({"agent": lambda body, options: AgentSession(harness, body)})
+    server = wire.Server({"agent": lambda body, options: AgentSession(harness, body),
+                          "watch": lambda body, options: WatchSession(harness, body)})
     try:
         wire.serve(server, host=host, port=port)
     except KeyboardInterrupt:

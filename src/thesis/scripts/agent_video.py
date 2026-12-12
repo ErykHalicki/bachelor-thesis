@@ -3,7 +3,8 @@
     python -m thesis.scripts.agent_video OUT_DIR ROOT [ROOT ...] [--speed 2] [--episodes 0 4] [--jobs 8] [--encoder x264|nvenc|videotoolbox]
 
 Each ROOT is a dataset recorded by the harness plus the runner's rollouts.jsonl (its per-turn
-timings). One mp4 per episode: the cameras stacked on the left, a text panel on the right. The
+timings). One mp4 per episode: two cameras stacked on the left (the first two recorded, skipping
+the right image of a stereo pair), a text panel on the right. The
 timeline is wall-clock: while the model generates, the cameras hold their last frame and the
 reasoning, reply and code appear at the recorded token rate; the call's frames then play at the
 robot's rate and the tool result is printed when they end. The images the model was given sit
@@ -15,84 +16,20 @@ import argparse
 import bisect
 import json
 import subprocess
-import textwrap
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 from thesis.datasets.agent_transcripts import _shown_frame
+from thesis.utils.agent_view import (CAM_H, CAM_W, FONT_SIZE, HEADER_LINES, LINE_H, MARGIN, PANEL_W, Glyphs, Views,
+                                     call_code, load_font, parse_result, result_chunks, split_reasoning)
 
-CAM_W, CAM_H = 672, 376
-PANEL_W = 800
-FONT_SIZE = 14
-LINE_H = 19
-MARGIN = 12
-HEADER_LINES = 3
-COLORS = {"reasoning": "#9A9A9A", "content": "#FFFFFF", "code": "#E2DFFE", "output": "#B5C2AC",
-          "error": "#DC98AC", "rule": "#6B855A", "task": "#FFFFFF", "dim": "#6E6E6E"}
-THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
-RESULT_LINES = 14
 HOLD_S = 6.0
-VIEW_W, VIEW_ROWS, VIEW_GAP, VIEW_ZOOM = 340, 9, 10, 2.0
 ENCODERS = {"x264": ["-c:v", "libx264", "-crf", "26", "-preset", "veryfast"],
             "nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "30", "-b:v", "0"],
             "videotoolbox": ["-c:v", "h264_videotoolbox", "-b:v", "1500k"]}
-
-
-def load_font(size):
-    for path in (Path.home() / "projects/paper-figures/fonts").glob("RobotoMono*Regular*.ttf"):
-        return ImageFont.truetype(str(path), size)
-    for path in ("/System/Library/Fonts/Menlo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"):
-        if Path(path).is_file():
-            return ImageFont.truetype(path, size)
-    return ImageFont.load_default()
-
-
-def split_reasoning(content):
-    content = content or ""
-    if THINK_CLOSE in content:
-        head, tail = content.split(THINK_CLOSE, 1)
-        return head.split(THINK_OPEN, 1)[-1].strip("\n"), tail.strip("\n")
-    return "", content.strip("\n")
-
-
-def call_code(tool_calls):
-    parts = []
-    for call in tool_calls or []:
-        call = json.loads(call) if isinstance(call, str) else call
-        args = call.get("function", {}).get("arguments", "")
-        try:
-            parsed = json.loads(args) if isinstance(args, str) else args
-            parts.append(parsed.get("code", json.dumps(parsed)) if isinstance(parsed, dict) else str(parsed))
-        except json.JSONDecodeError:
-            parts.append(str(args))
-    return "\n".join(parts)
-
-
-def parse_result(content):
-    try:
-        result = json.loads(content)
-    except (json.JSONDecodeError, TypeError):
-        result = {"output": str(content)}
-    return result if isinstance(result, dict) else {"output": str(result)}
-
-
-def result_chunks(result):
-    chunks = []
-    output = (result.get("output") or "").rstrip("\n")
-    if output:
-        lines = output.split("\n")
-        if len(lines) > RESULT_LINES:
-            lines = lines[:RESULT_LINES] + [f"... {len(lines) - RESULT_LINES} more lines"]
-        chunks.append(("output", "\n".join(lines)))
-    error = (result.get("error") or "").rstrip("\n")
-    if error:
-        chunks.append(("error", "\n".join(error.split("\n")[-6:])))
-    if not chunks:
-        chunks.append(("dim", "(no output)"))
-    return chunks
 
 
 def episode_turns(rows):
@@ -155,44 +92,11 @@ def build_timeline(turns, timings, fps, views):
     return chunks, cams, t
 
 
-class Views:
-    """A row of labelled images inside the text. Each view is (label, source, (width, height)):
-    `source()` gives the pixels, and is not called until the row is first drawn."""
-
-    def __init__(self, views, font):
-        self.views, self.font = views, font
-        gap = VIEW_GAP
-        self.slot = min(VIEW_W, (PANEL_W - 2 * MARGIN - gap * (len(views) - 1)) // len(views))
-        self.sizes = []
-        for _, _, (w, h) in views:
-            scale = min(self.slot / w, VIEW_ROWS * LINE_H / h, VIEW_ZOOM)
-            self.sizes.append((max(1, round(w * scale)), max(1, round(h * scale))))
-        self.rows = 2 + -(-max(h for _, h in self.sizes) // LINE_H)
-        self.pixels = None
-
-    def strip(self, k):
-        if self.pixels is None:
-            canvas = Image.new("RGB", (PANEL_W - 2 * MARGIN, self.rows * LINE_H))
-            draw = ImageDraw.Draw(canvas)
-            cell, x = self.font.getlength("M"), 0
-            chars = int(self.slot / cell)
-            for (label, source, _), size in zip(self.views, self.sizes):
-                label = label if len(label) <= chars else label[:chars - 1] + "…"
-                draw.text((x, 0), label, font=self.font, fill=COLORS["rule"])
-                canvas.paste(Image.fromarray(source()).resize(size, Image.LANCZOS), (x, LINE_H))
-                draw.rectangle((x, LINE_H, x + size[0] - 1, LINE_H + size[1] - 1), outline=COLORS["dim"])
-                x += max(size[0], round(len(label) * cell)) + VIEW_GAP
-            self.pixels = np.asarray(canvas)
-        return self.pixels[k * LINE_H:(k + 1) * LINE_H]
-
-
 class Panel:
     """The text panel, drawn one character at a time from a cache of glyphs."""
 
     def __init__(self, chunks, header, height, font):
-        self.font = font
-        self.cell = font.getlength("M")
-        width = int((PANEL_W - 2 * MARGIN) / self.cell)
+        self.text = Glyphs(font)
         self.top = MARGIN + HEADER_LINES * LINE_H
         self.rows = (height - self.top - MARGIN) // LINE_H
         self.starts = [c[2] for c in chunks]
@@ -201,37 +105,15 @@ class Panel:
             self.first.append(len(self.lines))
             if style == "image":
                 self.lines += [(style, (text, k), 0) for k in range(text.rows)]
-                continue
-            offset = 0
-            for raw in text.split("\n"):
-                pieces = textwrap.wrap(raw, width, replace_whitespace=False, drop_whitespace=False,
-                                       break_long_words=True) or [""]
-                for piece in pieces:
-                    self.lines.append((style, piece, offset))
-                    offset += len(piece)
-                offset += 1
+            else:
+                self.lines += [(style, piece, offset) for piece, offset in self.text.wrap(text)]
         self.first.append(len(self.lines))
         self.image = np.zeros((height, PANEL_W, 3), np.uint8)
-        self.glyphs, self.line, self.column, self.row, self.status = {}, 0, 0, 0, None
+        self.line, self.column, self.row, self.status = 0, 0, 0, None
         self.write(0, 0, header, "task")
 
-    def glyph(self, char, style):
-        key = (char, style)
-        if key not in self.glyphs:
-            mask = Image.new("L", (int(self.cell) + 2, LINE_H), 0)
-            ImageDraw.Draw(mask).text((0, 0), char, font=self.font, fill=255)
-            color = np.array([int(COLORS[style][i:i + 2], 16) for i in (1, 3, 5)], np.float32)
-            self.glyphs[key] = (np.asarray(mask, np.float32)[:, :, None] / 255 * color).astype(np.uint8)
-        return self.glyphs[key]
-
     def write(self, y, column, text, style):
-        for n, char in enumerate(text):
-            if char == " ":
-                continue
-            glyph = self.glyph(char, style)
-            x = MARGIN + round((column + n) * self.cell)
-            cell = self.image[y:y + LINE_H, x:x + glyph.shape[1]]
-            np.maximum(cell, glyph[:cell.shape[0], :cell.shape[1]], out=cell)
+        self.text.write(self.image, y, column, text, style)
 
     def visible(self, t):
         c = bisect.bisect_right(self.starts, t) - 1
@@ -273,7 +155,6 @@ class Panel:
             self.write(MARGIN + LINE_H, 0, status, "rule")
             self.status = status
         return self.image
-
 
 
 class Camera:
@@ -322,7 +203,8 @@ def render_episode(job):
     info = json.loads((root / "meta/info.json").read_text())
     fps = float(info.get("fps", 30))
     cams = [k.removeprefix("observation.images.") for k, v in info["features"].items()
-            if k.startswith("observation.images.") and v.get("dtype") == "video"][:2]
+            if k.startswith("observation.images.") and v.get("dtype") == "video"]
+    cams = [c for c in cams if not (c.endswith("_right") and c.removesuffix("_right") + "_left" in cams)][:2]
     table = pads.dataset(str(root / "data"), format="parquet").to_table(
         columns=["index", "episode_index", "frame_index", "language_events"]).to_pydict()
     rows = sorted((f, i, ev or []) for i, e, f, ev in zip(table["index"], table["episode_index"],

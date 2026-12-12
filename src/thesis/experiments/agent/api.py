@@ -20,10 +20,18 @@ and calls these methods with `session.call(name, *args)`:
     end_episode(success: bool | None, summary: str | None) -> {"episode_index", "root", "frames",
                                                                "task_success"?, "report"?}
         Saves the episode without `done` (an operator abort). A no-op with none active.
+    live(entries: list[dict]) -> None
+        Streamed pieces of the reply being generated, for watchers only (never recorded):
+        {"kind": "turn"}, {"kind": "delta", "style": "reasoning"|"content"|"code", "text"},
+        {"kind": "restart"}.
     stop() -> str
         Halts motion now: queued waypoints are dropped and the arm holds where it is.
     status() -> str
         One line: episode, gripper, fingertip pose.
+
+A session of kind `watch` serves one method, watch(generation, cursor), without the episode
+lock: the latest frames of the model's first two cameras and the episode's live log since
+`cursor` (server.py, Harness.watch).
 
 OBSERVATION = {"text": str, "images": [{"label": str, "image": uint8 HxWx3}], "episode_index": int}
     `images` holds the goal (label "goal") first, then one view per camera (label = camera).

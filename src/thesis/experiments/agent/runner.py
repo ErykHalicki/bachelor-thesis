@@ -19,6 +19,10 @@ The turn rules (docs/agent-rl-plan.md, Agent):
 The request shape (native tool calling, one tool, parallel calls off, sampling overrides,
 retries on 429/5xx) follows DeformGuava's NativeTools / OpenAICompatProvider.
 
+With `--stream` the reply is requested as a stream and its pieces (reasoning, text, the code
+as it is written) are passed to the harness's `live()` a few times a second, for a watcher
+(debug/agent_live.py); the reply the model gets back and the transcript are the same.
+
 Each episode's outcome goes to `--out` as one JSON line: how it ended, the sim's privileged
 verdict, calls, tokens, robot seconds and wall-clock per turn.
 """
@@ -28,6 +32,7 @@ import base64
 import io
 import json
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -77,23 +82,101 @@ def result_text(result):
     return "\n".join(parts)
 
 
+def partial_string(args, key="code"):
+    """The value of `key` decoded from the start of a JSON object still being written
+    (`{"code": "print(1)\\nx = ` gives 'print(1)\nx = '); "" before the value starts."""
+    match = re.search(r'"%s"\s*:\s*"' % re.escape(key), args)
+    if not match:
+        return ""
+    out, i, text = [], match.end(), args
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            break
+        if char != "\\":
+            out.append(char)
+            i += 1
+            continue
+        if i + 1 >= len(text):
+            break
+        code = text[i + 1]
+        if code == "u":
+            if i + 6 > len(text):
+                break
+            out.append(chr(int(text[i + 2:i + 6], 16)))
+            i += 6
+            continue
+        out.append({"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}.get(code, code))
+        i += 2
+    return "".join(out)
+
+
+def read_stream(resp, on_delta):
+    """An OpenAI chat-completion stream read into the non-streamed response's shape, with
+    `on_delta(style, text)` called for each piece of reasoning, text and code."""
+    content, reasoning, calls, finish, usage, timings = [], [], {}, None, None, None
+    sent_code = 0
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        usage = chunk.get("usage") or usage
+        timings = chunk.get("timings") or timings
+        for choice in chunk.get("choices") or []:
+            finish = choice.get("finish_reason") or finish
+            delta = choice.get("delta") or {}
+            if delta.get("reasoning_content"):
+                reasoning.append(delta["reasoning_content"])
+                on_delta("reasoning", delta["reasoning_content"])
+            if delta.get("content"):
+                content.append(delta["content"])
+                on_delta("content", delta["content"])
+            for call in delta.get("tool_calls") or []:
+                slot = calls.setdefault(call.get("index", 0), {"id": None, "type": "function",
+                                                               "function": {"name": "", "arguments": ""}})
+                slot["id"] = call.get("id") or slot["id"]
+                function = call.get("function") or {}
+                slot["function"]["name"] += function.get("name") or ""
+                slot["function"]["arguments"] += function.get("arguments") or ""
+                if slot["function"]["name"] == "execute_code":
+                    code = partial_string(slot["function"]["arguments"])
+                    if len(code) > sent_code:
+                        on_delta("code", code[sent_code:])
+                        sent_code = len(code)
+    message = {"role": "assistant", "content": "".join(content) or None}
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    if calls:
+        message["tool_calls"] = [calls[k] for k in sorted(calls)]
+    return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage or {}, "timings": timings or {}}
+
+
 class ChatClient:
-    """POST /chat/completions with the one tool, retrying transient HTTP errors."""
+    """POST /chat/completions with the one tool, retrying transient HTTP errors. With
+    `on_delta` the reply is streamed and its pieces passed on as they come."""
 
     def __init__(self, endpoint, model, sampling=None, timeout=1800, tries=8):
         self.url = endpoint.rstrip("/") + "/chat/completions"
         self.model, self.sampling, self.timeout, self.tries = model, dict(sampling or {}), timeout, tries
 
-    def __call__(self, messages, max_tokens):
+    def __call__(self, messages, max_tokens, on_delta=None, on_retry=None):
         body = {"model": self.model, "messages": messages, "tools": [EXECUTE_CODE_SCHEMA], "tool_choice": "auto",
                 "parallel_tool_calls": False, "max_tokens": int(max_tokens), **self.sampling}
+        if on_delta is not None:
+            body.update(stream=True, stream_options={"include_usage": True})
         data = json.dumps(body).encode()
         delay = 5.0
         for attempt in range(self.tries):
+            if attempt and on_retry is not None:
+                on_retry()
             request = urllib.request.Request(self.url, data=data, headers={"Content-Type": "application/json"})
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                    return json.loads(resp.read())
+                    return json.loads(resp.read()) if on_delta is None else read_stream(resp, on_delta)
             except urllib.error.HTTPError as err:
                 if err.code not in RETRY_STATUSES or attempt == self.tries - 1:
                     raise RuntimeError(f"HTTP {err.code}: {err.read()[:2000]!r}") from err
@@ -108,9 +191,30 @@ class ChatClient:
 
 
 def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_turns=60, max_text_only=3,
-                max_reply_tokens=8192, jpeg_quality=90, log=print):
+                max_reply_tokens=8192, jpeg_quality=90, log=print, stream=False, flush_s=0.25):
     """One episode. `harness.call(method, *args)` is an `agent` session (or a fake), `chat(messages,
-    max_tokens)` an OpenAI chat completion. Returns the episode's record."""
+    max_tokens)` an OpenAI chat completion. With `stream`, the reply's pieces go to the
+    harness's live() every `flush_s`. Returns the episode's record."""
+    pending, flushed = [], [time.monotonic()]
+
+    def flush():
+        if pending:
+            harness.call("live", list(pending))
+            pending.clear()
+        flushed[0] = time.monotonic()
+
+    def on_delta(style, text):
+        if pending and pending[-1].get("style") == style:
+            pending[-1]["text"] += text
+        else:
+            pending.append({"kind": "delta", "style": style, "text": text})
+        if time.monotonic() - flushed[0] >= flush_s:
+            flush()
+
+    def on_retry():
+        pending.append({"kind": "restart"})
+        flush()
+
     obs = harness.call("start_episode", task, None, seed)
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": [{"type": "text", "text": obs["text"]},
@@ -128,7 +232,13 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
                 rec["end"] = "token_budget"
                 break
             t0 = time.monotonic()
-            response = chat(messages, min(max_reply_tokens, room))
+            if stream:
+                pending.append({"kind": "turn"})
+                flush()
+                response = chat(messages, min(max_reply_tokens, room), on_delta=on_delta, on_retry=on_retry)
+                flush()
+            else:
+                response = chat(messages, min(max_reply_tokens, room))
             gen_s = time.monotonic() - t0
             choice = response["choices"][0]
             msg = choice["message"]
@@ -239,6 +349,7 @@ def main(argv=None):
     p.add_argument("--max-reply-tokens", type=int, default=8192)
     p.add_argument("--sampling", default='{"temperature": 0.6, "top_p": 0.95, "top_k": 20}')
     p.add_argument("--out", required=True, help="append one JSON line per episode")
+    p.add_argument("--stream", action="store_true", help="stream replies and pass them to the harness's live()")
     a = p.parse_args(argv)
     harness = _Harness(a.harness)
     chat = ChatClient(a.endpoint, a.model, json.loads(a.sampling))
@@ -246,7 +357,7 @@ def main(argv=None):
         print(f"episode seed {seed}", flush=True)
         rec = run_episode(harness, chat, seed=seed, task=a.task, token_budget=a.token_budget, max_turns=a.max_turns,
                           max_text_only=a.max_text_only, max_reply_tokens=a.max_reply_tokens,
-                          log=lambda s: print(s, flush=True))
+                          log=lambda s: print(s, flush=True), stream=a.stream)
         print(f"seed {seed}: {rec['end']} task_success={rec['task_success']} calls={rec['calls']} "
               f"context={rec['context_tokens']} wall={rec['wall_s']} s", flush=True)
         with open(a.out, "a") as f:
