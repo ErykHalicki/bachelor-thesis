@@ -1,4 +1,4 @@
-EPISODIC_BACKENDS = {"lerobot", "ocbench", "mixture"}
+EPISODIC_BACKENDS = {"lerobot", "ocbench", "mixture", "agent_transcripts"}
 
 
 def live_fields(source):
@@ -43,6 +43,9 @@ def build_dataset(cfg, norm_stats_override=None, augment=True, split=None,
             f"split='val' needs episodes to hold out, which the '{backend}' backend does "
             f"not have; only {sorted(EPISODIC_BACKENDS)} support a held-out split"
         )
+    if backend == "agent_transcripts":
+        from .agent_transcripts import AgentTranscriptSource
+        return AgentTranscriptSource(cfg, split=split)
     if backend == "replay":
         from .replay import build_replay
         return build_replay(cfg, norm_stats_override)

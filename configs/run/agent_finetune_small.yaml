@@ -1,0 +1,19 @@
+# @package _global_
+# The agent fine-tune alone (task agent_finetune) with a small Qwen on the hf backend: the
+# fast end-to-end check of the pipeline on recorded agent episodes.
+#
+#   python main.py run=agent_finetune_small dataset.roots=[<agent dataset>]
+#   python main.py run=agent_finetune_small dataset.roots=[...] algorithm/objective=sft experiment.advantages.source=uniform
+#   python main.py run=agent_finetune_small dataset.roots=[...] algorithm/objective=awr experiment.advantages.source=success
+defaults:
+  - override /experiment: agent_finetune
+  - override /dataset: agent_transcripts
+  - override /algorithm: vlm_agent_qwen_small
+wandb:
+  mode: disabled
+dataset:
+  roots: ???
+experiment:
+  episodes_per_minibatch: 2
+  optimizer:
+    lr: 1.0e-4

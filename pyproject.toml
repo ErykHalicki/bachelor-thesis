@@ -40,7 +40,28 @@ sim = ["bachelor-thesis[lerobot]", "genesis-world==1.5.0", "torch>=2.8"]
 # Nyx path-traced cameras (needs an RTX GPU). The fork patches gs-nyx-plugin 0.1.10 for Genesis
 # 1.5.0 and draws every URDF visual; gs-nyx 0.1.10+ breaks the plugin's imports.
 nyx = ["bachelor-thesis[sim]", "gs-nyx==0.1.9", "gs-nyx-plugin @ git+https://github.com/ErykHalicki/gs-nyx-plugin@f86c066b19909637c8412546f8e52136cdf6bd88"]
+# Unsloth LoRA training of GGUF models (Qwen4-35B-A3B). unsloth 2026.12.7 caps transformers at
+# 5.18.0, which lerobot's transformers-dep (5.22) can't meet, hence the conflict below. Build it
+# with src/thesis/scripts/agent_train/setup_env.sh: it picks the torch index (cu126 for a V100),
+# pins the measured versions (constraints.txt), fixes torchvision/mslk and applies the patches
+agent-train = [
+    "bachelor-thesis[lerobot]",
+    "unsloth==2026.12.7",
+    "unsloth-zoo==2026.12.6",
+    "transformers==5.18.0",
+    "peft>=0.22",
+    "bitsandbytes>=0.51",
+    "gguf>=0.17",
+    "tiktoken",
+    "torch>=2.8,<2.15",
+]
 all = ["bachelor-thesis[lerobot,dev,wandb,b601,serve,vjepa,baselines]"]
+
+[tool.uv]
+conflicts = [
+    [{ extra = "agent-train" }, { extra = "baselines" }],
+    [{ extra = "agent-train" }, { extra = "all" }],
+]
 
 [tool.uv.sources]
 lerobot = { path = "external/lerobot", editable = true }

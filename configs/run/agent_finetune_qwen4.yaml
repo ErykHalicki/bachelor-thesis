@@ -1,0 +1,38 @@
+# @package _global_
+# The agent fine-tune alone (task agent_finetune) on Qwen4-35B-A3B through Unsloth (the
+# UD-Q4_K_XL GGUF, with the mmproj vision tower). Placement is the one machine-specific
+# block; this file carries eryk-pc's, a job given both cards: the V100 trains (layers that
+# do not fit go to host RAM, then disk), the RTX 2060 runs the vision tower. Under Slurm the
+# PCI order makes the 2060 device 0, so the env swaps them.
+#
+#   sbatch --gres=gpu:v100:1,gpu:rtx2060:1 --mem=27500M -c 12 -t 2:00:00 src/thesis/scripts/slurm/local/agent_finetune.sbatch \
+#       run=agent_finetune_qwen4 dataset.roots=[<agent dataset>] algorithm.placement.offload_dir=<nvme scratch>
+#   ... algorithm/objective=sft experiment.advantages.source=uniform
+#
+# Seconds per one-episode step on eryk-pc with the plan: 8k tokens 17-25, 16k 30-33, 24k 50.
+# Loading takes 1.5-3 min with every layer pinned (8k) and 12-18 min once layers sit on disk.
+#
+# One 80 GB card (measured on a rented A100): ~algorithm.placement.env.CUDA_VISIBLE_DEVICES
+# algorithm.placement.vision_device=null algorithm.placement.head_device=null
+# algorithm.placement.offload=0 algorithm.placement.plan=null. Two 5090s: the same plus algorithm.placement.device_map=auto.
+defaults:
+  - override /experiment: agent_finetune
+  - override /dataset: agent_transcripts
+  - override /algorithm: vlm_agent_qwen4_35b
+wandb:
+  mode: disabled
+algorithm:
+  placement:
+    offload: 36                      # 4 layers stay on the V100; the plan below places the other 36
+    plan_seq_length: 8192            # the longest episode in tokens; the run stops if one is longer. Trains to 24576
+    plan: {}                         # eryk-pc defaults of offload_plan.plan: 34 layers pinned in RAM at 8k, 18 at 16k, 9 at 24k;
+                                     # checkpoints overflow to <offload_dir>/gc_stash only when GPU and RAM are full
+    env: {CUDA_VISIBLE_DEVICES: "1,0"}
+    vision_device: cuda:1
+    head_device: cuda:1              # auto offload leaves the output head on the CPU
+dataset:
+  roots: ???
+experiment:
+  episodes_per_minibatch: 4
+  optimizer:
+    lr: 2.0e-4

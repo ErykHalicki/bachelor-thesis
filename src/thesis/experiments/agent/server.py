@@ -69,13 +69,32 @@ DEFAULTS = {
     "goal_camera": "zed_left",
     "operator_reset": None,
     "save_aborted": True,
+    "task_notes": None,
+    "max_output_chars": 4000,
 }
 
 EPISODE_LOG = "agent_episodes.jsonl"
+THINK_OPEN, THINK_CLOSE = "<think>\n", "\n</think>\n\n"
 
 
 def _row(role, content=None, tool_calls=None):
+    """One language_events row. The fork's row has no `reasoning` field, so log_message folds
+    a turn's reasoning into its content as a leading <think>...</think> block (THINK_OPEN)."""
     return {"role": role, "content": content, "style": None, "camera": None, "tool_calls": tool_calls}
+
+
+def _joined(text):
+    """A string, or one sent in pieces (the wire caps one string at 16 KB)."""
+    if text is None or isinstance(text, str):
+        return text
+    return "".join(str(t) for t in text)
+
+
+def _capped(text, limit):
+    """`text` cut to `limit` characters, saying how much was cut (the wire caps one string at 16 KB)."""
+    if text is None or len(text) <= limit:
+        return text
+    return text[:limit] + f"\n[harness] output truncated: {len(text) - limit} more characters"
 
 
 def _writer_kwargs(eval_cfg, robot):
@@ -121,12 +140,12 @@ class Harness:
         self.robot = make_robot(robot_raw)
         self.robot.connect()
         try:
-            self._build(root_cfg, effector, Sandbox)
+            self._build(root_cfg, effector, robot_raw, Sandbox)
         except BaseException:
             self.robot.disconnect()
             raise
 
-    def _build(self, root_cfg, effector, Sandbox):
+    def _build(self, root_cfg, effector, robot_raw, Sandbox):
         from lerobot.utils.feature_utils import hw_to_dataset_features
 
         opts, robot = self.opts, self.robot
@@ -170,6 +189,7 @@ class Harness:
         self.started_at = None
         self.last_return = None
         self.calls = 0
+        self.seed = None
 
     def _stereo(self, robot_raw):
         """The robot config's `stereo:` block ({left camera: {right, calibration, matcher
@@ -257,30 +277,47 @@ class Harness:
         err = self.controller.take_error()
         return None if err is None else f"[harness] the control thread hit an error and stopped the arm: {err!r}"
 
+    def _privileged_outcome(self):
+        """The sim's own verdict and progress numbers, for evaluation only (never shown to the model)."""
+        out = {}
+        if "privileged.task_success" in self.provides:
+            try:
+                out["task_success"] = bool(self.controller.call(lambda robot: robot.task_success(), timeout=30))
+                report = getattr(self.robot, "episode_report", None)
+                if report is not None:
+                    out["report"] = self.controller.call(lambda robot: robot.episode_report(), timeout=30)
+            except Exception as err:  # noqa: BLE001 - the episode still has to be saved
+                out["task_success_error"] = repr(err)
+        return out
+
     def _end(self, success, summary, save):
         self.controller.stop()
+        privileged = self._privileged_outcome()
         index, frames = self.controller.end_recording(save)
         if self.recorder is None and save:
             index = self.episode_index
         record = {"episode_index": index, "task": self.task, "success": success, "summary": summary,
                   "saved": bool(save and index is not None), "frames": frames, "calls": self.calls,
-                  "wall_seconds": round(time.monotonic() - self.started_at, 2), "goal": self.goal_path}
+                  "wall_seconds": round(time.monotonic() - self.started_at, 2), "goal": self.goal_path,
+                  "seed": self.seed, **privileged}
         if self.record_root is not None:
             with open(Path(self.record_root) / EPISODE_LOG, "a") as f:
                 f.write(json.dumps(record) + "\n")
-        print(f"episode {self.episode_index} ended: success={success} saved={record['saved']} "
+        print(f"episode {self.episode_index} ended: success={success} task_success={privileged.get('task_success')} "
+              f"saved={record['saved']} "
               f"frames={frames} ({summary or 'no summary'})", flush=True)
         self.active = False
         self.episode_index = self.recorder.num_episodes if self.recorder is not None else self.episode_index + 1
         return {"episode_index": index, "root": None if self.record_root is None else str(self.record_root),
-                "frames": frames}
+                "frames": frames, **privileged}
 
     # the session API (api.py)
 
-    def start_episode(self, task, goal_image=None):
-        """Reset the scene, start recording, and return the first observation."""
+    def start_episode(self, task=None, goal_image=None, seed=None):
+        """Reset the scene, start recording, and return the first observation. A sim that
+        draws its scene (`reseed`) draws it from `seed`; with no `task`, a sim's own
+        instruction for the drawn scene (`task_instruction`) is used."""
         with self.lock:
-            task = str(task)
             if self.active:
                 self._end(None, "aborted by a new start_episode", bool(self.opts.get("save_aborted", True)))
             note = self._surface_control_error()
@@ -288,7 +325,18 @@ class Harness:
                 print(note, flush=True)
             self.controller.stop()
             self.sandbox.reset()
+            if seed is not None and self.self_resetting:
+                self.controller.call(lambda robot: robot.reseed(int(seed)))
+            self.seed = None if seed is None else int(seed)
             self.controller.reset_scene(self.self_resetting)
+            if task is None:
+                instruction = getattr(self.robot, "task_instruction", None)
+                if instruction is None:
+                    raise ValueError("start_episode needs a task: this robot has no instruction of its own")
+                task = self.controller.call(lambda robot: robot.task_instruction())
+            task = str(task)
+            if self.opts.get("task_notes"):
+                task = f"{task}\n\n{str(self.opts['task_notes']).strip()}"
             if self.operator_reset:
                 input("reset the scene, then press ENTER ")
             if goal_image is not None:
@@ -318,7 +366,7 @@ class Harness:
         with self.lock:
             if not self.active:
                 raise RuntimeError("no active episode: call start_episode first")
-            code = str(code)
+            code = str(_joined(code))
             self.calls += 1
             note = self._surface_control_error()
             call = {"type": "function", "function": {"name": "execute_code", "arguments": json.dumps({"code": code})}}
@@ -338,6 +386,8 @@ class Harness:
             if timed_out:
                 self.controller.stop()
                 notes.append(f"[harness] the call timed out after {self.opts['exec_timeout_s']:g} s; the arm was stopped")
+            limit = int(self.opts.get("max_output_chars") or 4000)
+            output, error = _capped(output, limit), _capped(error, limit)
             if notes:
                 output = "\n".join([output, *notes]) if output else "\n".join(notes)
             status = self._status_line()
@@ -349,17 +399,22 @@ class Harness:
                    "images": shown, "done": False, "success": None, "summary": None, "episode_active": True}
             if finished is not None:
                 success, summary = finished
-                self._end(success, summary, save=True)
-                out.update(done=True, success=success, summary=summary, episode_active=False)
+                ended = self._end(success, summary, save=True)
+                out.update(done=True, success=success, summary=summary, episode_active=False,
+                           ended={k: v for k, v in ended.items() if k != "root"})
             return out
 
-    def log_message(self, role, content):
-        """Add a transcript row the server cannot see itself (the model's text, a nudge)."""
+    def log_message(self, role, content, reasoning=None):
+        """Add a transcript row the server cannot see itself (the model's text and reasoning,
+        a nudge). Reasoning is stored in the content as a leading <think> block."""
         with self.lock:
             if not self.active:
                 print(f"log_message with no active episode ignored ({role})", flush=True)
                 return None
-            self.controller.enqueue_events([_row(str(role), None if content is None else str(content))])
+            content, reasoning = _joined(content), _joined(reasoning)
+            if reasoning:
+                content = f"{THINK_OPEN}{reasoning}{THINK_CLOSE}{content or ''}"
+            self.controller.enqueue_events([_row(str(role), content)])
             return None
 
     def end_episode(self, success=None, summary=None):
@@ -434,7 +489,15 @@ class AgentSession:
 
 
 def run(experiment):
-    """Serve the harness until Ctrl-C."""
+    """Serve the harness until Ctrl-C or SIGTERM, then finalize the dataset."""
+    import signal
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    # a shell's background job starts with SIGINT ignored; take both back so a job script can stop it cleanly
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, interrupt)
     harness = Harness(experiment.root_cfg)
     opts = harness.opts
     host, port = str(opts["host"]), int(opts["port"])

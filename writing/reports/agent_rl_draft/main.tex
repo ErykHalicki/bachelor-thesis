@@ -1,0 +1,359 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{newtxtext, newtxmath}
+\usepackage{microtype}
+\usepackage{array, booktabs, tabularx}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{erykstyle}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\bibsep}{1.5pt}
+\setlist{nosep, leftmargin=1.5em}
+\titlespacing*{\section}{0pt}{8pt plus 2pt minus 2pt}{3pt}
+\titleformat{\paragraph}[runin]{\normalfont\normalsize\bfseries}{}{0pt}{}
+\titlespacing*{\paragraph}{0pt}{4pt plus 1pt minus 1pt}{0.6em}
+\captionsetup{font=small, labelfont=bf, skip=5pt}
+\setlength{\textfloatsep}{9pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.85}
+\AtBeginDocument{\setlength{\abovedisplayskip}{6pt plus 2pt minus 2pt}%
+  \setlength{\belowdisplayskip}{6pt plus 2pt minus 2pt}}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\newcommand{\ours}{Ours}
+
+\title{\vspace{-2.5em}\Large\bfseries Fine-Tuning Code-Writing Robot Agents\\with a Hindsight Value as the Only Reward\vspace{-0.3em}}
+\author{Eryk Halicki\\University of British Columbia}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2.6em}
+
+\begin{abstract}
+\noindent Vision-language models (VLMs) can operate a robot by writing code, but open-weight models
+that run locally are far less reliable than proprietary ones. Reinforcement learning (RL) could
+close this gap, yet it needs a reward, and a physical robot provides none: nothing detects success
+automatically, and a scene cannot be reset to the same state twice. We ask whether a
+goal-conditioned value function, learned by hindsight relabeling from unlabelled robot experience,
+can be the only learning signal. The value function predicts the time the robot needs to reach a
+goal image, and each program the agent runs is credited with the reduction in predicted
+time-to-goal minus the time it used; no success labels, hand-written rewards or simulator signals
+are involved. We present the method and a protocol for evaluating it in simulation and on a real
+robot arm.
+\end{abstract}
+
+\begin{center}
+\vspace{-4pt}
+\fbox{\parbox{0.86\linewidth}{\centering\small\textbf{Draft.} All experimental results in this
+version are placeholders generated for layout; no experiment has been run.}}
+\vspace{-4pt}
+\end{center}
+
+\section{Introduction}
+A vision-language model (VLM), a language model that also accepts images, can control a robot
+without having been trained on robot actions: given camera images and an instruction, it writes a
+short program that calls perception and motion routines, reads the result, and writes the next
+program~\citep{liang2023code,fu2026capx,ge2026make}. The reliability of such code-writing agents
+depends on the model. The strongest results come from large proprietary (``frontier'') models,
+which has motivated distilling or fine-tuning compact open-weight models that run
+locally~\citep{liu2026guava,li2026roboharnessrl}.
+
+Reinforcement learning (RL), in which behaviour that earns more reward is made more likely, is the
+natural way to improve a model on its own robot. But existing methods take the reward from a
+simulator's success check~\citep{liu2026guava,li2026roboharnessrl}, from per-episode outcome labels
+such as an operator's mark of success~\citep{xu2026rltoken,yang2026aloe}, or from a hand-designed
+function. Outside simulation none of these is free: no sensor reports that a cube is in a bin, and
+labelling every episode by hand does not scale. Nor can a physical scene be reset to an identical
+state, which language-model RL commonly uses to compare
+attempts~\citep{shao2024deepseekmath,li2026roboharnessrl}.
+
+\begin{figure}[t]
+\centering
+\input{figures/overview.tex}
+\caption{Overview. A vision-language model (VLM) agent controls a robot by writing code, given a
+goal image. Episodes are recorded with no reward or success label. A value function trained on
+them by hindsight relabeling predicts the time left to the goal, and the drop in predicted time
+across each program is the signal that updates the agent.}
+\label{fig:overview}
+\end{figure}
+
+What a robot does produce without supervision is experience. Every recorded trajectory shows that
+its later states can be reached from its earlier ones, and in how many steps. Treating later
+states as goals (\emph{hindsight relabeling}~\citep{andrychowicz2017her}) is enough to learn a
+\emph{goal-conditioned value function} $V(s,g)$, an estimate of how quickly the robot can get from
+$s$ to $g$~\citep{chebotar2021actionable,park2026trl}.
+
+\paragraph{Research question.} Can RL improve a code-writing VLM agent when its only learning
+signal is such a value function? We hypothesise that it can. We specify each task by an image of
+the solved scene and credit every program the agent executes with the reduction it causes in the
+predicted time to reach that image, less the time it took (Fig.~\ref{fig:overview}). The risk is
+that the agent exploits errors in the value function instead of solving the task, so we retrain it
+on the agent's own episodes after every round of practice and measure exploitation directly.
+
+\paragraph{Contributions.}
+\begin{itemize}
+\item A formulation of code-writing robot control in which a decision is one executed program and
+  cost is robot motion time, so that a learned time-to-goal estimate can replace the reward.
+\item A training loop that alternates hindsight value learning with RL updates of the agent,
+  without success labels, reward functions, simulator signals or identical resets.
+\item An evaluation protocol in simulation and on a real robot arm, with diagnostics for value
+  accuracy and exploitation and seven ablations (the results shown here are placeholders).
+\end{itemize}
+
+\section{Related Work}
+\paragraph{Code-writing and tool-calling robot agents.} Language-model programs for robot
+control~\citep{liang2023code} have since been benchmarked and trained by RL on verifiable
+rewards~\citep{fu2026capx}, extended to agents that build their own tools~\citep{ge2026make}, and
+paired with vision-language-action models (VLAs), networks that output motor
+commands~\citep{chen2026volo,lin2026pat}. Closest to us, Guava~\citep{liu2026guava}
+distils a frontier VLM into a compact one by supervised fine-tuning, then applies RL with a sparse
+task-success reward from the simulator, and RoboHarness-RL~\citep{li2026roboharnessrl} uses
+multi-turn RL with task-outcome rewards and tool-use penalties over groups of attempts from the
+same initial state. We train the same kind of agent without such a reward.
+
+\paragraph{Learned value functions for language agents.} DigiRL~\citep{bai2024digirl},
+Digi-Q~\citep{bai2025digiq} and ArCHer~\citep{zhou2024archer} learn value functions for
+device-control and multi-turn language agents, AgentPRM~\citep{xi2025agentprm} scores each step
+for promise and progress, and MiRA~\citep{wang2026mira} gives web agents dense subgoal-progress
+rewards. In each, the learned signal is fit to returns or labels derived from a task-outcome
+reward; ours is trained on hindsight goals alone.
+
+\paragraph{RL fine-tuning on real robots.} Methods that fine-tune VLAs on hardware also obtain
+their reward externally: RL Token~\citep{xu2026rltoken} from an operator's sparse $+1$ at task
+completion, ALOE~\citep{yang2026aloe} from per-episode success and failure labels, Learning from
+Hindsight~\citep{xu2026hindsight} from the task reward plus a VLM that relabels failed attempts
+with what they did accomplish, and DistAL~\citep{omahoney2026distal} from a distance in an
+embedding space. We need none of these.
+
+\paragraph{Goal-conditioned value learning.} Hindsight relabeling underlies a line of work that
+learns goal-reaching values from reward-free data and extracts a low-level controller from
+them~\citep{chebotar2021actionable,shah2021ving,shah2021recon,eysenbach2022contrastive,wang2023qrl,park2023hiql,park2024hilp}.
+We adopt one such objective, Transitive RL~\citep{park2026trl}, unchanged, but use its value as
+the sole reward for RL on a pretrained code-writing agent.
+
+\section{Method}
+\paragraph{Problem setting.} A robot is controlled at $f$ steps per second; its state $s$ consists
+of its camera images and joint positions. A task is an instruction and a goal image $g$ of the
+solved scene. An agent $\pi_\theta$ acts over an episode of $N$ decisions: decision $n$ starts in
+state $s_n$, ends in $s'_n$, and uses $k_n$ seconds of robot motion. No reward or success signal is
+observed.
+
+\paragraph{Agent and action space.} The agent is a VLM with a single tool, \texttt{execute\_code},
+which runs a Python program against a small robot interface: read joint positions, camera images
+and depth; convert between gripper poses and joint angles; move the joints through waypoints; set
+the gripper; attach a camera view to the reply; end the episode. Motions that violate joint, speed
+or workspace limits are rejected. The first message holds the instruction, the goal image and one
+image per camera, and each call returns the program's output, any error, and the requested views.
+One decision is thus one model turn $x_n$: the tokens of its reasoning, any text, and the program.
+
+\paragraph{Measuring time.} Cost is measured in \emph{robot time}: only control steps in which the
+robot executes a motion count, and the time the model spends generating tokens is free (the
+simulator is paused and a real robot holds still). This avoids a failure mode: under wall-clock
+time, token generation would dominate an episode's cost and RL would mainly learn to reason less.
+Computation is instead charged through a separate weighted term (Eq.~\ref{eq:adv}).
+
+\paragraph{Value learning.} Let $d^*(s,g)$ be the fewest control steps in which $g$ can be reached
+from $s$. We learn $V(s,g)\approx\gamma^{d^*(s,g)}$ for a discount $\gamma\in(0,1)$ and read off
+the predicted time-to-goal in seconds, $T(s,g)=\log_\gamma V(s,g)/f$. $V$ takes the images and
+joint positions of $s$ and the goal image; it never sees the conversation. Its training data are
+trajectories alone: for steps $i\le j$ of one trajectory, $s_j$ is reachable from $s_i$ within
+$j-i$ steps. Transitive RL (TRL)~\citep{park2026trl} adds the triangle inequality
+$d^*(s_i,s_j)\le d^*(s_i,s_k)+d^*(s_k,s_j)$: it samples $i\le k\le j$ from a trajectory and
+minimises
+\begin{equation}
+\mathcal{L}_V=\mathbb{E}\Big[w\;\ell_\kappa\big(V(s_i,s_j),\ \bar V(s_i,s_k)\,\bar V(s_k,s_j)\big)\Big],
+\qquad w=\big(1+\log_\gamma \bar V(s_i,s_j)\big)^{-\alpha},
+\label{eq:trl}
+\end{equation}
+where $\bar V$ is a slowly updated copy of $V$, the target is $\gamma^{j-i}$ when $j-i\le 1$, and
+the weight $w$ (exponent $\alpha$) emphasises short segments, which must be learned first. The loss
+$\ell_\kappa$ is a cross-entropy weighted asymmetrically (an expectile loss), so $V$ approaches the
+best intermediate state $s_k$, not the average one, and estimates the fastest route present in the
+data. We learn a state value, not an action value $Q(s,a,g)$, because a program has no fixed-size
+form.
+
+\begin{algorithm}[t]
+\caption{Alternating value learning and policy update}
+\label{alg:loop}
+\small
+\begin{algorithmic}[1]
+\Require agent $\pi_\theta$ with a zero-initialised adapter; value $V$ pretrained on unlabelled
+  demonstrations $\mathcal{D}$
+\For{round $=1,\dots,R$}
+  \State Collect $M$ episodes with $\pi_\theta$ on sampled tasks and add them to $\mathcal{D}$
+    \Comment{no reward is recorded}
+  \State Fine-tune $V$ on $\mathcal{D}$ with Eq.~\ref{eq:trl} \Comment{hindsight relabeling}
+  \State Compute the advantage of every new call with Eq.~\ref{eq:adv} and update the adapter
+    $\theta$ with Eq.~\ref{eq:policy}
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\begin{table}[t]
+\centering\small
+\caption{Main comparison (placeholder data). Time is robot time on successful episodes; calls and
+tokens are per episode.}
+\label{tab:main}
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+ & \multicolumn{5}{c}{Success in simulation (\%)} & \multicolumn{3}{c}{Cost in simulation} &
+   \multicolumn{2}{c}{Real robot} \\
+\cmidrule(lr){2-6}\cmidrule(lr){7-9}\cmidrule(l){10-11}
+Agent & Place & Bin & Stack & Named & Avg. & Time (s) & Calls & Tokens (k) & Success (\%) & Time (s) \\
+\midrule
+Base & 30 & 20 & 10 & 20 & 20 & 40 & 20 & 10 & 10 & 50 \\
+Frontier & 70 & 60 & 50 & 60 & 60 & 30 & 10 & 8 & 50 & 40 \\
+\ours & 60 & 50 & 30 & 60 & 50 & 20 & 10 & 6 & 40 & 30 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Advantage.} The \emph{advantage} of a decision is how much better it turned out than
+expected; policy-gradient methods raise the probability of decisions with positive advantage. For
+call $n$ we use the one-step estimate
+\begin{equation}
+A_n = T(s_n,g)-T(s'_n,g)-k_n-\lambda c_n ,
+\label{eq:adv}
+\end{equation}
+the predicted time saved minus the time spent, where $c_n$ is the call's compute cost and
+$\lambda\ge 0$ its weight. For the last call, $T(s'_N,g)$ is not zeroed as it would be at a
+rewarded terminal state, so stopping early costs the predicted time remaining.
+
+\paragraph{Policy update.} We train a LoRA adapter~\citep{hu2021lora}, small low-rank
+matrices added to the VLM's frozen weights, with the clipped policy gradient of
+PPO~\citep{schulman2017ppo} over the tokens $x_{n,t}$ of each turn:
+\begin{equation}
+\mathcal{L}_\pi=-\mathbb{E}_{n,t}\Big[\min\big(r_{n,t}\hat A_n,\ \mathrm{clip}(r_{n,t},1-\epsilon,1+\epsilon)\,\hat A_n\big)\Big]
++\beta\,\mathrm{KL}\big(\pi_\theta\,\|\,\pi_0\big),
+\qquad r_{n,t}=\frac{\pi_\theta(x_{n,t}\mid\cdot)}{\pi_{\text{old}}(x_{n,t}\mid\cdot)} .
+\label{eq:policy}
+\end{equation}
+Here $\hat A_n$ is $A_n$ normalised over the batch and shared by all tokens of turn $n$,
+$\pi_{\text{old}}$ is the policy that collected the data, and the last term penalises the
+Kullback--Leibler (KL) divergence from the base model $\pi_0$. We set $\beta=0$ by default, since
+the penalty may cap improvement over the base model, and ablate it. Since $V$ supplies the expected
+outcome in every state, the update needs no group of attempts from one initial state for
+comparison. Algorithm~\ref{alg:loop} alternates the two updates. Retraining $V$ every round adds
+the states the agent now visits to its training data, to remove errors the agent could exploit.
+
+\section{Experiments}
+\paragraph{Tasks and robot.} Four tabletop tasks use 4\,cm cubes: place a cube on a marked square
+(\emph{Place}), put it in an open bin (\emph{Bin}), stack it on a second cube (\emph{Stack}), and
+place the cube whose colour the instruction names, among three, on the square (\emph{Named}).
+Object positions are randomised every episode. The robot is a 6-DoF arm with a parallel gripper,
+observed by a fixed stereo camera, which also provides the goal image, and a wrist camera, and
+controlled at $f=30$\,Hz. Both are also modelled in the Genesis physics
+simulator~\citep{genesis2024}, whose success check we use only for evaluation.
+
+\paragraph{Agents and training.} All agents share one tool, prompt and task set. \emph{Base} is
+Qwen4-35B-A3B~\citep{qwen2026qwen4}, an open-weight 35B-parameter mixture-of-experts VLM, served
+4-bit quantized. \emph{Frontier} is the strongest proprietary VLM available to us, accessed through
+its API. \emph{\ours} is Base after $R=10$ rounds of Algorithm~\ref{alg:loop} with $M=200$ episodes
+per round, over three seeds. The LoRA has rank 16 on the attention projections and is trained on
+the quantized weights~\citep{dettmers2023qlora}, backpropagating through whole episodes, with
+$\epsilon=0.2$, learning rate $10^{-5}$ and $\beta=\lambda=0$. The value function is pretrained on
+200 unlabelled demonstrations, scripted in simulation and teleoperated on the real robot. On the
+real robot the loop is run from the base model, with no simulation, for five rounds of 40 episodes;
+each practice goal is a frame from an earlier recording that is reachable from the current scene,
+so no manual resets are needed.
+
+\paragraph{Metrics.} Success is judged by the ground-truth check on 50 episodes per task in
+simulation, and on the real robot by an operator, from video and blind to the agent, over 10 trials
+per task; it is never used for training. We also report robot time, code calls and generated
+tokens.
+
+\begin{figure}[t]
+\centering
+\input{figures/learning.tex}\\[2pt]
+\input{figures/value.tex}
+\caption{Results in simulation (placeholder data). Top: success against training round for \ours{}
+and the untrained references (left) and for four weights $\beta$ of the KL penalty (right). Bottom:
+predicted against true time-to-goal on held-out episodes, dashed line perfect (left), and
+false-reach rate with the value function frozen or retrained every round (right). Bands:
+$\pm1$ s.d., three seeds.}
+\label{fig:results}
+\end{figure}
+
+\paragraph{Q1: Does value-only RL improve the agent?} Table~\ref{tab:main} and
+Fig.~\ref{fig:results} (top left) compare the three agents. The hypothesis is supported if \ours{}
+exceeds Base in success, in both settings, by more than the variation across seeds and trials, and
+if its robot time falls, since time is what Eq.~\ref{eq:adv} optimises. The distance left to
+Frontier is the gap that remains.
+
+\paragraph{Q2: Does the learned value track true progress?} We first evaluate $V$ on held-out
+simulated episodes, where the time that actually remained and the true outcome are known.
+Fig.~\ref{fig:results} (bottom left) plots predicted against true time-to-goal on successful
+episodes. We also report their Spearman correlation $\rho$ and the area under the ROC curve
+(AUROC) of $-T(s'_N,g)$ for separating successes from failures; RL starts only if $\rho\ge0.8$ and
+AUROC\,$\ge0.9$.
+
+\begin{table}[b]
+\centering\footnotesize
+\caption{Ablations (placeholder data): final-round success (\%) in simulation, in parentheses;
+default first; one seed each.}
+\label{tab:ablations}
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright}p{4.9cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Component & Why it is varied & Variants (success, \%) \\
+\midrule
+KL weight $\beta$ & may cap improvement over the base &
+  0 (50); 0.01 (45); 0.1 (35); 1 (25) \\
+Reward source & the cost of removing labels &
+  learned value (50); plus true success at episode end, an upper bound (60); true success only,
+  $\pm1$ per episode (40) \\
+Advantage estimator & several calls may prepare one grasp &
+  one-step (50); 3-step (50); generalised advantage estimation~\citep{schulman2016gae} (60) \\
+Update rule & are clipped likelihood ratios needed? &
+  PPO, per-token ratio (50); per-sequence ratio~\citep{zheng2025gspo} (50); advantage-weighted
+  regression~\citep{peng2019awr} (40); behaviour cloning on high-advantage calls (30) \\
+Compute weight $\lambda$ & may suppress reasoning &
+  0 (50); small cost per token (50); generation time with $\lambda=1$ (40) \\
+Value training data & which experience the value needs &
+  demonstrations and agent episodes (50); agent episodes only (30); demonstrations only,
+  frozen (40) \\
+Adapted weights & attention-only adapters can underfit~\citep{schulman2025lora} &
+  attention projections (50); attention and feed-forward layers (50) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Q3: Does the agent exploit the value?} We measure the \emph{false-reach rate}: the share
+of episodes whose final state $V$ scores as reaching the goal ($T(s'_N,g)<1$\,s) but which fail the
+ground-truth check. Fig.~\ref{fig:results} (bottom right) tracks it for our loop and for a variant
+whose value function is frozen after pretraining. Exploitation would appear as a rate that grows
+with training; the alternating loop is justified if retraining keeps the rate flat where the frozen
+variant's rises.
+
+\paragraph{Q4: Which design choices matter?} Table~\ref{tab:ablations} varies one component at a
+time, and Fig.~\ref{fig:results} (top right) shows the KL sweep. If success falls steadily as
+$\beta$ grows, the penalty caps improvement over the base model and should stay off. The gap from
+the learned value to the variant that also receives true success is the price of removing labels.
+
+\section{Limitations and Conclusion}
+The method requires tasks that a goal image can specify. The value function sees only the robot's
+state, so a turn that gathers information without moving the robot earns no credit under the
+one-step advantage. A learned value can be exploited, which our protocol measures but does not
+rule out. The planned evaluation covers one robot and four tasks.
+
+We proposed fine-tuning code-writing VLM robot agents by RL with a hindsight-relabeled
+goal-conditioned value function as the only learning signal, removing the success detectors, human
+labels and identical resets that existing methods need. The planned experiments will show whether
+such a value is accurate enough.
+
+{\small
+\bibliographystyle{abbrvnat}
+\bibliography{refs}
+}
+
+\end{document}

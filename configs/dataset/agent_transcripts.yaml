@@ -1,0 +1,15 @@
+# Recorded agent episodes as chats (datasets/agent_transcripts.py): one sample per episode,
+# from every dataset listed in `roots` (rounds, demos).
+backend: agent_transcripts
+roots: []                      # recorded agent datasets (agent.record_root of each harness run)
+repo_id: local/agent_sessions
+cameras: null                  # first-frame cameras; null = every camera in the dataset
+images: true                   # false drops every image (text-only training)
+first_frames: true             # the first user message carries each camera's frame 0
+show_max_side: 672             # images downscaled to this longest side, as the harness does
+max_tokens: null               # null: no limit; episodes always train whole
+over_budget: error             # an episode over max_tokens: error (stop, naming it) | cut (at the last turn boundary that fits) | skip
+min_turns: 1
+require_outcome: false         # only episodes with a logged outcome
+validation_split: 0.0
+split_seed: 0

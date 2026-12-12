@@ -1,0 +1,214 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{erykstyle}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\title{Fine-Tuning Qwen4-35B-A3B as a Robot Agent:\\Implementation and Timings}
+\author{}
+\date{\vspace{-2.5em}December 11, 2026}
+
+\begin{document}
+\maketitle
+\vspace{-3em}
+
+\section{What was built}
+A Hydra task, \texttt{agent\_finetune}, that trains a LoRA on the code-writing agent from its own
+recorded episodes, camera frames included, and always backpropagates through the whole episode.
+
+\begin{figure}[H]
+\centering
+\input{figures/pipeline.tex}
+\caption{The fine-tune loop. Each recorded episode is one training sample.}
+\end{figure}
+
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Encode} (\texttt{datasets/agent\_transcripts.py}): rebuilds each LeRobot episode as a
+  chat with its frames and marks the tokens the agent generated.
+\item \textbf{Score} (\texttt{algorithms/vlm\_agent.py}): per-token log-probs of those tokens. The
+  backend is Unsloth on the Q4 GGUF for Qwen4, or plain PEFT for small models.
+\item \textbf{Update} (\texttt{algorithms/vlm\_objectives.py}): PPO by default; GSPO, REINFORCE,
+  AWR, filtered SFT and SFT are config choices, as are the advantage estimator and its source.
+\item \textbf{Adapter}: saved as PEFT and exported as a GGUF LoRA for the llama.cpp agent server.
+\end{itemize}
+
+The LoRA follows Unsloth's recipe: rank 16 on the attention and Gated DeltaNet projections,
+14.3M trainable parameters. Experts, vision tower and n-gram table are frozen.
+
+\section{Fitting a 35B model on eryk-pc}
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{p{3.2cm}p{11.6cm}}
+\toprule
+Device & Holds \\
+\midrule
+V100 (16\,GB) & runs all 40 decoder layers, 4 of them resident; gradient checkpoints while they fit \\
+Host RAM (32\,GB) & gradient checkpoints first, then as many pinned layers as still fit; pinned
+  layers stream to the V100 once per forward and once per backward pass \\
+NVMe & layers that no longer fit in RAM, read in place from the model file; the 11.5\,GB n-gram
+  table, memory-mapped \\
+RTX 2060 (6\,GB) & vision tower (fp32) and output head \\
+\bottomrule
+\end{tabular}
+\caption{Placement on eryk-pc. It is planned once per run from the longest episode: 34 layers
+pinned in RAM at 8k tokens, 18 at 16k, 9 at 24k. On one 80\,GB card everything sits on the GPU.}
+\end{table}
+
+\pagebreak[3]
+What did not work out of the box, and the fix:\nopagebreak
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Vision.} Unsloth loads the GGUF text-only. A separate module builds the vision tower
+  from llama.cpp's \texttt{mmproj} file and feeds image embeddings into the model.
+\item \textbf{V100 (sm\_70).} Triton kernels failed at launch; they now compile at a lower
+  optimization level on that card only. Precision is fp16 there and bf16 on newer cards.
+\item \textbf{Memory at load.} Planning allocated the 20B-parameter n-gram table in RAM; it now
+  plans on the meta device. A custom output head computes log-probs from the packed weights
+  without a tokens $\times$ vocabulary matrix.
+\item \textbf{Long episodes.} Three things bounded length, each removed without truncating the
+  gradient: (1) the ten sparse-attention layers built a tokens $\times$ tokens mask, now
+  replaced by query-chunked attention; (2) checkpoints (0.6\,MB per token) sat in pinned RAM
+  next to 20\,GB of layer weights, and now take RAM first while the weights that no longer fit
+  are read from disk; (3) the Gated DeltaNet kernels run through a segmented PyTorch path that
+  is 2.5$\times$ faster per call.
+\end{itemize}
+
+Six idempotent patches to Unsloth carry these changes.
+\texttt{scripts/agent\_train/setup\_env.sh} builds the environment and applies them; it was run
+from scratch on eryk-pc and on a rented node.
+
+\section{Timings}
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{rrrrrr}
+\toprule
+ & \multicolumn{2}{c}{eryk-pc (V100, fp16)} & \multicolumn{3}{c}{A100 80\,GB (bf16)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-6}
+Tokens & Train (s) & Score (s) & Train (s) & Score (s) & VRAM (GB) \\
+\midrule
+1{,}024 & 4.36 & 1.72 & 0.73 & 0.24 & 23.8 \\
+4{,}096 & 8.80 & 2.20 & 1.33 & 0.45 & 24.9 \\
+8{,}192 & 16.0 & 3.66 & 2.41 & 0.85 & 26.5 \\
+16{,}384 & 30.7 & 11.6 & 5.37 & 1.82 & 29.6 \\
+24{,}576 & 49.9 & 18.8 & -- & -- & -- \\
+32{,}768 & out of memory & 21.4 & 14.2 & 4.52 & 36.7 \\
+65{,}536 & -- & -- & 37.1 & 8.27 & 70.1 \\
+\bottomrule
+\end{tabular}
+\caption{One episode per step, text only. Train is forward plus backward; Score is a
+no-gradient pass. Each eryk-pc row uses the placement planned for its length.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\input{figures/throughput.tex}
+\caption{Throughput against episode length.}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+Repo pipeline, episodes of about 4.5k tokens with images & eryk-pc & A100 \\
+\midrule
+SFT step, 2 episodes (s) & 20--28 & 2.5--3.0 \\
+PPO step, 2 episodes (s) & 23.8 & 2.9 \\
+Training throughput (tokens/s) & 375--433 & 3{,}300--3{,}500 \\
+Model load (s) & 75 & 27 \\
+First-step compile (s) & 65--140 & 170 \\
+\bottomrule
+\end{tabular}
+\caption{The full pipeline on seven recorded Genesis episodes. The A100 cost \$0.87 per hour.}
+\end{table}
+
+On eryk-pc, training time is now linear in length up to 24k tokens, at about 500 tokens/s
+(16k took 76\,s and 24k ran out of memory before the long-episode changes). Three costs remain:
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item A plan sized for 24k slows shorter episodes (8k: 24.9\,s against 16.0\,s), because layers
+  it moved to disk are read on every pass. The plan follows the longest episode in the run.
+\item Scoring is slower once layers sit on disk (16k: 11.6\,s against 6.0\,s with all layers in
+  RAM).
+\item Loading takes 12--18 minutes with layers on disk, against 1.5--3 minutes with all pinned.
+\end{itemize}
+Through the pipeline, the longest recorded episode (12{,}777 tokens, 19 frames) trains. A
+two-episode step costs twice a one-episode step, because each episode streams the layers again.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+Share of GPU time in a training step on the V100 & 4{,}096 tokens & 8{,}192 tokens \\
+\midrule
+Gated DeltaNet kernels (Triton) & 42\% & 45\% \\
+Layer streaming (memory copies) & 27\% & 17\% \\
+Standard fp16 matrix multiplies & 21\% & 26\% \\
+Everything else & 10\% & 12\% \\
+\bottomrule
+\end{tabular}
+\caption{Layers already copy at the PCIe limit (12\,GB/s). Pinning them saves 2--12\% of a
+training step and 10--24\% of a scoring pass.}
+\end{table}
+
+\section{Checks}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Vision:} greedy answers match llama.cpp on all 9 test images. The correct answer
+  costs 0.001--0.1 nats with the right image and 6.7--16.7 with a wrong one.
+\item \textbf{Tokens:} the chat template gives the same ids as the reference encoder.
+\item \textbf{Output head:} within 0.0014 nats of the dense computation.
+\item \textbf{PPO before the first update} (Qwen4): the ratio is 1 to within $8\times10^{-5}$
+  and the KL to the base model is $2\times10^{-8}$.
+\item \textbf{Adapter in llama.cpp:} the exported GGUF LoRA loads with every tensor matched. Its
+  per-token change in log-prob agrees with the trainer's (correlation 0.84, slope 0.97; 144
+  tokens, text only, llama.cpp on CPU).
+\item \textbf{Chunked attention:} output identical to the masked path; gradients within 0.1\%.
+\item \textbf{Tests:} 11 pass, 1 skipped in the fine-tune test file; the import-layer rule holds.
+\end{itemize}
+
+\section{Findings}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Log-probs have a noise floor of 0.065 nats per token.} After any update, however
+  small, PPO sees a mean $|\log r|$ of 0.065, 4--5\% of tokens outside the clip range and a KL
+  to the old policy of 0.03. The cause is expert routing: each token goes to its top 8 of 256
+  experts per layer, and for many tokens the 8th and 9th are tied. A $10^{-6}$ change to the
+  LoRA flips half of all selections, and forcing the original experts cuts the log-prob change
+  from 0.066 to 0.0025 nats. It is the same with or without images, with dense or sparse
+  attention, on the V100 and the A100. It is accepted as a property of the model. The routers
+  score in fp32, as llama.cpp's do, which makes the pre-update quantities exact but does not
+  lower the floor. The early stop on KL is off for this model, since its default sat at the floor.
+\item \textbf{The scratch NVMe writes at 0.2--0.3\,GB/s} and reads at 3\,GB/s. Checkpoints on
+  disk cost 23\,s per 8k-token step, so nothing is written during training; only read-only
+  layer weights come from disk.
+\item \textbf{Sparse attention on the V100 does not pay.} Unsloth's sparse kernel was ported to
+  sm\_70 and is correct, but takes 1.7\,s per layer at 8k tokens against 0.17\,s for chunked
+  dense attention; a gather-based version takes 1.8\,s. Each query attends to at most 2{,}048
+  keys, so dense attention wastes at most 16$\times$ at 32k, less than the gap in efficiency.
+\item \textbf{The RTX 2060 does not help with compute or storage.} As a second compute device it
+  breaks even at 1k tokens and runs out of memory at 8k; its PCIe link carries 2\,GB/s.
+\end{itemize}
+
+\section{Still open}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Serving an adapter on the V100.} llama.cpp's CUDA build crashed with the adapter
+  loaded, so the round trip ran on CPU. Base-model serving on the V100 works.
+\item \textbf{32k tokens on eryk-pc.} Training runs out of V100 memory in the expert layers. A
+  token-chunked version of those layers was written but not verified.
+\item \textbf{Gradients} differ by 7--12\% between two identical runs on the V100 (cosine
+  0.99), with identical log-probs. Not explained.
+\item \textbf{The PyTorch DeltaNet path} was verified per layer, not in the full model, where
+  the noise floor hides a difference of that size.
+\item \textbf{Load time} with layers on disk (12--18 minutes).
+\end{itemize}
+
+\end{document}
+\end{document}

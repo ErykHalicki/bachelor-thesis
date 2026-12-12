@@ -1,0 +1,15 @@
+\begin{tikzpicture}[eryk diagram]
+  \node[eryk entity] (agent) at (0, 0) {Agent};
+  \erykstore[at={(5.2, 0)}]{eps}{D1}{episodes}
+  \erykprocess[eryk process=2.3cm, at={(10.4, 0)}]{enc}{1.0}{Encode}
+  \erykprocess[eryk process=2.3cm, at={(10.4, -2.6)}]{score}{2.0}{Score}
+  \erykprocess[eryk process=2.3cm, at={(5.2, -2.6)}]{upd}{3.0}{Update}
+  \erykstore[at={(0, -2.6)}]{ad}{D2}{adapter}
+
+  \draw[eryk flow] (agent) -- node[eryk label] {transcripts} (eps);
+  \draw[eryk flow] (eps) -- node[eryk label] {chats} (enc);
+  \draw[eryk flow] (enc) -- node[eryk label] {tokens} (score);
+  \draw[eryk flow] (score) -- node[eryk label] {log-probs} (upd);
+  \draw[eryk flow] (upd) -- node[eryk label] {LoRA} (ad);
+  \draw[eryk flow] (ad) -- node[eryk label] {GGUF} (agent);
+\end{tikzpicture}

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1510" height="400" viewBox="0 0 1510 400">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z" fill="#111111"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/>
+<rect x="174" y="54" width="290" height="100" rx="8" fill="#111111"/>
+<rect x="170" y="50" width="290" height="100" rx="8" fill="#B5C2AC" stroke="#111111" stroke-width="1.2"/>
+<text xml:space="preserve" x="315.0" y="88.0" font-size="14.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="500">VLM Agent</text>
+<text xml:space="preserve" x="315.0" y="114.0" font-size="12" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">e.g. Qwen 4 35B</text>
+<rect x="704" y="54" width="240" height="100" rx="0" fill="#111111"/>
+<rect x="700" y="50" width="240" height="100" rx="0" fill="#6B855A" stroke="#111111" stroke-width="1.2"/>
+<text xml:space="preserve" x="820.0" y="100.0" font-size="15" text-anchor="middle" dominant-baseline="central" fill="white" font-family="Roboto Mono" font-weight="500">Robot</text>
+<rect x="1180" y="50" width="290" height="100" rx="0" fill="#EDCBD5" stroke="none" stroke-width="1.2"/>
+<polyline points="1470,50 1180,50 1180,150 1470,150" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round"/>
+<text xml:space="preserve" x="1325.0" y="100.0" font-size="13.0" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">Robot Data</text>
+<rect x="1184" y="254" width="290" height="100" rx="8" fill="#111111"/>
+<rect x="1180" y="250" width="290" height="100" rx="8" fill="#B5C2AC" stroke="#111111" stroke-width="1.2"/>
+<text xml:space="preserve" x="1325.0" y="300.0" font-size="14.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="500">Critic</text>
+<rect x="174" y="254" width="290" height="100" rx="8" fill="#111111"/>
+<rect x="170" y="250" width="290" height="100" rx="8" fill="#B5C2AC" stroke="#111111" stroke-width="1.2"/>
+<text xml:space="preserve" x="315.0" y="288.0" font-size="14.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="500">RL Update</text>
+<text xml:space="preserve" x="315.0" y="314.0" font-size="12" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">A = V(s,g) − V(s′,g)</text>
+<polyline points="20,100 170,100" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="60.3" y="91.5" width="49.4" height="17.0" fill="white"/>
+<text xml:space="preserve" x="85" y="100.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">goal g</text>
+<polyline points="460,72 700,72" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="562.2" y="63.5" width="35.6" height="17.0" fill="white"/>
+<text xml:space="preserve" x="580.0" y="72.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">code</text>
+<polyline points="700,122 464,122" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="510.4" y="98.6" width="139.1" height="46.9" fill="white"/>
+<text xml:space="preserve" x="580" y="107.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">camera frames</text>
+<text xml:space="preserve" x="580" y="122.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">depth maps</text>
+<text xml:space="preserve" x="580" y="136.9" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">joint configuration</text>
+<polyline points="940,100 1180,100" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1028.4" y="91.5" width="63.2" height="17.0" fill="white"/>
+<text xml:space="preserve" x="1060.0" y="100.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">episodes</text>
+<polyline points="1325,150 1325,250" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1283.0" y="184.1" width="83.9" height="31.9" fill="white"/>
+<text xml:space="preserve" x="1325.0" y="192.5" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">hindsight</text>
+<text xml:space="preserve" x="1325.0" y="207.5" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">relabelling</text>
+<polyline points="1180,300 464,300" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="797.3" y="291.5" width="49.4" height="17.0" fill="white"/>
+<text xml:space="preserve" x="822.0" y="300.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">V(s,g)</text>
+<polyline points="1220,150 1220,200 420,200 420,250" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="738.4" y="191.5" width="63.2" height="17.0" fill="white"/>
+<text xml:space="preserve" x="770" y="200.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">episodes</text>
+<polyline points="315,250 315,154" fill="none" stroke="#111111" stroke-width="1.2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="290.3" y="193.5" width="49.4" height="17.0" fill="white"/>
+<text xml:space="preserve" x="315.0" y="202.0" font-size="11.5" text-anchor="middle" dominant-baseline="central" fill="#111111" font-family="Roboto Mono" font-weight="400">update</text>
+</svg>

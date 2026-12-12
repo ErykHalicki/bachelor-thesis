@@ -1,0 +1,14 @@
+\begin{tikzpicture}
+\begin{groupplot}[eryk panels=2, width=0.38\linewidth, height=0.28\linewidth,
+                 xmode=log, log basis x=2, xtick={1,2,4,8,16,32,64},
+                 xticklabels={1,2,4,8,16,32,64}, xlabel={Episode length (k tokens)},
+                 ymin=0, scaled y ticks=false]
+\nextgroupplot[ylabel={Training tokens/s}, legend to name=tpleg, ymax=4000]
+  \erykcurve[eryk line=eryklavender, mark=square*]{data/a100_train.csv}{A100 80\,GB}
+  \erykcurve[eryk line=erykgreen]{data/pc_train.csv}{eryk-pc}
+\nextgroupplot[ylabel={Scoring tokens/s}, ymax=11000]
+  \erykcurve[eryk line=eryklavender, mark=square*]{data/a100_fwd.csv}{}
+  \erykcurve[eryk line=erykgreen]{data/pc_fwd.csv}{}
+\end{groupplot}
+\erykpanellegend{2}{tpleg}
+\end{tikzpicture}

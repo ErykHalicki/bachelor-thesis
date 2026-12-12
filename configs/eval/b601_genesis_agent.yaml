@@ -1,0 +1,11 @@
+# The Genesis B601 for the code-writing agent benchmark: the room scene with the ZED view and
+# the wrist camera, one of four pick-and-place tasks (robot.scene.task). Used by
+# run=agent_genesis_bench.
+defaults:
+  - b601
+  - /embodiment@robot: b601_genesis_wrist
+  - /sim_scene@robot.scene: room_agent
+  - _self_
+stream_cameras: false
+stream_metrics: false
+stream_latency: false

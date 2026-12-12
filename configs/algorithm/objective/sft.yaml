@@ -1,0 +1,4 @@
+# NLL on every generated token (A ignored): overfitting and smoke tests.
+name: sft
+epochs: 1
+target_kl: null

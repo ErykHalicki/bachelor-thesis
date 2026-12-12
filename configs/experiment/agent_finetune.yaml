@@ -1,0 +1,35 @@
+# The policy update (experiments/agent/finetune.py, task agent_finetune): the LoRA adapter
+# of algorithm=vlm_agent_* trained on dataset=agent_transcripts with the objective in
+# algorithm.objective and the advantages below.
+defaults:
+  - base
+  - _self_
+
+tasks: [agent_finetune]
+split: null                    # null: every episode; train | val with dataset.validation_split
+
+episodes_per_minibatch: 4      # episodes per optimizer step (one episode per micro-batch)
+max_steps: null                # stop after this many optimizer steps (null: run every epoch)
+lr_warmup_steps: 2
+grad_clip: 1.0
+loss_scale_init: 1024          # fp16 only: the GradScaler's starting scale
+optimizer:
+  name: adamw
+  lr: 1.0e-5
+  weight_decay: 0.0
+  betas: [0.9, 0.999]
+
+save_adapter: true
+export_gguf: true
+
+advantages:
+  source: critic               # critic | success | uniform | random
+  estimator: one_step          # one_step | n_step | gae
+  n: 3
+  lam: 0.9
+  time_cost: 1.0               # weight on k, the call's robot seconds
+  compute_cost: 0.0            # weight on the per-call compute cost (cost_kind)
+  cost_kind: tokens            # constant | tokens | think_s
+  terminal: true               # the last call pays V(s_final, g)
+  normalize: batch             # batch | none
+  clip: null                   # clip |A| after normalizing

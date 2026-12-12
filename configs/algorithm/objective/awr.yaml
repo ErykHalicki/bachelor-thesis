@@ -1,0 +1,6 @@
+# -min(exp(A / beta), max_weight) log pi; tolerates off-policy data.
+name: awr
+beta: 1.0
+max_weight: 20
+epochs: 1
+target_kl: null

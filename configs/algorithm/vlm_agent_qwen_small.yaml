@@ -1,0 +1,17 @@
+# A small Qwen vision-language model on the hf backend (transformers + PEFT): the fast
+# end-to-end check of the agent fine-tuning code. Qwen3.5-0.8B shares Qwen4's vocabulary,
+# chat format and vision tokens, and fits a 6 GB card in fp16 with room for an episode.
+defaults:
+  - vlm_agent_common
+  - _self_
+
+backend: hf
+model: Qwen/Qwen3.5-0.8B
+template:
+  # the shipped template drops <think> blocks before the last user message, which breaks
+  # prefix rendering of a multi-turn episode; this copy keeps every turn's
+  chat_template: assets/chat_templates/qwen3_5_keep_thinking.jinja
+  kwargs: {enable_thinking: true}    # the generation prompt opens <think>, as the history renders it
+lora:
+  r: 16
+  alpha: 32

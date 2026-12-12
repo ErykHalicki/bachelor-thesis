@@ -1,0 +1,140 @@
+#!/bin/bash
+# The base Qwen4-35B-A3B driving the agent harness on the Genesis pick-and-place benchmark
+# (run=agent_genesis_bench) on eryk-pc: llama-server on the V100 (layers that don't fit in
+# RAM), one Genesis harness per task on the RTX 2060, and one runner per task
+# (experiments/agent/runner.py), PAR tasks at a time (default 2: each Genesis takes ~3.3 GB of
+# the RAM that otherwise caches the model's CPU-side weights) on separate llama.cpp slots.
+#
+#   OUT=<dir> sbatch src/thesis/scripts/slurm/local/agent_eval.sbatch
+#   TASKS="place" SEEDS="1000" OUT=<dir> sbatch ...            # one episode, as a timing check
+#
+# Env knobs: TASKS (place bin stack color), PAR (tasks at once), SEEDS (1000..1009), BUDGET (context tokens per
+# episode), MAX_TURNS, THINK (reasoning tokens per reply), PY (a python with Genesis and
+# lerobot), LLAMA (llama-server), GGUF, MMPROJ. Each task records a LeRobot dataset under
+# $OUT/<task> (agent_episodes.jsonl holds the sim's task_success) and the runner's outcome
+# lines in $OUT/<task>/rollouts.jsonl; logs go to $OUT/logs.
+#SBATCH --partition=main
+#SBATCH --gres=gpu:v100:1,gpu:rtx2060:1
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=27500
+#SBATCH --time=12:00:00
+#SBATCH --job-name=agent-eval
+#SBATCH --output=agent-eval-%j.out
+
+set -uo pipefail
+export PYTHONUNBUFFERED=1 PYOPENGL_PLATFORM=egl
+REPO=${REPO:-$PWD}
+OUT=${OUT:?set OUT to the output directory}
+TASKS=${TASKS:-place bin stack color}
+SEEDS=${SEEDS:-1000 1001 1002 1003 1004 1005 1006 1007 1008 1009}
+BUDGET=${BUDGET:-32768}
+MAX_TURNS=${MAX_TURNS:-40}
+THINK=${THINK:-4096}
+PY=${PY:-$REPO/.venv/bin/python}
+LLAMA=${LLAMA:-$HOME/projects/DeformGuava/.cache/llama.cpp/build/bin/llama-server}
+SNAP=$HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad
+GGUF=${GGUF:-$SNAP/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
+MMPROJ=${MMPROJ:-$HOME/projects/DeformGuava/.cache/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-Q8_0.gguf}
+[ -f "$MMPROJ" ] || MMPROJ=$SNAP/mmproj-F16.gguf
+PORT=8093
+PAR=${PAR:-2}
+NP=$(( $(echo $TASKS | wc -w) < PAR ? $(echo $TASKS | wc -w) : PAR ))
+mkdir -p "$OUT/logs"
+export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
+
+# the job sees its two cards in PCI order; llama.cpp gets the V100, Genesis the 2060
+V100=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | awk -F', ' '/V100/{print $1}')
+RTX=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | awk -F', ' '!/V100/{print $1}')
+echo "job ${SLURM_JOB_ID:-} on $(hostname): V100=$V100 RTX=$RTX tasks=[$TASKS] seeds=[$SEEDS] budget=$BUDGET think=$THINK"
+
+PIDS=()
+stop_harnesses() {
+    # SIGTERM makes each harness save and finalize its dataset; give it two minutes
+    for p in "${PIDS[@]}"; do kill -TERM "$p" 2>/dev/null; done
+    for _ in $(seq 120); do
+        alive=0
+        for p in "${PIDS[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+        [ $alive = 0 ] && break
+        sleep 1
+    done
+    for p in "${PIDS[@]}"; do kill -KILL "$p" 2>/dev/null && echo "harness $p killed before finalizing"; done
+    PIDS=()
+}
+cleanup() {
+    stop_harnesses
+    [ -n "${LLAMA_PID:-}" ] && kill "$LLAMA_PID" 2>/dev/null
+}
+trap cleanup EXIT
+
+T0=$(date +%s)
+CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" --alias qwen4 --jinja \
+    -fa on -c $((NP * BUDGET)) -kvu -np "$NP" -ctk q8_0 -ctv q8_0 \
+    -rea on --reasoning-budget "$THINK" \
+    --reasoning-budget-message "Thinking budget reached. Now act: call execute_code." \
+    -cram 2048 -t 6 --host 127.0.0.1 --port $PORT > "$OUT/logs/llama-server.log" 2>&1 &
+LLAMA_PID=$!
+until curl -sf "http://127.0.0.1:$PORT/health" > /dev/null; do
+    kill -0 $LLAMA_PID 2>/dev/null || { echo "llama-server died"; tail -50 "$OUT/logs/llama-server.log"; exit 1; }
+    sleep 5
+done
+echo "llama-server healthy after $(( $(date +%s) - T0 )) s"
+
+free_port() {
+    "$PY" -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])"
+}
+
+run_group() {
+    local i=0 t
+    local ports=()
+    for t in "$@"; do
+        ports+=($(free_port))
+        CUDA_VISIBLE_DEVICES=$RTX "$PY" "$REPO/main.py" run=agent_genesis_bench eval.robot.scene.task=$t \
+            agent.port=${ports[$i]} agent.host=127.0.0.1 agent.record_root="$OUT/$t" \
+            hydra.run.dir="$OUT/logs/hydra_$t" > "$OUT/logs/harness_$t.log" 2>&1 &
+        PIDS+=($!)
+        i=$((i + 1))
+    done
+    i=0
+    for t in "$@"; do
+        # up means it answers `status` over the wire, not just that it logged its address
+        until "$PY" -c "from thesis.utils.wire import Session; print(Session('127.0.0.1:${ports[$i]}', 'agent', {'client': 'probe'}, timeout=30).call('status'))" \
+                > /dev/null 2>&1; do
+            if ! kill -0 "${PIDS[$i]}" 2>/dev/null || grep -qE "^Traceback|Error executing job" "$OUT/logs/harness_$t.log"; then
+                echo "harness $t failed"; tail -40 "$OUT/logs/harness_$t.log"; return 1
+            fi
+            sleep 5
+        done
+        echo "harness $t answers on port ${ports[$i]}"
+        i=$((i + 1))
+    done
+    echo "harnesses [$*] up after $(( $(date +%s) - T0 )) s"
+    local runners=()
+    i=0
+    for t in "$@"; do
+        "$PY" -m thesis.experiments.agent.runner --harness 127.0.0.1:${ports[$i]} \
+            --endpoint http://127.0.0.1:$PORT/v1 --model qwen4 --seeds $SEEDS \
+            --token-budget "$BUDGET" --max-turns "$MAX_TURNS" --out "$OUT/$t/rollouts.jsonl" \
+            > "$OUT/logs/runner_$t.log" 2>&1 &
+        runners+=($!)
+        i=$((i + 1))
+    done
+    while :; do
+        local alive=0 p
+        for p in "${runners[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+        [ $alive = 0 ] && break
+        sleep 60
+        echo "$(( ($(date +%s) - T0) / 60 )) min: $(cat "$OUT"/*/rollouts.jsonl 2>/dev/null | wc -l) episodes done;" \
+            "$(free -m | awk '/Mem/{print $3 " MB used, " $6 " MB cache"}');" \
+            "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader | tr '\n' ' ')"
+    done
+    stop_harnesses
+}
+
+set -- $TASKS
+while [ $# -gt 0 ]; do
+    group=("${@:1:$PAR}")
+    shift $(( $# < PAR ? $# : PAR ))
+    run_group "${group[@]}" || exit 1
+done
+grep -h "prompt eval time\|       eval time" "$OUT/logs/llama-server.log" | tail -4
+echo "all tasks finished after $(( $(date +%s) - T0 )) s"

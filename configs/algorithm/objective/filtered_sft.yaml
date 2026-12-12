@@ -1,0 +1,6 @@
+# NLL on the top fraction of calls by A (keep: top_frac) or those with A > 0 (keep: positive).
+name: filtered_sft
+keep: top_frac
+frac: 0.3
+epochs: 1
+target_kl: null

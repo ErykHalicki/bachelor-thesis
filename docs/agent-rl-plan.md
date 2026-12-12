@@ -7,8 +7,7 @@ Can RL improve a local VLM that controls a robot by writing code, on goal-image 
 We compare agents on the same tasks and harness:
 - the base local model,
 - a frontier model over an API,
-- the local model after SFT on frontier transcripts,
-- the local model after RL, with and without that SFT first.
+- the local model after RL.
 
 ## Contribution
 
@@ -50,11 +49,11 @@ One client at a time holds a lock on it. Transport is the repo's msgpack-over-TC
 
 | User | Client |
 |---|---|
-| Qwen / frontier API | The agent loop: the `algorithms/agent.py` policy plus a runner that calls the server, handles the nudge and the token budget, and loops over episodes |
+| Qwen / frontier API | The agent loop: `experiments/agent/runner.py` calls the model and the server, handles the nudge and the token budget, and loops over episodes |
 | Claude Code | An MCP server exposing `start_episode`, `execute_code` and `end_episode` as tools. MCP results carry images, so `show()` views reach Claude directly |
 | A person | A REPL: type code, see output; `show()` images open in a window or on the camera stream page |
 
-Claude Code sessions are recorded like any other client's, so they double as frontier transcripts for SFT. Only the code and results are captured, not Claude's reasoning.
+Claude Code sessions are recorded like any other client's. Only the code and results are captured, not Claude's reasoning.
 
 ## Agent
 
@@ -114,8 +113,13 @@ Claude Code sessions are recorded like any other client's, so they double as fro
   - agent rollouts are added as they come in.
 
   No reward labels.
-- **It's a GenericModel config** (`gc_*` with `samples: hindsight`, a QRL-style quasimetric or contrastive objective), not new code, unless the existing heads turn out to be insufficient.
-- **Prefer a shortest-path objective.** Recorded robot time still reflects how efficiently the collecting agent moved. A shortest-path (QRL-style) objective learns the fastest route seen rather than the average.
+- **The objective is TRL** (Transitive RL, Park et al., ICLR 2026, arXiv 2510.22512). It learns V(s, g) = γ^d(s, g) from a triangle inequality instead of TD or Monte Carlo:
+  - sample a trajectory and indices i ≤ k ≤ j, so the subgoal s_k always comes from the same trajectory;
+  - regress V(s_i, s_j) toward V̄(s_i, s_k)·V̄(s_k, s_j) with an expectile loss (BCE), using a target network, and γ^(j−i) as the base case when j − i ≤ 1;
+  - weight each pair by 1/(1 + log_γ V)^λ, so that short segments are learned first.
+
+  Robot seconds to the goal are log_γ V / fps. The expectile max over in-trajectory subgoals learns the fastest route the data shows rather than the average one. That matters because recorded robot time still reflects how efficiently the collecting agent moved. TRL's divide-and-conquer backup also suits long episodes at control rate. We use V(s, g), not TRL's Q(s, a, g), because the action is a block of code.
+- **It's a GenericModel config** (`gc_trl`, with `samples: hindsight`). The repo has no TRL yet: it needs the loss in `algorithms/rl_losses.py` and (i, k, j) triple sampling in `datasets/samples.py`.
 - **Check it before RL depends on it:**
   - in sim, it should correlate with the true time to go;
   - it should rank successful episodes above failed ones;
@@ -130,17 +134,22 @@ Claude Code sessions are recorded like any other client's, so they double as fro
 - **Credit across calls.** Start with this one-step advantage.
 - **The update:** policy gradient on the call's tokens, with a clipped ratio, a KL penalty to the starting model, and advantages normalized across the batch. V is the baseline, so there are no groups and no identical resets.
 - **The two halves alternate:** roll out, retrain V on the new data, update the policy.
-- **SFT data:** successful frontier transcripts, including Claude Code sessions recorded through the harness.
+- **Ablate the KL term.** The penalty ties the policy to the base model, so it could cap how far the agent improves over it. Run the loop with the KL coefficient at 0 and at a few larger values, and compare the improvement over the base model. The early stop on KL to the previous policy (`target_kl`) is a separate knob and gets its own sweep.
+- **Log-probs have a noise floor of about 0.06 nats per token.** The model sends each token to its top 8 of 256 experts at every layer, and many tokens sit near that cutoff, so any small difference between two passes changes some routes. After even a tiny update the PPO ratio reads about 0.07 in |log ratio|, and about 5% of tokens fall outside a 0.2 clip by chance. This is the model, not a bug, and we don't freeze routing. `target_kl` has to sit above this floor.
 
 ## Models and compute
 
 - **Base model:** Qwen4-35B-A3B, about 55B parameters total including its n-gram table.
-  - On eryk-pc it runs in llama.cpp as Q4_K_M (~33 GB), with a Q8_0 vision encoder and a q8_0 KV cache. Experts that don't fit on the V100 live in system RAM.
-  - This is the baseline setup. NF4 in transformers doesn't fit on eryk-pc.
-- **Training:** QLoRA on Sockeye, 4× V100 32 GB, with NF4 weights at about 33 GB.
-  - **No FlashAttention 2:** use PyTorch's memory-efficient attention (SDPA).
-  - **LoRA on every layer, MLP and experts included.** Attention-only LoRA underperforms ("LoRA Without Regret"). Use a learning rate about 10× the full fine-tuning one.
-- **Serving trained models:** keep the adapter unmerged with llama.cpp `--lora` on the quantized base. Merging and re-quantizing to Q4 can wipe out small RL updates.
+  - Serving and training use the same file: Unsloth's UD-Q4_K_XL GGUF (24.7 GB of weights, an 11.5 GB n-gram table and a 0.9 GB vision projector). A trained adapter then drops straight onto the served model.
+  - On eryk-pc llama.cpp serves it, with the layers that don't fit on the V100 in system RAM.
+- **Training:** LoRA through Unsloth on that GGUF. The measurements and the setup are in `agent-training-plan.md`.
+  - **eryk-pc:** the V100 runs every layer. Gradient checkpoints and the layers that don't fit share the V100, pinned RAM and the disk, planned from the longest episode. The RTX 2060 holds the vision tower and the output head. About 500 tokens/s, linear in length, on episodes up to 24k tokens.
+  - **One 80 GB card** (a rented A100): everything on the GPU, about 3,400 tokens/s, episodes up to 65k tokens.
+  - **A Slurm node with V100s** takes the eryk-pc placement. Not run yet.
+  - **Backprop always covers the whole episode.** Episodes are never truncated or chunked to save compute. Long episodes are a memory-placement problem.
+  - **The LoRA follows Unsloth's Qwen4 recipe:** rank 16 on the attention and Gated DeltaNet projections, 14.3M parameters. The experts, vision tower and n-gram table stay frozen. LoRA on the experts as well ("LoRA Without Regret" argues for MLP coverage) is an option, off by default: it adds 942M parameters and 9.4 GiB.
+  - **Precision:** fp16 on the V100, bf16 on newer cards. The expert routers score in fp32, as llama.cpp's do.
+- **Serving trained models:** keep the adapter unmerged with llama.cpp `--lora` on the quantized base. Merging and re-quantizing to Q4 can wipe out small RL updates. Unsloth's exporter writes the GGUF LoRA.
 - **Fallback:** Guava-style SFT + RL on a 4–9B model that fits on one V100.
 
 ## Evaluation
@@ -149,16 +158,36 @@ Claude Code sessions are recorded like any other client's, so they double as fro
 - **Success** comes from the privileged check in sim and from human labels on the real arm.
 - **Also reported:** wall-clock time to the goal, control steps to the goal, number of calls, tokens.
 
+**Base-model baseline in Genesis (2026-12-12).** Qwen4-35B-A3B through llama.cpp on eryk-pc, 4 tasks × 10 seeds, tabletop room scene, 32k context tokens and 40 turns per episode, 4,096 thinking tokens per reply. Success is the simulator's check.
+
+| Task | Success | Calls | Context tokens | Wall-clock (s) |
+|---|---|---|---|---|
+| place: red cube onto the green square | 7/10 | 21.5 | 24.3k | 448 |
+| stack: red cube onto the blue cube | 7/10 | 26 | 25.1k | 426 |
+| bin: red cube into the grey bin | 6/10 | 27 | 31.8k | 776 |
+| color: named cube onto the square, two distractors | 6/10 | 23 | 25.3k | 701 |
+
+- Calls, tokens and wall-clock are medians per episode. Bin and color ran two at a time, which is why their wall-clock is higher.
+- One place episode died on a harness bug (a 16 KB limit on one logged string). With the fix, the same seed succeeded, which would make place 8/10.
+- **The token budget is the binding limit.** 13 of 40 episodes ran out of it. 6 of those never grasped the cube, and 4 grasped it but ran out while placing it. One of the 13 still counts as a success: the cube was in the bin, but the model never called `done`.
+- **Claims of success are reliable:** 25 of 26 were correct. The wrong one (color) left the cube 4.2 cm from the centre against a 3 cm tolerance.
+- **What the budget goes on:** locating objects from the camera (the model back-projects pixels by hand and gets the camera axes wrong), and many small corrections to a grasp or a placement.
+- **For training:** episodes reach 11k–33k context tokens. eryk-pc trains up to 24k, so the longer ones need the 80 GB card or a smaller budget. The 40 episodes load through `datasets/agent_transcripts.py` (967 turns). Reasoning is stored as a leading `<think>` block in the content, which the chat template splits back out.
+- Rerun: `agent_eval.sbatch` with `TASKS`, `SEEDS`, `BUDGET`, `MAX_TURNS`, `THINK`. Results: `~/School/thesis/scratch/agent_eval/{full,full2,rerun}` on eryk-pc, one LeRobot dataset per task.
+
 ## Code layout
 
 | Piece | Where |
 |---|---|
-| Agent policy: prompt, history, model client, log-probs | `algorithms/agent.py` |
+| Agent as a trainable policy: chat template, token log-probs, LoRA, update rules | `algorithms/vlm_agent.py`, `vlm_objectives.py`, `vlm_backends/` |
+| Recorded episodes as chats | `datasets/agent_transcripts.py` |
 | Value model (and the goal-conditioned policy, if used) | `configs/algorithm/gc_*` (GenericModel) |
 | URDF kinematics chain | `utils/kinematics.py` |
 | Generic subprocess Python runner | `utils/sandbox.py` |
 | Harness server (`arm` API, control thread, recording) | `experiments/agent/server.py`, launched through `main.py` with a run config |
-| Agent runner (Qwen / frontier loop) and, later, the RL loop | `experiments/agent/` |
+| Policy update task and advantage estimators | `experiments/agent/finetune.py`, `advantages.py` |
+| Agent runner (Qwen / frontier loop) | `experiments/agent/runner.py`; `scripts/slurm/local/agent_eval.sbatch` starts llama-server, one harness per task and the runners |
+| The RL loop, not built yet | `experiments/agent/` |
 | MCP client for Claude Code; REPL for people | `scripts/agent_mcp.py`, `scripts/agent_repl.py` |
 | Robots, Genesis scenes, goal images | `envs` (plus an `effectors:` block in the embodiment configs) |
 
@@ -171,7 +200,8 @@ Claude Code sessions are recorded like any other client's, so they double as fro
    2. the MCP client, so Claude Code drives Genesis;
    3. the Qwen runner against the llama.cpp server;
    4. the server on zima for the real arm. The clients stay the same.
-2. **Benchmark Qwen4-35B (base model)** on simple pick-and-place tasks through the harness.
+2. **Benchmark Qwen4-35B (base model)** on simple pick-and-place tasks through the harness. Done in Genesis on 2026-12-12; see Evaluation.
+3. **Fine-tuning pipeline** (`agent-training-plan.md`): built and timed on eryk-pc and on a rented A100. The critic and the outer loop come next.
 
 ## Related work to cite
 
@@ -183,7 +213,7 @@ Each line gives what the work does and how this project differs.
   - VoLo and PAT: a VLM orchestrating VLAs.
 - **Critic-based RL on language agents:** MiRA (goal-conditioned critics for web agents), AgentPRM, DigiRL / Digi-Q, ArCHer. These critics are trained on returns from task rewards. DigiRL, Digi-Q and ArCHer are cited from memory and still need checking.
 - **Value or reward learning for real-robot VLAs:** DistAL, Learning from Hindsight, RL Token, ALOE.
-- **Goal-conditioned critics:** HER, Actionable Models, ViNG/RECON, contrastive RL, QRL, HILP, HIQL.
+- **Goal-conditioned critics:** HER, Actionable Models, ViNG/RECON, contrastive RL, QRL, HILP, HIQL, TRL (our V objective; it extracts a low-level policy offline, whereas we use V as the only reward for RL on a VLM agent).
 - **Quantized and low-rank fine-tuning:** QLoRA, LoRA Without Regret.
 
 ## Out of scope for now

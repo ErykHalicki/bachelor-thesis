@@ -1,0 +1,80 @@
+# The code-writing agent as a trainable VLM policy (algorithms/vlm_agent.py): a base model
+# with a LoRA adapter, trained by the agent_finetune task on recorded agent episodes.
+# A model file picks `backend`, `model` and its template; `placement` is the one block that
+# changes between machines (eryk-pc, a V100 node, one A100/H100, two 5090s).
+defaults:
+  - _self_
+  - objective: ppo
+
+name: vlm_agent
+backend: hf                    # hf (transformers + PEFT) | unsloth
+model: ???                     # HF repo id or local dir (unsloth: the repo with config/tokenizer)
+gguf_file: null                # unsloth: a GGUF weights file in `model` or an absolute path
+quantization: null             # hf: null | nf4 (bitsandbytes)
+precision: auto                # auto: bf16 on sm_80+, else fp16 | fp16 | bf16 | fp32
+trust_remote_code: false
+attn_implementation: sdpa
+auto_class: AutoModelForImageTextToText
+gradient_checkpointing: true
+adapter_init: null             # a saved PEFT adapter to start from (the round that collected the data)
+logprob_chunk: 1024            # generated tokens scored per output-head chunk
+
+placement:
+  max_memory: null             # {0: 14GiB, cpu: 24GiB}; null = everything on the GPU(s)
+  offload: auto                # unsloth: offload_layers (auto | N | 0)
+  plan_seq_length: null        # unsloth: the longest episode in tokens the placement is planned for (null: max_seq_length)
+  plan: null                   # unsloth: {} or offload_plan.plan overrides: derive the long-episode UNSLOTH_* env from plan_seq_length
+  offload_dir: null            # disk tier for offloaded layers (e.g. an NVMe scratch dir)
+  host_limit: null             # unsloth: cap on host RAM for offloaded layers (e.g. 20GiB), the rest on disk
+  device_map: null             # unsloth: passed to from_pretrained instead of pinning to compute_device
+  compute_device: 0            # unsloth: the GPU that trains when several are visible
+  head_device: null            # unsloth: where the output head runs (null: where Unsloth put it)
+  env: {}                      # environment set before CUDA starts (UNSLOTH_* knobs, CUDA_VISIBLE_DEVICES order)
+  vision_device: null          # the separate vision tower's device (algorithm.vision); null = the model's GPU
+
+router_fp32: false             # unsloth backend: MoE top-k routers score in fp32 (autocast off), as llama.cpp does
+vision: null                   # a separate frozen vision tower for a text-only model: {weights, file, dtype, cache}
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: attention+mlp       # attention | attention+mlp | all
+  experts: false               # LoRA on the MoE experts too (unsloth: lora.expert_parameters)
+  max_trainable: null          # fail at load when the adapter has more trainable parameters than this
+  vision: false                # LoRA on the vision tower
+  attention_modules: null      # null = vlm_backends.ATTENTION
+  mlp_modules: null            # null = vlm_backends.MLP
+
+template:
+  reasoning_key: reasoning_content   # the message field the chat template reads reasoning from
+  tool_arguments: dict               # dict | string: how the template wants call arguments
+  image_token: null                  # null = the processor's image token
+  kwargs: {}                         # extra apply_chat_template kwargs
+
+gguf_export:
+  llama_cpp: null              # llama.cpp checkout (convert_lora_to_gguf.py, gguf-py); null skips the GGUF export
+  base: null                   # hf backend: base model config (dir or repo, configs only); null = `model`
+  outtype: f16                 # hf backend converter outtype
+  outtype_unsloth: q8_0        # unsloth backend save_pretrained_gguf quantization_method
+  filename: adapter.gguf
+
+objective:
+  name: ???
+  lr: null                     # per-objective learning rate over experiment.optimizer.lr (ppo/gspo/reinforce: 1e-5)
+  clip_eps: 0.2
+  clip_eps_high: null
+  ratio_level: token
+  beta: 1.0
+  max_weight: 20
+  keep: top_frac
+  frac: 0.3
+  kl: {coef: 0.0, estimator: k3}
+  entropy_coef: 0.0
+  log_entropy: false
+  loss_agg: token_mean
+  epochs: 2
+  target_kl: 0.05
+  tis_clip: null
+  on_policy: true
+  rounds_window: 1

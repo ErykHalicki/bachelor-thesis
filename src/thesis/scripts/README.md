@@ -21,7 +21,17 @@ data/              LeRobot dataset maintenance and one-time conversions of exter
 oxe/               Open-X RLDS -> LeRobot v3.0: dryrun.py (sizes, bandwidth), audit.py (feature
                    specs), convert_rlds.py (one dataset), convert_rlds_all.py (a list, in parallel)
 sim/               fetch_polyhaven.py: CC0 HDRIs and models for the Genesis room scene
-slurm/local/       eryk-pc jobs: train.sbatch, Open-X download and re-encode, Push-T conversion;
+agent_train/       the Unsloth GGUF LoRA environment (`agent-train` extra): setup_env.sh builds the venv in one
+                   command (cu126 torch on pre-Ampere GPUs, pinned by constraints.txt, post-install fixes, then
+                   every patch); patches/ holds the idempotent library patches (01 meta-device model builds,
+                   02 Triton on sm_70, 03 offload layers stored on a second GPU, 04 pin every offloaded layer,
+                   05 torch/cuBLAS Gated DeltaNet on sm_70, 06 gradient-checkpoint stash on disk plus
+                   query-chunked QSA attention and a V100 / RAM / NVMe tiered stash); plan_offload.py prints the eryk-pc env (pinned vs disk-tier layers,
+                   stash tiers, GDN and QSA paths) for the longest episode of a run
+slurm/local/       eryk-pc jobs: train.sbatch, agent_finetune.sbatch (the agent's LoRA update in the
+                   .venv-agent-train environment), agent_eval.sbatch (the base Qwen4-35B through
+                   llama-server driving the Genesis pick-and-place benchmark, experiments/agent/runner.py),
+                   Open-X download and re-encode, Push-T conversion;
                    watch_job.sh logs a job's GPU, memory and log lines
 slurm/sockeye/     UBC ARC Sockeye jobs: train.sbatch, train_pair.sbatch (two runs on one V100)
 ```
@@ -57,6 +67,9 @@ The agent harness (docs/agent-rl-plan.md) is a server any client drives with Pyt
 python main.py run=agent_genesis                                 # the harness server, on Genesis
 python -m thesis.scripts.agent_repl --server localhost:8765      # type code at it
 claude mcp add robot-harness -- $PWD/.venv/bin/python -m thesis.scripts.agent_mcp --server localhost:8765
+python -m thesis.experiments.agent.runner --harness localhost:8765 --endpoint http://127.0.0.1:8093/v1 \
+    --seeds 1000 1001 --out rollouts.jsonl                       # a model on an OpenAI-compatible endpoint
+OUT=<dir> sbatch src/thesis/scripts/slurm/local/agent_eval.sbatch   # the Qwen4 benchmark on eryk-pc
 ```
 
 Full operating reference, including the recording workflow:

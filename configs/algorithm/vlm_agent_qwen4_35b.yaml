@@ -1,0 +1,61 @@
+# Qwen4-35B-A3B on the unsloth backend, from Unsloth's UD-Q4_K_XL GGUF (the same file
+# llama-server serves, so the GGUF LoRA drops straight onto it). The LoRA follows Unsloth's
+# Qwen4 recipe without its MLP targets: attention and gated-delta-net projections at r=16
+# (14.3M parameters); the routed and shared experts, the vision tower and the engram table stay frozen.
+defaults:
+  - vlm_agent_common
+  - _self_
+
+backend: unsloth
+model: unsloth/Qwen4-35B-A3B-GGUF
+gguf_file: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+gguf_packed: true
+processor: unsloth/Qwen4-35B-A3B     # its tokenizer-compat/: plain tokenizer + the jinja template llama-server renders
+processor_subfolder: tokenizer-compat   # with (also inside the GGUF); ids match Qwen's reference encoder
+trust_remote_code: false
+max_seq_length: 32768
+compile_dir: null                    # null: <run output dir>/unsloth_compiled_cache
+
+placement:                           # eryk-pc: the V100 first, then host RAM, then the NVMe
+  max_memory: null
+  offload: auto
+  plan_seq_length: null
+  plan: null
+  offload_dir: null                  # null: Unsloth's default disk tier
+  host_limit: null
+  device_map: null
+  compute_device: 0
+  head_device: null
+  env: {}
+  vision_device: null
+
+router_fp32: true                    # fp16 router logits tie at the top-8 boundary; llama.cpp routes in fp32
+vision:                              # the GGUF is text-only: the tower comes from llama.cpp's mmproj
+  weights: unsloth/Qwen4-35B-A3B-GGUF
+  file: mmproj-F16.gguf
+  dtype: float32
+  cache: true
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: attention
+  attention_modules: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj]
+  experts: false                     # true adds expert_parameters (target_parameters): +9.4 GiB, not on a 16 GB card
+  expert_parameters: [gate_up_proj, down_proj]
+  max_trainable: 5.0e7               # fail at load if the targets reach more (the recipe is 14.3M)
+  vision: false
+
+template:
+  reasoning_key: reasoning_content
+  tool_arguments: dict
+  kwargs: {preserve_thinking: true}
+
+gguf_export:
+  base: unsloth/Qwen4-35B-A3B
+objective:
+  # MoE routing flips under any weight change (NOTES_determinism.md). Floor measured with the fp32 router after one
+  # lr-1e-5 step (eryk-pc, 2026-12-12): |log ratio| 0.065, clip_frac 4-5%, approx_kl_old 0.03 (A100: up to 0.08);
+  # kl_ref at lora_B == 0 is 1.8e-8. A 0.05 early stop would fire on that floor, so it is off here.
+  target_kl: null

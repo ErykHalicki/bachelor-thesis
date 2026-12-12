@@ -263,6 +263,7 @@ class Controller:
                 self.queue.clear()
                 self.generation += 1
                 self.latest = dict(obs)
+                self.latest_frame = None
                 self.hold_target = self._measured(obs, self.hold_target)
                 self.cond.notify_all()
             return obs
@@ -278,19 +279,22 @@ class Controller:
                 self.recorder.clear_episode_buffer()
             with self.cond:
                 self.events = list(events)
+                self.latest_frame = None
             self.task, self.frames, self.recording = task, 0, True
 
     def end_recording(self, save, flush_timeout=5.0):
         """Stop appending frames; save the episode or drop it. Waits (briefly) for queued
-        transcript rows to land on a frame first (one extra held frame carries them). Returns (episode_index or None, frames)."""
+        transcript rows to land on a frame first (an extra held frame carries them), and
+        pads an episode to two frames. Returns (episode_index or None, frames)."""
         if self.recorder is None:
             return None, 0
         deadline = time.monotonic() + flush_timeout
         with self.cond:
-            if self.events and self.recording:
+            # at least two frames: lerobot cannot append a one-frame video to a chunk file
+            while self.recording and self.alive and (self.events or self.frames < 2) \
+                    and time.monotonic() < deadline:
                 self.force_record = True
                 self.cond.notify_all()
-            while self.events and self.alive and time.monotonic() < deadline:
                 self.cond.wait(0.1)
         with self.rec_lock:
             self.recording = False

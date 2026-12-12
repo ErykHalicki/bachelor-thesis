@@ -4,16 +4,21 @@ Every client (the agent runner, the Claude Code MCP server, the REPL) opens a se
 kind `agent` on the harness server (`thesis.utils.wire.Session(address, "agent", body)`)
 and calls these methods with `session.call(name, *args)`:
 
-    start_episode(task: str, goal_image: ndarray | None) -> OBSERVATION
+    start_episode(task: str | None, goal_image: ndarray | None, seed: int | None) -> OBSERVATION
         Resets the scene (a sim resets itself; a real arm homes and waits for the operator
         at the server's console) and starts recording. With no goal image given, a sim's
-        own goal render is used when the server is configured with `goal_camera`.
+        own goal render is used when the server is configured with `goal_camera`. A sim
+        draws its scene from `seed`; with `task` None it supplies the instruction itself.
     execute_code(code: str) -> RESULT
         Runs `code` in the episode's namespace (NAMESPACE_DOC). Raises when no episode is
-        active. A call that runs `done(...)` ends and saves the episode.
-    log_message(role: str, content: str) -> None
-        Adds a transcript row the server cannot see itself: the model's own text, a nudge.
-    end_episode(success: bool | None, summary: str | None) -> {"episode_index", "root", "frames"}
+        active. A call that runs `done(...)` ends and saves the episode. Output and
+        traceback are each cut to `agent.max_output_chars`.
+    log_message(role: str, content: str, reasoning: str | None) -> None
+        Adds a transcript row the server cannot see itself: the model's own text and its
+        reasoning (stored as a leading <think>...</think> block in the content), a nudge.
+        Either text may be a list of strings, joined: the wire caps one string at 16 KB.
+    end_episode(success: bool | None, summary: str | None) -> {"episode_index", "root", "frames",
+                                                               "task_success"?, "report"?}
         Saves the episode without `done` (an operator abort). A no-op with none active.
     stop() -> str
         Halts motion now: queued waypoints are dropped and the arm holds where it is.

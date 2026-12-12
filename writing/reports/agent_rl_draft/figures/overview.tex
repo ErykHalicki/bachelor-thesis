@@ -1,0 +1,17 @@
+\begin{tikzpicture}[eryk diagram]
+  \node[eryk entity=1.5cm] (task) at (0, 0) {Task};
+  \node[eryk component=2.3cm] (agent) at (4.3, 0) {VLM Agent};
+  \node[eryk entity=1.5cm] (robot) at (8.6, 0) {Robot};
+  \erykstore[at={(12.9, 0)}]{eps}{}{Episodes}
+  \node[eryk component=2.3cm] (update) at (4.3, -1.8) {Policy Update};
+  \node[eryk component=2.3cm] (value) at (9.6, -1.8) {Value Function};
+
+  \draw[eryk flow] (task) -- node[eryk label] {goal image} (agent);
+  \draw[eryk flow] ([yshift=7pt]agent.east) -- node[eryk label] {code} ([yshift=7pt]robot.west);
+  \draw[eryk flow] ([yshift=-7pt]robot.west) -- node[eryk label] {images} ([yshift=-7pt]agent.east);
+  \draw[eryk flow] (robot) -- node[eryk label] {recording} (eps);
+  \draw[eryk flow] ([xshift=-10pt]eps.south) |- node[eryk label, pos=0.75] {frames} (value.east);
+  \draw[eryk flow] (value) -- node[eryk label] {advantages} (update);
+  \draw[eryk flow] ([xshift=10pt]eps.south) -- ++(0, -2.65) -| node[eryk label, pos=0.25] {transcripts} (update.south);
+  \draw[eryk flow] (update) -- node[eryk label] {weights} (agent);
+\end{tikzpicture}

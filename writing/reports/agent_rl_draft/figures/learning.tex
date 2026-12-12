@@ -1,0 +1,15 @@
+\begin{tikzpicture}
+\begin{groupplot}[eryk panels=2, width=0.36\linewidth, height=0.11\linewidth, eryk percent,
+                  xlabel={Training round}, xtick={0,2,...,10}, ymin=0, ymax=80, ytick distance=20,
+                  legend style={font=\erykfont\scriptsize, /tikz/every even column/.append style={column sep=4pt}}]
+\nextgroupplot[ylabel={Success Rate}]
+  \erykcurve[eryk line=eryklavender, mark=square*]{data/learn_base.csv}{Base}
+  \erykcurve[eryk line=erykpink, mark=triangle*]{data/learn_frontier.csv}{Frontier}
+  \erykcurve[eryk line=erykgreen]{data/kl_0.csv}{Ours}
+\nextgroupplot[ylabel={Success Rate}]
+  \erykcurve[eryk line=eryklavender, mark=square*]{data/kl_1.csv}{$\beta$=1}
+  \erykcurve[eryk line=erykpink, mark=triangle*]{data/kl_0p1.csv}{$\beta$=0.1}
+  \erykcurve[eryk line=erykpink!50, mark=diamond*]{data/kl_0p01.csv}{$\beta$=0.01}
+  \erykcurve[eryk line=erykgreen]{data/kl_0.csv}{$\beta$=0}
+\end{groupplot}
+\end{tikzpicture}

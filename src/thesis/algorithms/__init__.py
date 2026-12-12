@@ -8,4 +8,7 @@ def build_algorithm(cfg):
     if cfg.name == "lerobot_policy":
         from .lerobot_policy import LeRobotPolicy
         return LeRobotPolicy(cfg)
+    if cfg.name == "vlm_agent":
+        from .vlm_agent import VLMAgent
+        return VLMAgent(cfg)
     raise ValueError(f"unknown algorithm '{cfg.name}'")

@@ -1,0 +1,5 @@
+# Clipped-ratio policy gradient; ratio_level: turn is the GSPO variant.
+name: ppo
+ratio_level: token
+epochs: 2
+lr: 1.0e-5                     # policy-gradient default, over experiment.optimizer.lr (the SFT rate); 2e-4 gave ratio max 22 after one PPO step
