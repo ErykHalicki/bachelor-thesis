@@ -12,6 +12,8 @@ serve.py / serve.sh            the remote server: policies (action chunks for on
                                (the agent harness's arm.depth()), built per client session
 agent_repl.py                  drive the agent harness server by typing Python (a person's client)
 agent_mcp.py                   the agent harness as MCP tools, for Claude Code (needs the `agent` extra)
+agent_video.py                 recorded agent episodes as videos: the cameras beside the model's streamed reasoning, code,
+                               results and the images it was shown
 fetch_stereo_weights.py        Fast-FoundationStereo checkpoints into weights/ (the agent harness's arm.depth())
 data/              LeRobot dataset maintenance and one-time conversions of external data into LeRobot v3
   reencode_dataset.py          re-encode a dataset's videos to short-GOP h264, optionally resized

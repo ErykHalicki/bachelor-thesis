@@ -298,6 +298,15 @@ class Stereo:
         (K1, D1), (K2, D2) = cam("LEFT"), cam("RIGHT")
         return cls(K1, D1, K2, D2, R, T, (int(width), int(height)), **kw)
 
+    @classmethod
+    def from_pinhole(cls, width, height, fov, baseline, **kw):
+        """An ideal pair, as a simulator renders it: no distortion, a centred principal point
+        and parallel axes. `fov` is the vertical field of view in degrees, `baseline` metres."""
+        f = (height / 2) / np.tan(np.radians(float(fov)) / 2)
+        K = np.array([[f, 0, (width - 1) / 2], [0, f, (height - 1) / 2], [0, 0, 1]])
+        return cls(K, np.zeros(5), K, np.zeros(5), np.eye(3), np.array([-float(baseline), 0.0, 0.0]),
+                   (int(width), int(height)), **kw)
+
     def rectify(self, left, right):
         """The pair remapped so epipolar lines are horizontal rows, RGB uint8."""
         import cv2

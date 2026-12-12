@@ -1,6 +1,7 @@
 # @package _global_
 # The agent harness on the Genesis pick-and-place benchmark (eval=b601_genesis_agent): the room
-# scene, the ZED view and the wrist camera, one task per server. The runner
+# scene, the ZED pair (the model sees the left eye; the right one is for depth) and the wrist
+# camera, one task per server. The runner
 # (experiments/agent/runner.py) asks for each episode by seed; the sim draws the scene and
 # the instruction from it, renders the goal and scores the episode (agent_episodes.jsonl:
 # task_success). Job file: src/thesis/scripts/slurm/local/agent_eval.sbatch.
@@ -15,6 +16,7 @@ agent:
   goal_camera: zed_left
   task_notes: |-
     The scene: a wooden table whose top is z = 0, with 4 cm cubes on it. Coordinates are the arm's base frame (metres).
-    Cameras: zed_left is fixed, a pinhole camera at xyz [0.8, -0.0315, 0.5] looking at [0.2, -0.0315, 0.15]
-    (world z up), 672x376 pixels, 54.2 deg vertical field of view, no distortion. wrist_cam rides on the gripper.
+    Cameras: zed_left is fixed and has stereo depth: arm.points('zed_left', frame='base') gives every pixel's
+    position in the base frame. wrist_cam rides on the gripper. Both are calibrated, so arm.project and
+    arm.pixel_to_plane convert between pixels and base-frame positions for you.
     The gripper's fingers open to about 10 cm.

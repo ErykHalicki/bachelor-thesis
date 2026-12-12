@@ -1,8 +1,10 @@
 # The agent benchmark's scene: the B601 on the wooden table in the furnished room (room_scene,
-# rasterized, with the HDRI panorama as its backdrop) and the left ZED view of cube_zed (whose
-# header explains the camera numbers). `task` picks the pick-and-place task
-# (envs/b601_genesis.py): place | bin | stack | color.
+# rasterized, with an HDRI panorama as its backdrop) and the ZED pair of cube_zed (whose
+# header explains the camera numbers; the pair feeds the harness's stereo depth). `task` picks
+# the pick-and-place task (envs/b601_genesis.py): place | bin | stack | color. Each episode
+# draws one of `hdris` as its backdrop.
 world: room
+hdris: [photo_studio_loft_hall, MR_INT-001, MR_INT-003, MR_INT-004, MR_INT-005, MR_INT-006]
 task: place
 cube_x: [0.22, 0.34]
 cube_y: [-0.10, 0.10]
@@ -10,4 +12,5 @@ place_y: [-0.15, 0.15]
 seed: null
 viewer: false
 views:
-  zed_left: {width: 672, height: 376, fov: 54.2, pos: [0.8, -0.0315, 0.5], lookat: [0.2, -0.0315, 0.15]}
+  zed_left:  {width: 672, height: 376, fov: 54.2, pos: [0.8, -0.0315, 0.5], lookat: [0.2, -0.0315, 0.15]}
+  zed_right: {width: 672, height: 376, fov: 54.2, pos: [0.8, 0.0315, 0.5], lookat: [0.2, 0.0315, 0.15]}

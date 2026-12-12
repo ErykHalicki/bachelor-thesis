@@ -67,10 +67,12 @@ class Arm:
     workspace); `opts` the `agent:` config; `cameras` the camera names the model may use.
     """
 
-    def __init__(self, controller, chain, effector, cameras, opts, stereo=None):
+    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, calibration=None):
         self.controller = controller
         # {left camera: (right camera, utils.stereo.Stereo)}, for arm.depth / arm.points
         self.stereo = dict(stereo or {})
+        # {camera: {K, pose, link}}: pose is camera-to-base, or camera-to-tool-link with `link`
+        self.calibration = dict(calibration or {})
         self.chain = chain
         self.keys = list(chain.keys)
         self.names = [k.removesuffix(".pos") for k in self.keys]
@@ -80,7 +82,7 @@ class Arm:
         self.gripper_open = float(gripper.get("open", 1.0))
         box = effector.get("workspace") or {}
         self.workspace = {axis: tuple(float(b) for b in box[axis]) for axis in "xyz" if axis in box}
-        self.limits = chain.limits()
+        self.limits_deg = chain.limits()
         self.camera_names = list(cameras)
         self.fps = controller.fps
         self.max_speed = float(opts.get("max_joint_speed_deg_s", 45.0))
@@ -94,7 +96,8 @@ class Arm:
 
     def handlers(self):
         """The sandbox's handler table."""
-        methods = ("joint_names", "cameras", "state", "camera", "depth_cameras", "depth", "points", "fk", "ik",
+        methods = ("joint_names", "cameras", "state", "limits", "velocity", "torque", "camera", "depth_cameras", "depth", "points",
+                   "calibrated_cameras", "camera_pose", "camera_matrix", "project", "pixel_to_plane", "fk", "ik",
                    "ik_line", "move_joints", "set_gripper", "wait")
         return {**{f"arm.{m}": getattr(self, m) for m in methods}, "show": self.show, "done": self.done}
 
@@ -148,6 +151,29 @@ class Arm:
             "tcp": self._pose(q),
         })
 
+    def limits(self):
+        """{"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m} (the box the
+        fingertip must stay in), "speed_deg_s": the joint speed of a move at speed=1}."""
+        return plain({"joints": {n: [round(float(a), 2), round(float(b), 2)] for n, (a, b) in zip(self.names, self.limits_deg)},
+                      "workspace": {axis: list(box) for axis, box in self.workspace.items()},
+                      "speed_deg_s": self.max_speed})
+
+    def _motor_values(self, suffix, what):
+        obs = self._observation()[0]
+        names = self.names + ([self.gripper_key.removesuffix(".pos")] if self.gripper_key else [])
+        values = {n: round(float(obs[f"{n}.{suffix}"]), 3) + 0.0 for n in names if f"{n}.{suffix}" in obs}
+        if not values:
+            raise ValueError(f"this robot does not report joint {what}")
+        return values
+
+    def velocity(self):
+        """{name: deg/s} for the joints and the gripper, as the motors report it."""
+        return self._motor_values("vel", "velocity")
+
+    def torque(self):
+        """{name: N.m} for the joints and the gripper, as the motors report it."""
+        return self._motor_values("torq", "torque")
+
     def camera(self, name):
         """Latest frame of camera `name`: numpy uint8 HxWx3, for your code to process."""
         self._check_camera(name)
@@ -171,10 +197,68 @@ class Arm:
         left edge, which the right camera does not see)."""
         return self._stereo(name)[0]
 
-    def points(self, name):
-        """3D point per pixel, float32 HxWx3 metres in the camera's own frame (x right,
-        y down, z forward), on the same grid as arm.camera(name); NaN where unknown."""
-        return self._stereo(name)[1]
+    def points(self, name, frame="camera"):
+        """3D point per pixel, float32 HxWx3 metres, on the same grid as arm.camera(name); NaN
+        where unknown. frame="camera" is the camera's own frame (x right, y down, z forward);
+        frame="base" is the arm's base frame, for a calibrated camera."""
+        if frame not in ("camera", "base"):
+            raise ValueError(f"frame must be 'camera' or 'base', got {frame!r}")
+        points = self._stereo(name)[1]
+        if frame == "camera":
+            return points
+        T = self._camera_T(name)
+        return (points @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
+
+    def calibrated_cameras(self):
+        """Cameras whose pose and intrinsics are known."""
+        return [n for n in self.camera_names if n in self.calibration]
+
+    def _calibrated(self, name):
+        self._check_camera(name)
+        if name not in self.calibration:
+            raise ValueError(f"camera {name!r} is not calibrated; calibrated cameras: {self.calibrated_cameras()}")
+        return self.calibration[name]
+
+    def _camera_T(self, name):
+        cal = self._calibrated(name)
+        pose = np.asarray(cal["pose"], dtype=float)
+        return self.chain.forward(self._joints()) @ pose if cal.get("link") else pose
+
+    def camera_pose(self, name):
+        """4x4 camera-to-base transform T, as nested lists: p_base = T[:3,:3] @ p_cam + T[:3,3].
+        Camera axes are x right, y down, z forward. A camera on the gripper moves with it:
+        this is its pose at the current joints."""
+        return plain(np.round(self._camera_T(name), 6))
+
+    def camera_matrix(self, name):
+        """3x3 pinhole intrinsics K, as nested lists: a camera-frame point (x, y, z) is at
+        pixel u = K[0][0] * x / z + K[0][2], v = K[1][1] * y / z + K[1][2]."""
+        return plain(np.round(np.asarray(self._calibrated(name)["K"], dtype=float), 4))
+
+    def project(self, name, xyz):
+        """Pixel [u, v] of a base-frame point in camera `name` (a list of points gives a list
+        of pixels). The pixel may lie outside the image; a point behind the camera raises."""
+        T, K = self._camera_T(name), np.asarray(self._calibrated(name)["K"], dtype=float)
+        try:
+            points = np.asarray(xyz, dtype=float)
+            single = points.ndim == 1
+            points = points.reshape(-1, 3)
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"xyz must be [x, y, z] or a list of them, got {xyz!r}") from err
+        cam = (points - T[:3, 3]) @ T[:3, :3]
+        if (cam[:, 2] <= 1e-6).any():
+            raise ValueError("a point is behind the camera")
+        uv = cam[:, :2] / cam[:, 2:3] * [K[0, 0], K[1, 1]] + [K[0, 2], K[1, 2]]
+        return plain(np.round(uv[0] if single else uv, 2))
+
+    def pixel_to_plane(self, name, u, v, z=0.0):
+        """Base-frame [x, y, z] where the ray through pixel (u, v) of camera `name` meets the
+        horizontal plane at height z (0 is the table top). Raises if the ray never does."""
+        T, K = self._camera_T(name), np.asarray(self._calibrated(name)["K"], dtype=float)
+        ray = T[:3, :3] @ np.array([(float(u) - K[0, 2]) / K[0, 0], (float(v) - K[1, 2]) / K[1, 1], 1.0])
+        if abs(ray[2]) < 1e-9 or (float(z) - T[2, 3]) / ray[2] <= 0:
+            raise ValueError(f"the ray through pixel ({u}, {v}) does not meet the plane z = {z}")
+        return plain(np.round(T[:3, 3] + (float(z) - T[2, 3]) / ray[2] * ray, 4))
 
     def _check_camera(self, name):
         if name not in self.camera_names:
@@ -223,7 +307,7 @@ class Arm:
         return plain(self._pose(q))
 
     def _at_limit(self, q):
-        lo, hi = self.limits.T
+        lo, hi = self.limits_deg.T
         return [n for n, v, a, b in zip(self.names, q, lo, hi) if v - a < 1.0 or b - v < 1.0]
 
     def _solve(self, pos, rot, seed):
@@ -291,7 +375,7 @@ class Arm:
         return np.array([target[k] for k in self.keys])
 
     def _check_limits(self, q, i):
-        lo, hi = self.limits.T
+        lo, hi = self.limits_deg.T
         bad = [f"{n}={v:.1f} (limits {a:.1f}..{b:.1f})" for n, v, a, b in zip(self.names, q, lo, hi)
                if v < a - 1e-6 or v > b + 1e-6]
         if bad:

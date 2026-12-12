@@ -40,17 +40,33 @@ The session's ACCEPTED body is {"robot": str, "cameras": [str], "fps": float,
 body may carry {"client": str, "jpeg_quality": int | None}; images cross as JPEG.
 """
 
+# the limits on one execute_code call, as the namespace doc states them (the harness's defaults)
+CALL_LIMITS = {"exec_timeout_s": 120.0, "max_output_chars": 4000, "show_per_call": 4}
+
 NAMESPACE_DOC = """\
 Python runs in a namespace that persists across calls within an episode. It holds:
 
 arm.joint_names()                 joint names, in the order joint vectors use
 arm.cameras()                     camera names
 arm.state()                       {"joints": {name: deg}, "gripper": 0..1 (1 open), "tcp": pose}
+arm.limits()                      {"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m}, the box
+                                  the fingertip must stay in, "speed_deg_s": the joint speed of a move at speed=1}
+arm.velocity()                    {name: deg/s} for the joints and the gripper, as the motors report it
+arm.torque()                      {name: N.m} for the joints and the gripper, as the motors report it;
+                                  the gripper's rises when it squeezes something
 arm.camera(name)                  latest frame of that camera, numpy uint8 HxWx3, for your code to process
 arm.depth_cameras()               cameras with stereo depth (may be empty)
 arm.depth(name)                   depth in metres, float32 HxW aligned with arm.camera(name); NaN = unknown
-arm.points(name)                  3D points, float32 HxWx3 metres in that camera's frame
-                                  (x right, y down, z forward), aligned with arm.camera(name); NaN = unknown
+arm.points(name, frame="camera")  3D points, float32 HxWx3 metres, aligned with arm.camera(name); NaN = unknown.
+                                  frame="camera": that camera's frame (x right, y down, z forward);
+                                  frame="base": the arm's base frame (a calibrated camera only)
+arm.calibrated_cameras()          cameras whose pose and intrinsics are known (may be empty)
+arm.camera_pose(name)             4x4 camera-to-base transform T: p_base = T[:3,:3] @ p_cam + T[:3,3]
+                                  (camera axes x right, y down, z forward); a gripper camera's is at the current joints
+arm.camera_matrix(name)           3x3 pinhole intrinsics K: u = K[0][0]*x/z + K[0][2], v = K[1][1]*y/z + K[1][2]
+arm.project(name, xyz)            pixel [u, v] of a base-frame point (or a list of points) in that camera
+arm.pixel_to_plane(name, u, v, z=0.0)
+                                  base-frame [x, y, z] where that pixel's ray meets the horizontal plane at height z
 arm.fk(q=None)                    fingertip pose for joint vector q (default: current joints)
 arm.ik(pose, seed=None)           {"q": [deg], "residual_m": float, "at_limit": [joint names]};
                                   raises if the pose is unreachable. Does not move the arm
@@ -74,7 +90,24 @@ Every motion is checked before anything moves: joint limits, joint speed, and a 
 box on the fingertip at every waypoint. A violation raises and the arm stays put.
 print() output and the value of a final bare expression come back to you; images only
 when you call show(). Between calls the arm holds still.
-"""
+
+The code is ordinary Python. Besides np, OpenCV (cv2) and SciPy are installed, and you may
+import them and the standard library.
+""" + (f"One call may run for up to {CALL_LIMITS['exec_timeout_s']:g} s; past that it is killed, the arm stops and the\n"
+         f"namespace is lost. Printed output past {CALL_LIMITS['max_output_chars']:,} characters is cut, and one call can\n"
+         f"show() at most {CALL_LIMITS['show_per_call']} views.\n")
+
+ROLE = """\
+You control a robot arm. The user gives you a task and, usually, a goal image: the scene as it
+should look when the task is done. Move the arm so that the real scene reaches that state.
+
+You act only by calling the execute_code tool with Python source. Each call runs your code on
+the robot and returns what it printed, any error, and the camera views it showed you. Keep
+calling it until the scene matches the goal, then end the episode from your code with
+done(True, summary), or with done(False, summary) if you cannot get there."""
+
+# the system message of a model driving the harness (the runner sends it, the recorder stores it)
+SYSTEM_PROMPT = ROLE + "\n\n" + NAMESPACE_DOC
 
 EXECUTE_CODE_SCHEMA = {
     "type": "function",

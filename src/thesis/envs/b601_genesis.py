@@ -29,6 +29,16 @@ go_home() is the episode reset. The real follower ramps home and the operator
 puts the scene back; here the arm is put at zero, the cube at a random spot in
 the workspace and the place target at another, all applied on the next
 observation so the sim is only ever touched from the control thread.
+
+In the room, `scene.hdris` lists backdrops and each reset deals one from a shuffled deck, so
+every backdrop comes up once before any repeats. A seed fixes its backdrop: consecutive seeds
+share a deck (seeds 6k..6k+5 for six backdrops), each taking its own card. The deck has a
+random stream of its own, so the object layouts a seed draws are the same with or without
+it. Only the backdrop changes; the rasterizer's lights stay as they are. Each backdrop is
+exposed to the same median brightness, since the panoramas' own exposures differ widely.
+
+camera_calibration() gives each camera's pinhole intrinsics and pose, which a real rig
+has once they are measured, so it is not privileged.
 """
 
 from dataclasses import dataclass, field
@@ -45,6 +55,10 @@ COLORS = {"red": (0.85, 0.2, 0.2), "blue": (0.2, 0.35, 0.85), "yellow": (0.95, 0
           "purple": (0.55, 0.25, 0.7), "white": (0.92, 0.92, 0.92)}
 TASKS = ("place", "bin", "stack", "color")
 JOINT_LIMITS = RebotB601FollowerConfig.__dataclass_fields__["joint_limits"].default_factory()
+# the gripper has let go of a cube once its fingers stand this much wider apart than the cube
+RELEASE_GAP = 0.015
+# where the backdrops not in use wait: outside the one in use and beyond every camera's far plane
+SKY_PARKED = (0.0, 0.0, -40.0)
 
 
 @dataclass
@@ -68,6 +82,9 @@ class SimSceneConfig:
     views: dict[str, SimCameraConfig] = field(default_factory=dict)
     # cube: the arm on a bare floor (cube_scene); room: on a table in a furnished room (room_scene)
     world: str = "cube"
+    # room: the backdrops, one drawn per episode (names as room_scene.find_hdri takes them);
+    # empty keeps the room's default
+    hdris: tuple[str, ...] = ()
     cube_x: tuple[float, float] = (0.22, 0.34)
     cube_y: tuple[float, float] = (-0.10, 0.10)
     # the place target is drawn from the same region, at least `place_clearance` from the cube
@@ -161,7 +178,7 @@ class B601Genesis(Robot):
         self.config = config
         self.cameras: dict[str, _View] = {}
         self.scene = None
-        self.rng = np.random.default_rng(config.scene.seed)
+        self.reseed()
 
     @property
     def privileged_features(self) -> dict:
@@ -196,7 +213,10 @@ class B601Genesis(Robot):
     def reseed(self, seed: int | None = None) -> None:
         """Start the scene draw over (from `seed`, default the config's), so a kept-connected
         sim scores the same scenes again."""
-        self.rng = np.random.default_rng(self.config.scene.seed if seed is None else seed)
+        seed = self.config.scene.seed if seed is None else seed
+        self.rng = np.random.default_rng(seed)
+        self.sky_rng = np.random.default_rng(None if seed is None else [int(seed), 1])
+        self.sky_deck, self.sky_seed = [], seed
 
     def connect(self, calibrate: bool = True) -> None:
         c = self.config
@@ -214,8 +234,10 @@ class B601Genesis(Robot):
             raise ValueError(f"unknown sim world {c.scene.world!r}: cube or room")
         if c.scene.task not in TASKS:
             raise ValueError(f"unknown scene.task {c.scene.task!r}: one of {TASKS}")
+        if c.scene.hdris and c.scene.world != "room":
+            raise ValueError("scene.hdris needs scene.world: room")
         self.scene, self.arm, self.cube, cams = build(viewer=c.scene.viewer, dt=dt, cameras=cameras, backend=c.scene.backend,
-                                                      extra=self._add_target)
+                                                      extra=self._add_target, **({"sky": False} if c.scene.hdris else {}))
         for name, v in c.views.items():
             cams[name].attach(self.arm.entity.get_link(v.link), _look_at(v.pos, v.lookat, v.up))
         self.cameras = {name: _View(cams[name], c.all_views[name].link) for name in c.all_views}
@@ -228,7 +250,13 @@ class B601Genesis(Robot):
         import genesis as gs
 
         sc = self.config.scene
-        self.target_marker, self.bin_walls, self.extra_cubes = None, [], {}
+        self.target_marker, self.bin_walls, self.extra_cubes, self.skies, self.sky = None, [], {}, {}, None
+        if sc.hdris:
+            from thesis.envs.room_scene import find_hdri, sky_dome
+
+            for name in sc.hdris:
+                dome, surface = sky_dome(find_hdri(name), None)
+                self.skies[name] = scene.add_entity(dome, surface=surface)
         if sc.task in ("place", "color"):
             self.target_marker = scene.add_entity(
                 gs.morphs.Box(size=(0.06, 0.06, 0.001), pos=(0.3, 0.15, 0.0005), fixed=True, collision=False),
@@ -308,6 +336,31 @@ class B601Genesis(Robot):
             self.cubes[name].set_qpos(np.array([x, y, z, np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]),
                                       zero_velocity=True)
 
+    def _deal_sky(self):
+        if not self.sky_deck:
+            names = list(self.skies)
+            seed, self.sky_seed = self.sky_seed, None
+            if seed is None:
+                self.sky_deck = [str(n) for n in self.sky_rng.permutation(names)]
+            else:
+                deck, card = divmod(int(seed), len(names))
+                order = [str(n) for n in np.random.default_rng([deck, 1]).permutation(names)]
+                self.sky_deck = order[card:] + order[:card]
+        self.sky = self.sky_deck.pop(0)
+        for name, dome in self.skies.items():
+            dome.set_pos(np.zeros(3) if name == self.sky else np.array(SKY_PARKED))
+
+    def camera_calibration(self) -> dict:
+        """{camera: {"K": 3x3 pinhole intrinsics, "pose": 4x4 camera pose, "link": the link the
+        pose is in, or None for the arm's base frame}}. Camera axes: x right, y down, z forward."""
+        out = {}
+        for name, v in self.config.all_views.items():
+            f = (v.height / 2) / np.tan(np.radians(v.fov) / 2)
+            K = np.array([[f, 0, (v.width - 1) / 2], [0, f, (v.height - 1) / 2], [0, 0, 1]])
+            out[name] = {"K": K, "pose": _look_at(v.pos, v.lookat, v.up) @ np.diag([1.0, -1.0, -1.0, 1.0]),
+                         "link": v.link}
+        return out
+
     def task_instruction(self) -> str:
         """The task in words, for the scene drawn at the last reset."""
         task = self.config.scene.task
@@ -329,6 +382,8 @@ class B601Genesis(Robot):
             self.target_marker.set_pos(np.array([*target, 0.0005]))
         if self.bin_walls:
             self._set_bin(target)
+        if self.skies:
+            self._deal_sky()
         self.goal = self.smoothed = np.array([HOME[f"{m}.pos"] for m in MOTORS])
         # the solved scene, rendered before the cubes go to their start: on the target, same yaw
         self._place_all(solved)
@@ -368,7 +423,8 @@ class B601Genesis(Robot):
         sc = self.config.scene
         cube = self.obj.get_pos().cpu().numpy()
         tcp = self.arm.tcp.get_pos().cpu().numpy()
-        released = tcp[2] > cube[2] + 0.03
+        fingers = self.arm.entity.get_dofs_position(self.arm.dofs).cpu().numpy()[6:8]
+        released = bool(tcp[2] > cube[2] + 0.03 or fingers[0] - fingers[1] > CUBE + RELEASE_GAP)
         offset = cube[:2] - self._target_xy()
         if sc.task == "bin":
             inside = bool(np.all(np.abs(offset) < sc.bin_inner / 2 - 0.01) and cube[2] < sc.bin_height)
@@ -403,7 +459,7 @@ class B601Genesis(Robot):
         highest lift off the floor, and its closest and final distance to the target (m)."""
         cube = self.obj.get_pos().cpu().numpy()
         out = {k: round(v, 4) for k, v in self._report.items()}
-        return out | {"task": self.config.scene.task, "object": self.goal_name,
+        return out | ({"hdri": self.sky} if self.sky else {}) | {"task": self.config.scene.task, "object": self.goal_name,
                       "final_cube_to_target_m": round(float(np.linalg.norm(cube[:2] - self._target_xy())), 4),
                       "final_cube_z_m": round(float(cube[2]), 4)}
 

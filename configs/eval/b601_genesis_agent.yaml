@@ -1,11 +1,24 @@
-# The Genesis B601 for the code-writing agent benchmark: the room scene with the ZED view and
+# The Genesis B601 for the code-writing agent benchmark: the room scene with the ZED pair and
 # the wrist camera, one of four pick-and-place tasks (robot.scene.task). Used by
-# run=agent_genesis_bench.
+# run=agent_genesis_bench. The pair gives arm.depth()/arm.points() through the same matcher
+# as the real rig's (embodiment/b601_zed_only.yaml), with the ideal calibration of a rendered
+# pair: the views' field of view and the 63 mm between them.
 defaults:
   - b601
   - /embodiment@robot: b601_genesis_wrist
   - /sim_scene@robot.scene: room_agent
   - _self_
+robot:
+  stereo:
+    zed_left:
+      right: zed_right
+      pinhole: {fov: 54.2, baseline: 0.063}
+      matcher: foundation_stereo
+      checkpoint: weights/fast_foundationstereo/23-36-37/model_best_bp2_serialize.pth
+      device: auto
+      valid_iters: 8
+      max_disp: 192
+      scale: 1.0
 stream_cameras: false
 stream_metrics: false
 stream_latency: false

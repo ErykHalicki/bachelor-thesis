@@ -10,7 +10,8 @@
 #
 # Env knobs: TASKS (place bin stack color), PAR (tasks at once), SEEDS (1000..1009), BUDGET (context tokens per
 # episode), MAX_TURNS, THINK (reasoning tokens per reply), PY (a python with Genesis and
-# lerobot), LLAMA (llama-server), GGUF, MMPROJ. Each task records a LeRobot dataset under
+# lerobot), LLAMA (llama-server), GGUF, MMPROJ, LORA (a GGUF adapter from the fine-tune's export, applied at scale 1;
+# unset serves the base model). Each task records a LeRobot dataset under
 # $OUT/<task> (agent_episodes.jsonl holds the sim's task_success) and the runner's outcome
 # lines in $OUT/<task>/rollouts.jsonl; logs go to $OUT/logs.
 #SBATCH --partition=main
@@ -67,7 +68,7 @@ cleanup() {
 trap cleanup EXIT
 
 T0=$(date +%s)
-CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" --alias qwen4 --jinja \
+CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --alias qwen4 --jinja \
     -fa on -c $((NP * BUDGET)) -kvu -np "$NP" -ctk q8_0 -ctv q8_0 \
     -rea on --reasoning-budget "$THINK" \
     --reasoning-budget-message "Thinking budget reached. Now act: call execute_code." \
@@ -78,6 +79,7 @@ until curl -sf "http://127.0.0.1:$PORT/health" > /dev/null; do
     sleep 5
 done
 echo "llama-server healthy after $(( $(date +%s) - T0 )) s"
+[ -n "${LORA:-}" ] && echo "adapters: $(curl -s "http://127.0.0.1:$PORT/lora-adapters")"
 
 free_port() {
     "$PY" -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])"

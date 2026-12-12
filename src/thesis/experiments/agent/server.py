@@ -20,7 +20,7 @@ The pieces:
 Episodes are recorded as a LeRobotDataset at `agent.record_root`, in robot time: only the
 ticks that execute a motion become frames, so the model's thinking never does (a sim is
 frozen meanwhile; a real arm holds). The transcript rides in the `language_events` column,
-each row on the next recorded frame after it fired: the system prompt (NAMESPACE_DOC) and
+each row on the next recorded frame after it fired: the system prompt (SYSTEM_PROMPT) and
 the task first, then each call and its result; rows after the last motion land on one
 final held frame. Robot time is implicit: frames / fps, and a call's share is the frame gap
 between its assistant and tool rows. What the frames cannot show, wall-clock time, is logged
@@ -46,7 +46,7 @@ from thesis.envs.robots import make_robot, provides, sensor_features
 from thesis.utils import wire
 from thesis.utils.kinematics import REPO_ROOT
 
-from .api import EXECUTE_CODE_SCHEMA, NAMESPACE_DOC
+from .api import CALL_LIMITS, EXECUTE_CODE_SCHEMA, NAMESPACE_DOC, SYSTEM_PROMPT
 from .arm import Arm, downscale
 from .controller import EVENTS_FEATURE, Controller
 
@@ -58,19 +58,17 @@ DEFAULTS = {
     "record": True,
     "record_root": None,
     "repo_id": "local/agent_sessions",
-    "exec_timeout_s": 120.0,
     "max_joint_speed_deg_s": 45.0,
     "min_move_s": 0.3,
     "settle_s": 0.2,
     "gripper_s": 1.2,
     "max_wait_s": 30.0,
     "show_max_side": 672,
-    "show_per_call": 4,
     "goal_camera": "zed_left",
     "operator_reset": None,
     "save_aborted": True,
     "task_notes": None,
-    "max_output_chars": 4000,
+    **CALL_LIMITS,
 }
 
 EPISODE_LOG = "agent_episodes.jsonl"
@@ -177,8 +175,10 @@ class Harness:
 
         self.controller = Controller(robot, self.fps, obs_features, action_names, self.recorder,
                                      sim=self.self_resetting)
+        shapes = {k.removeprefix("observation.images."): v["shape"] for k, v in obs_features.items()
+                  if k.startswith("observation.images.")}
         self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts,
-                       stereo=self._stereo(robot_raw))
+                       stereo=self._stereo(robot_raw, shapes), calibration=self._calibration(effector))
         self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np",
                                timeout_s=float(opts.get("exec_timeout_s", 120.0)))
         self.lock = threading.RLock()
@@ -191,9 +191,21 @@ class Harness:
         self.calls = 0
         self.seed = None
 
-    def _stereo(self, robot_raw):
-        """The robot config's `stereo:` block ({left camera: {right, calibration, matcher
-        options}}) as {left: (right, Stereo)}, for arm.depth(). Depth is computed on request
+    def _calibration(self, effector):
+        """{camera: {K, pose, link}} for the cameras whose intrinsics and pose the robot knows
+        (robot.camera_calibration(): a sim does, a real rig once they are measured), fixed in
+        the base frame or mounted on the effector's tool link. For arm.camera_pose() and the
+        functions built on it."""
+        get = getattr(self.robot, "camera_calibration", None)
+        if get is None:
+            return {}
+        return {name: cal for name, cal in get().items()
+                if name in self.cameras and cal.get("link") in (None, effector.get("tool_link"))}
+
+    def _stereo(self, robot_raw, shapes):
+        """The robot config's `stereo:` block ({left camera: {right, calibration or pinhole,
+        matcher options}}) as {left: (right, Stereo)}, for arm.depth(). `calibration` is a ZED
+        .conf file; `pinhole: {fov, baseline}` is a simulated pair. Depth is computed on request
         in the model's code; it is never shown to the model or recorded. With `server:` the
         matcher runs on that machine's `scripts/serve.py`. It is loaded and run once here
         unless `warmup: false`, so the first arm.depth() is fast."""
@@ -203,17 +215,19 @@ class Harness:
             p = Path(p)
             return p if p.is_absolute() else REPO_ROOT / p
 
-        cams = robot_raw.get("cameras") or {}
         out = {}
         for left, spec in (robot_raw.get("stereo") or {}).items():
             spec = dict(spec)
             right = spec.pop("right")
-            calibration = resolve(spec.pop("calibration"))
+            calibration, pinhole = spec.pop("calibration", None), spec.pop("pinhole", None)
             warmup = spec.pop("warmup", True)
-            if left not in self.cameras or right not in cams:
+            if left not in self.cameras or right not in shapes:
                 continue
-            width, height = int(cams[left]["width"]), int(cams[left]["height"])
-            stereo = Stereo.from_zed_conf(calibration, width, height, **spec)
+            height, width = (int(n) for n in shapes[left][:2])
+            if pinhole:
+                stereo = Stereo.from_pinhole(width, height, **pinhole, **spec)
+            else:
+                stereo = Stereo.from_zed_conf(resolve(calibration), width, height, **spec)
             if warmup:
                 stereo.warmup()
             out[left] = (right, stereo)
@@ -348,7 +362,7 @@ class Harness:
             self.goal_path = self._save_goal(goal)
             self.task, self.calls = task, 0
             user = task + (f"\ngoal image: {self.goal_path}" if self.goal_path else "")
-            self.controller.begin_recording(task, [_row("system", NAMESPACE_DOC), _row("user", user)])
+            self.controller.begin_recording(task, [_row("system", SYSTEM_PROMPT), _row("user", user)])
             self.arm.begin_episode()
             self.started_at = self.last_return = time.monotonic()
             self.active = True

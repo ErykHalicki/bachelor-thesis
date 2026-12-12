@@ -35,7 +35,7 @@ import urllib.request
 
 import numpy as np
 
-from .api import EXECUTE_CODE_SCHEMA, NAMESPACE_DOC
+from .api import EXECUTE_CODE_SCHEMA, SYSTEM_PROMPT
 
 NUDGE = "The task isn't marked complete. Call `done()` when finished, otherwise continue."
 RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -112,7 +112,7 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
     """One episode. `harness.call(method, *args)` is an `agent` session (or a fake), `chat(messages,
     max_tokens)` an OpenAI chat completion. Returns the episode's record."""
     obs = harness.call("start_episode", task, None, seed)
-    messages = [{"role": "system", "content": NAMESPACE_DOC},
+    messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": [{"type": "text", "text": obs["text"]},
                                              *image_parts(obs.get("images"), jpeg_quality)]}]
     rec = {"seed": seed, "episode_index": obs.get("episode_index"), "task": obs["text"].splitlines()[0],

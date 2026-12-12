@@ -376,8 +376,7 @@ What the long-episode placement costs:
 **The log-prob noise floor.** After any update, however small, PPO on Qwen4 sees a mean |log ratio| of 0.065, 4–5% of tokens outside a 0.2 clip, and a KL to the old policy of 0.03 (up to 0.08 on the A100 with seven episodes per step). The cause is expert routing: a 1e-6 change to the LoRA flips about half of all (token, layer) top-8 selections, starting from near-ties at the first layer and cascading with depth. Forcing the original experts cuts the log-prob change from 0.066 to 0.0025 nats. It is the same with or without images, with dense or sparse attention, and with the router in fp16 or fp32. LoRA gradients also differ by 7–12% between two identical runs. Neither is being engineered around. `target_kl` is off for Qwen4 because its default of 0.05 sat at this floor.
 
 **Not verified yet:**
-- Serving an adapter on the V100. llama.cpp's CUDA build crashed with the adapter loaded, so the round trip ran on CPU.
-- The round trip on image turns.
+- The log-prob round trip on image turns. Serving an adapter on the V100 is verified: llama-server ran four benchmark episodes (images, tool calls, two slots) with an exported adapter and no CUDA error, and the text round trip on the V100 matches the CPU one (target-token delta correlation 0.86). The earlier CUDA crash did not reproduce.
 - Training at 32k tokens on eryk-pc. It runs out of V100 memory in the expert layers.
 - The PyTorch DeltaNet path in the full model. It was verified per layer; the noise floor hides a difference of that size in full-model log-probs.
 - The 2× 5090 and Slurm V100 placements.

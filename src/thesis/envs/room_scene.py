@@ -33,6 +33,8 @@ HDRI = ASSETS / "hdri/photo_studio_loft_hall_4k.hdr"
 # the rasterizer's sky dome sits inside its 20 m far plane; tone mapped panoramas are cached here
 SKY_RADIUS = 15.0
 SKY_CACHE = Path.home() / ".cache/thesis/sky"
+# where an auto-exposed backdrop's median lands, 0..1 after tone mapping
+SKY_MEDIAN = 0.5
 TABLE_HEIGHT = 0.799
 TABLE_TOP = (1.134, 0.706)
 # the arm stands 35 cm from the table's centre towards its -x end
@@ -66,17 +68,24 @@ def find_hdri(name) -> Path:
     return found[0]
 
 
-def _sky_dome(hdri, gain):
+def sky_dome(hdri, gain=1.0):
     """An inward-facing sphere glowing with the HDRI, tone mapped to 8 bits as Nyx's default
-    camera profile does (Reinhard), for renderers that cannot use an environment map."""
+    camera profile does (Reinhard), for renderers that cannot use an environment map.
+    `gain=None` exposes the panorama itself: its median luminance lands on SKY_MEDIAN."""
     import cv2
     import trimesh
 
     SKY_CACHE.mkdir(parents=True, exist_ok=True)
-    texture = SKY_CACHE / f"{hdri.stem}_{int(hdri.stat().st_mtime)}_gain{gain:g}.png"
+    exposure = "auto" if gain is None else f"{gain:g}"
+    texture = SKY_CACHE / f"{hdri.stem}_{int(hdri.stat().st_mtime)}_gain{exposure}.png"
     if not texture.exists():
         hdr = cv2.imread(str(hdri), cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)
-        hdr = gain * cv2.resize(hdr, (4096, 2048), interpolation=cv2.INTER_AREA)
+        hdr = cv2.resize(hdr, (4096, 2048), interpolation=cv2.INTER_AREA)
+        if gain is None:
+            # the linear value Reinhard and the 2.2 gamma take to SKY_MEDIAN
+            mid = SKY_MEDIAN ** 2.2
+            gain = mid / (1 - mid) / float(np.median(hdr.mean(-1)))
+        hdr = gain * hdr
         cv2.imwrite(str(texture), np.clip(255 * (hdr / (1 + hdr)) ** (1 / 2.2), 0, 255).astype(np.uint8))
     dome = SKY_CACHE / f"dome_r{SKY_RADIUS:g}.obj"
     if not dome.exists():
@@ -122,14 +131,15 @@ def _nyx_camera(scene, arm, kw, shared, spp, out_dir):
 
 
 def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, nyx=False, spp=16, out_dir="outputs/sim",
-          hdri=HDRI, hdri_gain=1.0, extra=None, backend="gpu"):
+          hdri=HDRI, hdri_gain=1.0, extra=None, backend="gpu", sky=True):
     """Scene with the arm at home and the cube at `cube_xy` on the table; returns (scene, arm,
     cube, {name: camera}). `cameras` maps a name to `scene.add_camera` kwargs, plus optionally
     `mount: (link, 4x4 pose in the link's frame)`. With `nyx`, cameras are Nyx path tracers
     (`spp` samples per pixel, denoised; a camera's own `spp` overrides it) and `tonemap: "aces"`
     swaps a camera's tone mapper;
     read them with `grab`. `hdri` is the room (see find_hdri), `hdri_gain` scales its brightness.
-    `extra(scene)` adds more entities before the build."""
+    `extra(scene)` adds more entities before the build. `sky=False` leaves the rasterizer's
+    backdrop out, for a caller that adds its own domes (sky_dome) in `extra`."""
     hdri = find_hdri(hdri)
     if not gs._initialized:
         gs.init(backend=getattr(gs, backend), logging_level="warning")
@@ -150,8 +160,8 @@ def build(cube_xy=(0.30, 0.0), viewer=False, dt=0.01, cameras=None, nyx=False, s
     )
     for name, (pos, collision) in PROPS.items():
         scene.add_entity(_model(name, pos, collision))
-    if not nyx:
-        dome, surface = _sky_dome(hdri, hdri_gain)
+    if not nyx and sky:
+        dome, surface = sky_dome(hdri, hdri_gain)
         scene.add_entity(dome, surface=surface)
 
     cams, mounts = {}, {}

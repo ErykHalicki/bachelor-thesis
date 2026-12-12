@@ -63,7 +63,12 @@ Claude Code sessions are recorded like any other client's. Only the code and res
 
   ```python
   arm.state()                     # joints, gripper opening, fingertip pose (nothing about time)
+  arm.velocity() / arm.torque()   # per-joint velocity and torque, when the motors report them
+  arm.limits()                    # joint limits, workspace box, max joint speed
   arm.camera(name)                # latest frame as numpy, for the code to process
+  arm.depth(name) / arm.points(name, frame="base")   # stereo depth and a 3D point per pixel (ZED pair, real or Genesis)
+  arm.camera_pose(name) / arm.camera_matrix(name)    # calibrated cameras: camera-to-base transform, intrinsics
+  arm.project(name, xyz) / arm.pixel_to_plane(name, u, v, z=0)   # base-frame point <-> pixel
   arm.fk(q=None)                  # fingertip pose for joints q (or current)
   arm.ik(pose, seed=None)         # joints, residual, at-limit flags; raises if unreachable
   arm.ik_line(start, end, n)      # n joint waypoints along a straight Cartesian line
