@@ -52,14 +52,28 @@ recalibrate_device() {
     lerobot-calibrate --"${kind}".type="$type" --"${kind}".port="$port" --"${kind}".id="$id" $extra < /dev/tty
 }
 
-# populates FOLLOWER_PORT/LEADER_PORT, auto-detecting and persisting to ENV_FILE
+# populates FOLLOWER_PORT/LEADER_PORT, auto-detecting and persisting to ENV_FILE.
+# `resolve_ports follower` needs only the follower: the leader is neither checked nor
+# detected, and a saved leader port is kept as it was
 resolve_ports() {
+    local only="${1:-}"
     if [[ -f "$ENV_FILE" ]]; then
         source "$ENV_FILE"
     fi
 
     FOLLOWER_PORT="${FOLLOWER_PORT:-${THESIS_B601_FOLLOWER_PORT:-}}"
     LEADER_PORT="${LEADER_PORT:-${THESIS_B601_LEADER_PORT:-}}"
+
+    if [[ "$only" == "follower" ]]; then
+        if [[ -z "$FOLLOWER_PORT" || ! -e "$FOLLOWER_PORT" ]]; then
+            echo "No saved/valid follower port found. Running lerobot-find-port to identify it."
+            echo "Make sure the follower is plugged in and powered on before continuing."
+            read -r -p "Press Enter when ready..."
+            FOLLOWER_PORT="$(detect_port "follower (B601-DM CAN bridge)")"
+            save_ports_to_env_file "$FOLLOWER_PORT" "$LEADER_PORT"
+        fi
+        return
+    fi
 
     local need_detect=0
     if [[ -z "$FOLLOWER_PORT" || ! -e "$FOLLOWER_PORT" ]]; then
