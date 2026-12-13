@@ -12,6 +12,9 @@
 #
 # Run with --help to see the full resolved config.
 #
+# A live page with the rig's cameras and joint charts is served on :8080 (stream=false
+# turns it off; embodiment=<name> picks the cameras from configs/embodiment/).
+#
 # Check the model before letting the arm carry itself -- this reads the pose and
 # prints the torques without ever moving the arm:
 #   ./src/thesis/scripts/b601/gravity_compensation.sh dry_run=true

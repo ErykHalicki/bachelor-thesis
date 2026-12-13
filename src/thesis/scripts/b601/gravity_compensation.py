@@ -22,6 +22,12 @@ at the URDF zero pose -- the pose lerobot-calibrate homes to. Check with
 torques don't match the direction the arm actually wants to fall, the zeros are
 wrong and nothing below will behave.
 
+A live page (thesis.utils.stream, on by default: `stream=false` turns it off) shows the
+rig's cameras and charts of every joint's position, velocity and torque. The cameras are
+the `cameras` block of an embodiment config (`embodiment=`, default b601_zed_and_wrist, the
+rig the rollouts record), opened apart from the arm: one that fails to open is reported
+and skipped, and the arm floats regardless.
+
 Controls (same keyboard backend as the rollout session -- arrow keys, or the letters over
 a laggy SSH link, where escape sequences get split):
   Up / Right / l  -> lock: hold the angles the arm is at right now
@@ -40,6 +46,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import hydra
 import numpy as np
@@ -101,6 +108,10 @@ class GravityCompConfig:
     # is refitted there
     debug_temp: bool = False
 
+    stream: bool = True
+    stream_port: int = 8080
+    embodiment: str = "b601_zed_and_wrist"  # configs/embodiment/<name>.yaml, for its cameras
+
     speak: bool = False  # say announcements aloud (text to speech)
     home_on_start: bool = True
     home_duration_s: float = 1.5
@@ -110,6 +121,46 @@ class GravityCompConfig:
 
 
 ConfigStore.instance().store(name="gravity_schema", node=GravityCompConfig)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def embodiment_cameras(name: str) -> dict:
+    """The `cameras` block of configs/embodiment/<name>.yaml, following its defaults."""
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.to_container(OmegaConf.load(REPO_ROOT / "configs/embodiment" / f"{name}.yaml"))
+    cameras = {}
+    for base in raw.get("defaults") or []:
+        if isinstance(base, str) and base != "_self_":
+            cameras.update(embodiment_cameras(base))
+    cameras.update(raw.get("cameras") or {})
+    return cameras
+
+
+def start_live_page(cfg: GravityCompConfig):
+    """Open the embodiment's cameras and serve them with joint charts. Returns
+    (stream or None, observation panel or None, open cameras)."""
+    from lerobot.cameras.utils import make_cameras_from_configs
+    from thesis.utils.cameras import build_cameras
+    from thesis.utils.stream import CameraPanel, LeRobotObservationPanel, start_stream
+
+    cameras = {}
+    for name, spec in embodiment_cameras(cfg.embodiment).items():
+        try:
+            camera = make_cameras_from_configs(build_cameras({name: spec}))[name]
+            camera.connect()
+            cameras[name] = camera
+        except Exception as err:  # noqa: BLE001 - the page is optional; the arm is not
+            announce(f"camera {name} did not open ({err}); skipping it", YELLOW)
+    observations = LeRobotObservationPanel(window=300)
+    stream = start_stream([CameraPanel(cameras, height=360, fps=15, quality=85) if cameras else None,
+                           observations], port=cfg.stream_port)
+    if stream is None:
+        return None, None, cameras
+    announce(f"Live page: {stream.url}", CYAN)
+    return stream, observations, cameras
 
 
 def resolve_active(cfg: GravityCompConfig) -> list[str]:
@@ -260,8 +311,11 @@ def main(cfg: GravityCompConfig) -> None:
 
     listener = None
     softened = False
+    stream, observations, cameras = None, None, {}
     try:
         robot.connect()
+        if cfg.stream and not cfg.dry_run:
+            stream, observations, cameras = start_live_page(cfg)
         events = {
             "locked": cfg.start_locked,
             "exit_early": False,
@@ -334,8 +388,17 @@ def main(cfg: GravityCompConfig) -> None:
         lock_pose = pos.copy()
         was_locked = None
 
+        pushed = 0.0
         while not events["stop_recording"]:
             pos, vel, measured = read_arm_state(robot)
+            if observations is not None and time.perf_counter() - pushed >= 1 / 30:
+                pushed = time.perf_counter()
+                observations.push_raw(
+                    {f"{name}.{kind}": float(values[i])
+                     for kind, values in (("pos", np.degrees(pos)), ("vel", vel), ("torq", measured))
+                     for i, name in enumerate(JOINT_NAMES)},
+                    {},
+                )
             if np.abs(vel[active_mask]).max(initial=0.0) > cfg.max_vel_deg_s:
                 announce(
                     f"\nJoint velocity exceeded {cfg.max_vel_deg_s:.0f} deg/s; stopping.",
@@ -421,6 +484,13 @@ def main(cfg: GravityCompConfig) -> None:
             apply_gains(robot, held_kp, held_kd)
         if robot.is_connected:
             robot.disconnect()
+        if stream is not None:
+            stream.close()
+        for camera in cameras.values():
+            try:
+                camera.disconnect()
+            except Exception:  # noqa: BLE001 - shutting down
+                pass
         if listener is not None:
             listener.stop()
         print("Done.")
