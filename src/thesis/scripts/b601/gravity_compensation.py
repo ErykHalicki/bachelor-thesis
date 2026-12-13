@@ -146,13 +146,27 @@ def start_live_page(cfg: GravityCompConfig):
     from thesis.utils.cameras import build_cameras
     from thesis.utils.stream import CameraPanel, LeRobotObservationPanel, start_stream
 
+    specs = embodiment_cameras(cfg.embodiment)
+    # every device is resolved before any is opened: finding a ZED or a free webcam scans
+    # the video nodes, and a node already opened here reads as busy (both ZED eyes share
+    # one capture, so the right eye would find no ZED once the left one is open)
+    try:
+        configs = build_cameras(specs)
+    except (Exception, SystemExit) as err:  # noqa: BLE001 - the page is optional; the arm is not
+        announce(f"cameras not resolved together ({err}); trying each alone", YELLOW)
+        configs = {}
+        for name, spec in specs.items():
+            try:
+                configs.update(build_cameras({name: spec}))
+            except (Exception, SystemExit) as err:  # noqa: BLE001
+                announce(f"camera {name} skipped ({err})", YELLOW)
     cameras = {}
-    for name, spec in embodiment_cameras(cfg.embodiment).items():
+    for name, config in configs.items():
         try:
-            camera = make_cameras_from_configs(build_cameras({name: spec}))[name]
+            camera = make_cameras_from_configs({name: config})[name]
             camera.connect()
             cameras[name] = camera
-        except Exception as err:  # noqa: BLE001 - the page is optional; the arm is not
+        except (Exception, SystemExit) as err:  # noqa: BLE001
             announce(f"camera {name} did not open ({err}); skipping it", YELLOW)
     observations = LeRobotObservationPanel(window=300)
     stream = start_stream([CameraPanel(cameras, height=360, fps=15, quality=85) if cameras else None,
