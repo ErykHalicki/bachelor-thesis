@@ -146,6 +146,9 @@ def start_live_page(cfg: GravityCompConfig):
     from thesis.utils.cameras import build_cameras
     from thesis.utils.stream import CameraPanel, LeRobotObservationPanel, start_stream
 
+    from thesis.utils.stderr_filter import CORRUPT_JPEG, LIBAV_TAGGED, suppress_stderr_lines
+
+    suppress_stderr_lines([CORRUPT_JPEG, LIBAV_TAGGED])
     specs = embodiment_cameras(cfg.embodiment)
     # every device is resolved before any is opened: finding a ZED or a free webcam scans
     # the video nodes, and a node already opened here reads as busy (both ZED eyes share
