@@ -180,6 +180,19 @@ Claude Code sessions are recorded like any other client's. Only the code and res
 - **For training:** episodes reach 11k–33k context tokens. eryk-pc trains up to 24k, so the longer ones need the 80 GB card or a smaller budget. The 40 episodes load through `datasets/agent_transcripts.py` (967 turns). Reasoning is stored as a leading `<think>` block in the content, which the chat template splits back out.
 - Rerun: `agent_eval.sbatch` with `TASKS`, `SEEDS`, `BUDGET`, `MAX_TURNS`, `THINK`. Results: `~/School/thesis/scratch/agent_eval/{full,full2,rerun}` on eryk-pc, one LeRobot dataset per task.
 
+**With depth and the camera API (2026-12-12): 35/40.** Same model, seeds and limits, with four changes: a simulated stereo pair with `arm.points(..., frame="base")`; calibrated cameras with `arm.project` and `arm.pixel_to_plane`; a random HDRI backdrop per episode; and a role paragraph, the installed libraries and the call limits in the system prompt. The release check also accepts fingers open wider than the cube.
+
+| Task | Success | Calls | Context tokens | Wall-clock (s) |
+|---|---|---|---|---|
+| place | 9/10 | 18.5 | 22.7k | 424 |
+| stack | 7/10 | 18 | 16.0k | 454 |
+| bin | 10/10 | 18 | 14.2k | 355 |
+| color | 9/10 | 19.5 | 21.8k | 546 |
+
+- All 5 failures ran out of tokens. All 35 claims of success were correct.
+- The model locates objects with `arm.points` in its first few calls instead of back-projecting pixels by hand.
+- Results: `~/School/thesis/scratch/agent_eval/full5` on eryk-pc. Videos: `full5/streamed/` (`scripts/agent_video.py`).
+
 ## Code layout
 
 | Piece | Where |
