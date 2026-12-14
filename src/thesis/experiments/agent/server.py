@@ -95,6 +95,7 @@ DEFAULTS = {
     "ik_tol_m": 0.005,
     "ik_tol_deg": 1.0,
     "show_max_side": 672,
+    "call_views": True,
     "jpeg_quality": 90,
     "judge": "auto",
     "camera_notes": {},
@@ -459,14 +460,14 @@ class Harness:
         obs, _ = self.controller.latest_observation()
         return downscale(np.asarray(obs[camera], dtype=np.uint8), int(self.opts["show_max_side"]))
 
-    def _views(self):
+    def _views(self, tag=""):
         out = []
         obs, _ = self.controller.latest_observation()
         for cam in self.cameras:
             h, w = np.asarray(obs[cam]).shape[:2]
             image = self._frame(cam)
             scaled = image.shape[:2] != (h, w)
-            out.append({"label": f"{cam}, scaled from {w}x{h}" if scaled else cam, "image": image})
+            out.append({"label": f"{cam}{tag}, scaled from {w}x{h}" if scaled else f"{cam}{tag}", "image": image})
         return out
 
     def _jpeg(self, image):
@@ -768,6 +769,8 @@ class Harness:
                 elapsed = time.monotonic() - t0
                 shown, finished = self.arm.end_call()
                 self.last_return = time.monotonic()
+            if finished is None and self.opts.get("call_views", True):
+                shown = [*shown, *self._views(" after the call")]
             sent, refs = self._encode(shown)
             later = self._surface_control_error()
             notes = [n for n in (note, later) if n]

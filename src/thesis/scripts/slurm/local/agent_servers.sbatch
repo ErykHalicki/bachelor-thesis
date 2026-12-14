@@ -8,7 +8,7 @@
 #   # model:   http://100.102.68.50:8093/v1 (alias qwen4)    matcher: 100.102.68.50:8080
 #
 # Env knobs: HOST, PORT (8093), SERVE_PORT (8080), BUDGET (context tokens, 32768), THINK (reasoning
-# tokens per reply, 16384; the reasoning effort is always xhigh), LORA (a GGUF adapter; unset serves the base model), PY, LLAMA, GGUF, MMPROJ.
+# tokens per reply, 1024; the reasoning effort is always xhigh), LORA (a GGUF adapter; unset serves the base model), PY, LLAMA, GGUF, MMPROJ.
 #SBATCH --partition=main
 #SBATCH --gres=gpu:v100:1,gpu:rtx2060:1
 #SBATCH --cpus-per-task=10
@@ -25,7 +25,7 @@ HOST=${HOST:-100.102.68.50}
 PORT=${PORT:-8093}
 SERVE_PORT=${SERVE_PORT:-8080}
 BUDGET=${BUDGET:-32768}
-THINK=${THINK:-16384}
+THINK=${THINK:-1024}
 LLAMA=${LLAMA:-$HOME/projects/DeformGuava/.cache/llama.cpp/build/bin/llama-server}
 SNAP=$HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad
 GGUF=${GGUF:-$SNAP/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}

@@ -153,7 +153,8 @@ arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None)
                                   commanded motion is done. The gripper frame moves with it: x along the
                                   fingers toward their tips, y the way they close, z = x cross y.
                                   frame="base" steps in the base frame instead
-arm.set_gripper(opening)          0 closed, 1 open; blocks until done
+arm.set_gripper(opening)          0 closed, 1 open (fingertips about 10 cm apart, the gap even in between);
+                                  blocks until done
 arm.wait(seconds)                 hold still for that long, e.g. to let something settle
 show(view, crop=None, label=None) attach an image to this call's result so you can see it: a camera name
                                   (its latest frame) or any image array your code made, e.g. a colour map
@@ -169,9 +170,11 @@ np, cv2, scipy                    numpy, OpenCV and SciPy, already imported
 A calibrated camera's pose is measured roughly: arm.points(name, "base"), arm.project and
 arm.pixel_to_plane turn what it sees into base-frame positions and back. Still
 check what you do against the images as you go: move, look, correct. Take a large move when
-you are sure where it should go, and smaller ones as you get close or when you are unsure. The
-first message may say roughly, in words, where each camera is and which way it points; for a
-calibrated camera, its measured pose takes precedence over those words.
+you are sure where it should go, and smaller ones as you get close or when you are unsure.
+Prefer acting and looking to long analysis. A spot you can see in an image can be read straight
+off it: arm.points(name, "base") at that pixel gives its position, so segmenting by colour is
+rarely needed. The first message may say roughly, in words, where each camera is and which
+way it points; for a calibrated camera, its measured pose takes precedence over those words.
 
 Joint vectors are lists of degrees in arm.joint_names() order, or {name: deg} dicts.
 A pose is {"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}: metres in the arm's base frame
@@ -189,8 +192,9 @@ sending the same target again moves nothing: to correct, command the target plus
 
 Every motion is checked before anything moves: joint limits, joint speed, and a workspace
 box on the end effector at every waypoint. A violation raises and the arm stays put.
-print() output and the value of a final bare expression come back to you; images only
-when you call show(). Between calls the arm holds still. The status line after each call may
+print() output and the value of a final bare expression come back to you, then each
+camera's view as the call ended (labelled with the camera's name and "after the call"); show()
+adds more, such as crops or images your code made. Between calls the arm holds still. The status line after each call may
 also show the turn and context you have used against their limits: those are ceilings, not
 targets. Finishing in fewer turns is better.
 
@@ -208,7 +212,8 @@ view of each camera (labelled with the camera's name), and may say roughly where
 are.
 
 You act only by calling the execute_code tool with Python source. Each call runs your code on
-the robot and returns what it printed, any error, and the images it showed you. Keep
+the robot and returns what it printed, any error, the images it showed you, and the current
+view of each camera. Keep
 calling it until the directive is carried out, then end the episode from your code with
 done(True, summary), or with done(False, summary) if you cannot."""
 
@@ -220,7 +225,8 @@ EXECUTE_CODE_SCHEMA = {
     "function": {
         "name": "execute_code",
         "description": "Run Python on the robot harness and get back its printed output, any "
-                       "traceback, a status line, and the images it show()ed.\n\n" + NAMESPACE_DOC,
+                       "traceback, a status line, the images it show()ed and each camera's view as it "
+                       "ended.\n\n" + NAMESPACE_DOC,
         "parameters": {
             "type": "object",
             "properties": {"code": {"type": "string", "description": "Python source to run."}},

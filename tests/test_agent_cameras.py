@@ -194,3 +194,37 @@ def test_a_shown_crop_or_scaled_image_says_what_it_came_from():
     arm.show("wrist_cam", label="wrist")
     labels = [s["label"] for s in arm.shown]
     assert labels == ["zed_left, crop [10, 20, 110, 70] of 672x376", "mask, scaled from 1600x800", "wrist"]
+
+
+def _calling_harness(finished=None, call_views=True):
+    import threading
+
+    image = np.zeros((H, W, 3), np.uint8)
+    fake = SimpleNamespace(
+        lock=threading.Lock(), active=True, calls=0, last_return=None, record_root=None,
+        cameras=["zed_left", "wrist_cam"],
+        opts={"jpeg_quality": 90, "show_max_side": 672, "max_output_chars": 4000, "exec_timeout_s": 60,
+              "call_views": call_views},
+        controller=SimpleNamespace(enqueue_events=lambda rows: None, stop=lambda: None,
+                                   latest_observation=lambda: ({"zed_left": image, "wrist_cam": image[:, :640]}, 0)),
+        sandbox=SimpleNamespace(run=lambda code: SimpleNamespace(output="ok", error="", timed_out=False)),
+        arm=SimpleNamespace(begin_call=lambda: None,
+                            end_call=lambda: ([{"label": "mask", "image": np.zeros((4, 6), np.uint8)}], finished)),
+        _surface_control_error=lambda: None, _live=lambda entry: None, _status_line=lambda: "status",
+        _end=lambda success, summary: {})
+    for name in ("_frame", "_views", "_jpeg", "_encode"):
+        setattr(fake, name, getattr(Harness, name).__get__(fake))
+    return fake
+
+
+def test_every_call_returns_each_cameras_view_after_what_it_showed():
+    out = Harness.execute_code(_calling_harness(), "print('ok')")
+    assert [i["label"] for i in out["images"]] == [
+        "mask (6x4)", "zed_left after the call (672x376)", "wrist_cam after the call (640x376)"]
+    assert "after the call" in SYSTEM_PROMPT
+
+
+def test_a_call_that_ends_the_episode_or_has_views_off_returns_only_what_it_showed():
+    for fake in (_calling_harness(finished=(True, "")), _calling_harness(call_views=False)):
+        out = Harness.execute_code(fake, "done(True)")
+        assert [i["label"] for i in out["images"]] == ["mask (6x4)"]
