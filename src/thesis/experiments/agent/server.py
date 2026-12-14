@@ -96,6 +96,7 @@ DEFAULTS = {
     "jpeg_quality": 90,
     "judge": "auto",
     "camera_notes": {},
+    "camera_poses": {},
     "record_thinking": None,
     **CALL_LIMITS,
 }
@@ -253,8 +254,11 @@ class Harness:
         shapes = {k.removeprefix("observation.images."): v["shape"] for k, v in obs_features.items()
                   if k.startswith("observation.images.")}
         stereo = self._stereo(robot_raw, shapes)
+        intrinsics = self._intrinsics(stereo)
+        self.lenses = {name: (np.asarray(K, dtype=float), stereo[name][1].D if name in stereo else np.zeros(5))
+                       for name, K in intrinsics.items()}
         self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts,
-                       stereo=stereo, intrinsics=self._intrinsics(stereo))
+                       stereo=stereo, intrinsics=intrinsics)
         self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np\nimport cv2\nimport scipy",
                                timeout_s=float(opts.get("exec_timeout_s", 120.0)))
         self.lock = threading.RLock()
@@ -594,6 +598,22 @@ class Harness:
         self.captures[key] = data
         return {"id": key, "camera": camera, "jpeg": data}
 
+    def calibration_sample(self, camera):
+        """For calibrating where `camera` sits (calibration.py): its latest frame at full size
+        with the end effector's base-frame xyz from the same observation, and the camera's
+        intrinsics K and distortion D (OpenCV's five-coefficient model) that frame was taken
+        with. Only between episodes, for a camera whose intrinsics are known."""
+        if camera not in self.lenses:
+            raise ValueError(f"camera {camera!r} cannot be calibrated: its intrinsics are unknown; "
+                             f"known for: {sorted(self.lenses)}")
+        if self.active:
+            raise RuntimeError("cameras cannot be calibrated during an episode")
+        obs, _ = self.controller.latest_observation()
+        xyz = self.chain.forward(self.arm._joints(obs))[:3, 3]
+        K, D = self.lenses[camera]
+        return {"image": np.ascontiguousarray(obs[camera], dtype=np.uint8), "xyz": [float(v) for v in xyz],
+                "K": K.tolist(), "D": [float(v) for v in D]}
+
     def pose_by_hand(self, on):
         """On: the arm goes limp (gravity still carried) so it can be moved by hand, the gripper
         too; off: it holds where it was let go. Only between episodes, on a robot that provides
@@ -861,7 +881,8 @@ class Harness:
                 "judge": self.judge, "record": bool(self.opts.get("record", True)),
                 "repo_id": self.repo_id, "episode_active": self.active, "pending": self.pending is not None,
                 "robot_verdict": self.pending["robot_verdict"] if self.pending else None,
-                "pending_frames": self.pending["frames"] if self.pending else None, "compliant": self.compliant}
+                "pending_frames": self.pending["frames"] if self.pending else None, "compliant": self.compliant,
+                "calibratable": sorted(self.lenses)}
 
 
 class AgentSession:
@@ -871,7 +892,7 @@ class AgentSession:
 
     METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "finish_episode",
                "discard_episode", "stop", "interrupt", "status", "describe", "datasets", "open_dataset", "dataset_info",
-               "capture", "pose_by_hand", "home")
+               "capture", "pose_by_hand", "home", "calibration_sample")
 
     def __init__(self, harness, body):
         self.harness = harness

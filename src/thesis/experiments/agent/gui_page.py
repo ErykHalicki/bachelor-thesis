@@ -77,6 +77,7 @@ tr.mine td { background: var(--lavender-tint); }
 .v-failure { color: #a0405a; font-weight: 600; }
 .scroll { max-height: 280px; overflow-y: auto; }
 .hidden { display: none !important; }
+#calib-img { width: 100%; display: block; cursor: crosshair; margin: 6px 0; }
 #slot { margin-left: 8px; }
 </style>
 </head>
@@ -127,10 +128,23 @@ tr.mine td { background: var(--lavender-tint); }
       <button id="upload" class="quiet">Upload</button><input id="file" type="file" accept="image/*" class="hidden">
     </div>
     <div class="row" id="pose-row"><button id="pose" class="quiet">Pose by hand</button>
-      <button id="home" class="quiet">Home</button><span class="note" id="pose-note"></span></div>
+      <button id="home" class="quiet">Home</button><button id="calibrate" class="quiet hidden">Calibrate camera</button>
+      <span class="note" id="pose-note"></span></div>
   </div>
 </section>
 <section id="live">
+  <div class="card hidden" id="calib-card">
+    <h2>Camera calibration</h2>
+    <div class="note">Close the gripper and pose the arm, take a frame, and click the point between the fingertips.
+      Repeat at 6 or more poses spread over the workspace and its heights, then solve: in any new frame the pink
+      cross should sit between the fingertips. Save writes the pose into configs/run/agent_real.yaml; commit it and
+      pull it on the rig.</div>
+    <div class="row"><select id="calib-camera"></select><button id="calib-take">Take frame</button>
+      <button id="calib-undo" class="quiet">Undo</button><button id="calib-solve" class="quiet">Solve</button>
+      <button id="calib-save" class="primary">Save</button></div>
+    <img id="calib-img" class="hidden" alt="calibration frame">
+    <div class="note" id="calib-status"></div>
+  </div>
   <div class="card" id="episode-card">
     <h2>Episode</h2>
     <div class="buttons" id="b-idle"><button id="start" class="primary">Start episode</button></div>
@@ -288,9 +302,16 @@ function render() {
   $("pose").textContent = about.compliant ? "Hold the arm again" : "Pose by hand";
   $("pose").className = about.compliant ? "danger" : "quiet";
   $("pose-note").textContent = about.compliant ? "the arm is limp: move it, then hold it" : "";
+  const calibratable = about.calibratable || [];
+  $("calibrate").classList.toggle("hidden", !calibratable.length);
+  if (!calibratable.length) $("calib-card").classList.add("hidden");
+  if ($("calib-camera").dataset.sig !== calibratable.join(",")) {
+    $("calib-camera").dataset.sig = calibratable.join(",");
+    $("calib-camera").replaceChildren(...calibratable.map(c => { const o = el("option", null, c); o.value = c; return o; }));
+  }
   renderGoals();
   const idle = phase === "idle";
-  for (const id of ["connect", "open", "capture", "render", "upload", "pose", "home"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
+  for (const id of ["connect", "open", "capture", "render", "upload", "pose", "home", "calibrate", "calib-take", "calib-undo", "calib-solve", "calib-save"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
   $("start").disabled = !idle;
   $("start").textContent = S.history.length ? "Next episode" : "Start episode";
   $("b-idle").classList.toggle("hidden", !(idle || phase === "disconnected" || phase === "busy"));
@@ -546,6 +567,24 @@ $("file").onchange = () => {
 };
 $("pose").onclick = () => post("pose", {on: !S.about.compliant});
 $("home").onclick = async () => { say("homing…"); if (await post("home")) say(""); };
+async function calib(op, extra) {
+  const out = await post("calibrate", {op, camera: $("calib-camera").value, ...(extra || {})});
+  if (!out) return;
+  $("calib-img").classList.toggle("hidden", !out.src);
+  if (out.src) $("calib-img").src = out.src;
+  $("calib-status").textContent = out.status;
+  if (out.message) say(out.message);
+}
+$("calibrate").onclick = () => { if ($("calib-card").classList.toggle("hidden")) return; calib("status"); };
+$("calib-camera").onchange = () => calib("status");
+$("calib-take").onclick = () => calib("take");
+$("calib-undo").onclick = () => calib("undo");
+$("calib-solve").onclick = () => calib("solve");
+$("calib-save").onclick = () => calib("save");
+$("calib-img").onclick = e => {
+  const im = e.target;
+  calib("click", {u: e.offsetX * im.naturalWidth / im.clientWidth, v: e.offsetY * im.naturalHeight / im.clientHeight});
+};
 $("start").onclick = async () => {
   let adv; try { adv = advanced(); } catch (e) { return; }
   say("");

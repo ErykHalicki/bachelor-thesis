@@ -268,6 +268,7 @@ class Stereo:
         rect = cv2.undistortPoints(grid, K1, D1, R=R1, P=P1).reshape(h, w, 2)
         self.back = (np.ascontiguousarray(rect[..., 0]), np.ascontiguousarray(rect[..., 1]))
         self.K = np.asarray(K1, dtype=float)
+        self.D = np.asarray(D1, dtype=float)
         self.matcher = (RemoteMatcher(server, matcher, **matcher_kw) if server
                         else MATCHERS[matcher](**matcher_kw))
 

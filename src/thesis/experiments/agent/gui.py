@@ -289,6 +289,7 @@ class App:
         self.stop_flag = threading.Event()
         self.health = {"harness": [False, "not connected"], "endpoint": [False, "not checked"]}
         self.repo_ids = []
+        self.calibration = None
         if not watch_only:
             threading.Thread(target=self._health_loop, name="gui-health", daemon=True).start()
 
@@ -307,6 +308,7 @@ class App:
             for watcher in self.watchers:
                 watcher.close()
             self.harness = harness
+            self.calibration = None
             self.episode_link = Link(harness, "gui")
             self.control = Link(harness, "gui", timeout=120, kind="control")
             self.about = self.control.call("describe")
@@ -409,6 +411,38 @@ class App:
             out = self.control.call("home")
             self.about = {**(self.about or {}), "compliant": False}
             return out
+
+    def calibrate(self, op, camera=None, u=None, v=None):
+        """The calibration card (calibration.py): take a frame, click the end effector in it,
+        undo, solve, save; each returns the card's frame (with its marks) and status line."""
+        from .calibration import Calibration
+
+        with self.lock:
+            self._need("idle")
+            camera = camera or (self.calibration.camera if self.calibration else None)
+            if not camera:
+                raise ValueError("pick a camera")
+            if self.calibration is None or self.calibration.camera != camera:
+                self.calibration = Calibration(self.control, camera)
+            cal, message = self.calibration, ""
+            if op == "take":
+                cal.take()
+                message = "click the point between the fingertips"
+            elif op == "click":
+                cal.click(float(u), float(v))
+                message = "pose the arm somewhere else (another height too) and take the next frame"
+            elif op == "undo":
+                cal.undo()
+            elif op == "solve":
+                cal.solve()
+                message = "take a frame anywhere: the pink cross should sit between the fingertips"
+            elif op == "save":
+                message = f"written to {cal.save()}: commit it and pull it on the rig"
+            elif op != "status":
+                raise ValueError(f"unknown calibration step {op!r}")
+            image = cal.view()
+            return {"status": cal.status(), "message": message,
+                    "src": None if image is None else "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes(image, 92)).decode()}
 
     # episodes
 
@@ -578,6 +612,7 @@ ACTIONS = {
     "goals": lambda app, b: app.edit_goals(b.get("order") or [], b.get("tags") or {}),
     "pose": lambda app, b: app.pose(b.get("on")),
     "home": lambda app, b: app.home(),
+    "calibrate": lambda app, b: app.calibrate(b.get("op"), b.get("camera"), b.get("u"), b.get("v")),
     "start": lambda app, b: app.start(b),
     "abort": lambda app, b: app.abort(),
     "verdict": lambda app, b: app.verdict(b.get("choice")),

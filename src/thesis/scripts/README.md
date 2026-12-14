@@ -11,7 +11,9 @@ serve.py / serve.sh            the remote server: policies (action chunks for on
                                (Genesis, the follower), teleoperators (the leader) and stereo matchers
                                (the agent harness's arm.depth()), built per client session
 agent/             run_evaluation_gui.sh: the agent evaluation GUI (servers, dataset, model, directive, goal
-                   images, episodes one at a time with their verdicts, the live view); prints its link
+                   images, episodes one at a time with their verdicts, the live view); prints its link.
+                   calibrate_camera.py: click the end effector at 6+ poses, solvePnP, write the camera's
+                   pose into configs/run/agent_real.yaml (agent.camera_poses); the GUI has the same as a card
 agent_repl.py                  drive the agent harness server by typing Python (a person's client)
 agent_mcp.py                   the agent harness as MCP tools, for Claude Code (needs the `agent` extra);
                                --execute-only is the GUI's Claude Code player

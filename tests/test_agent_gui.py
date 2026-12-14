@@ -15,6 +15,10 @@ from thesis.experiments.agent import gui
 from thesis.experiments.agent.server import AgentSession, ControlSession, WatchSession
 from thesis.utils import wire
 
+CALIB_K = np.array([[350.0, 0, 336.0], [0, 350.0, 188.0], [0, 0, 1]])
+CALIB_POSE = np.array([[0, 0, 1, -0.1], [-1, 0, 0, 0.02], [0, -1, 0, 0.3], [0, 0, 0, 1]], dtype=float)
+CALIB_XYZ = [[0.2, 0.1, 0.05], [0.35, -0.1, 0.2], [0.3, 0.05, 0.12], [0.25, -0.15, 0.08], [0.4, 0.15, 0.25], [0.22, 0.0, 0.3]]
+
 
 class FakeHarness:
     """The harness's public methods, enough for the GUI. `hold` makes execute_code block until
@@ -31,7 +35,13 @@ class FakeHarness:
         return {"robot": "fake_arm", "cameras": self.cameras, "fps": 30, "state_names": ["j1.pos", "j1.vel", "j2.pos"],
                 "provides": ["control.compliant", "observation.state", "privileged.goal_image.front"], "judge": "client", "record": True,
                 "repo_id": self.repo_id, "episode_active": self.active, "pending": self.pending is not None,
-                "robot_verdict": None, "pending_frames": None, "compliant": self.compliant}
+                "robot_verdict": None, "pending_frames": None, "compliant": self.compliant, "calibratable": ["front"]}
+
+    def calibration_sample(self, camera):
+        """The end effector walks through CALIB_XYZ in front of a camera at CALIB_POSE."""
+        self.samples = getattr(self, "samples", -1) + 1
+        return {"image": np.full((376, 672, 3), 200, np.uint8), "xyz": list(CALIB_XYZ[self.samples % len(CALIB_XYZ)]),
+                "K": CALIB_K.tolist(), "D": [0.0] * 5}
 
     def datasets(self):
         return ["local/old"]
@@ -317,3 +327,24 @@ def test_pose_toggles_from_the_live_flags_and_home_holds_the_arm(served):
     app.home()
     assert ("home",) in harness.calls and not harness.compliant
     assert wait_for(lambda: app.state()["about"]["compliant"] is False)
+
+
+def test_the_calibration_card_clicks_solves_and_saves(served, tmp_path, monkeypatch):
+    from thesis.experiments.agent import calibration
+
+    harness, app, address = served
+    config = tmp_path / "agent_real.yaml"
+    config.write_text("agent:\n  cameras: [front]\n")
+    monkeypatch.setattr(calibration, "CONFIG", config)
+    app.connect(address)
+    assert app.state()["about"]["calibratable"] == ["front"]
+    for xyz in CALIB_XYZ:
+        assert app.calibrate("take", "front")["src"].startswith("data:image/jpeg;base64,")
+        app.calibrate("click", "front", *calibration.project(CALIB_POSE, xyz, CALIB_K, np.zeros(5)))
+    out = app.calibrate("solve", "front")
+    assert "6 points" in out["status"] and "rms 0.0 px" in out["status"]
+    assert "written to" in app.calibrate("save", "front")["message"]
+    import yaml
+
+    pose = yaml.safe_load(config.read_text())["agent"]["camera_poses"]["front"]["pose"]
+    assert np.allclose(pose, CALIB_POSE, atol=1e-4)
