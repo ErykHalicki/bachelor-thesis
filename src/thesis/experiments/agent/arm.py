@@ -11,7 +11,8 @@ does) and moves through them like move_joints. A move is planned in full before 
 waypoint is checked against the URDF joint limits, every interpolated tick's end
 effector (by FK) against the workspace box, and the speed scale against (0, 1]. Only then is the
 tick-by-tick target list handed to the control thread, which plays it and blocks the call
-until the arm is there. A list of waypoints is one motion: the path through them is
+until the commanded motion is done; the measured joints can differ from the commanded ones
+under load, and every move starts from the commanded joints. A list of waypoints is one motion: the path through them is
 piecewise linear in joint space, measured by the largest joint change of each segment, and
 eased once over its whole length (the cosine profile the scripted expert uses,
 envs/scripted.py), so the arm doesn't stop at intermediate waypoints. It takes
@@ -68,12 +69,13 @@ class Arm:
     workspace); `opts` the `agent:` config; `cameras` the camera names the model may use.
     """
 
-    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, intrinsics=None):
+    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, intrinsics=None, distortion=None):
         self.controller = controller
         # {left camera: (right camera, utils.stereo.Stereo)}, for arm.depth / arm.points
         self.stereo = dict(stereo or {})
-        # {camera: 3x3 K}; where a camera sits relative to the arm is never known here
+        # {camera: 3x3 K} and {camera: OpenCV's five distortion coefficients} (zero if not given)
         self.intrinsics = {k: np.asarray(v, dtype=float) for k, v in (intrinsics or {}).items()}
+        self.distortion = {k: np.asarray((distortion or {}).get(k, np.zeros(5)), dtype=float) for k in self.intrinsics}
         self.chain = chain
         self.keys = list(chain.keys)
         self.names = [k.removesuffix(".pos") for k in self.keys]
@@ -93,12 +95,30 @@ class Arm:
         self.max_wait_s = float(opts.get("max_wait_s", 30.0))
         self.show_max_side = int(opts.get("show_max_side", 672))
         self.show_per_call = int(opts.get("show_per_call", 4))
+        self.ik_tol_m = float(opts.get("ik_tol_m", 0.005))
+        self.ik_tol_deg = float(opts.get("ik_tol_deg", 1.0))
+        self.poses = self._camera_poses(opts.get("camera_poses") or {})
         self.begin_call()
+
+    def _camera_poses(self, poses):
+        """agent.camera_poses ({camera: {pose: 4x4 camera-to-base} or the 4x4 itself}, from
+        calibration.py) for the cameras the model may use, checked."""
+        out = {}
+        for name, entry in poses.items():
+            if name not in self.camera_names:
+                continue
+            T = np.asarray(entry.get("pose") if isinstance(entry, dict) else entry, dtype=float)
+            if T.shape != (4, 4) or not np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-3):
+                raise ValueError(f"agent.camera_poses.{name} must be a 4x4 rigid transform, got {T.tolist()}")
+            if name not in self.intrinsics:
+                raise ValueError(f"agent.camera_poses.{name} is given but the camera's intrinsics are unknown")
+            out[name] = T
+        return out
 
     def handlers(self):
         """The sandbox's handler table."""
         methods = ("joint_names", "cameras", "state", "limits", "velocity", "torque", "camera", "depth_cameras", "depth", "points",
-                   "camera_matrix", "fk", "ik",
+                   "camera_matrix", "calibrated_cameras", "camera_pose", "project", "pixel_to_plane", "fk", "ik",
                    "ik_line", "move_joints", "move_ee", "set_gripper", "wait")
         return {**{f"arm.{m}": getattr(self, m) for m in methods}, "show": self.show, "done": self.done}
 
@@ -131,7 +151,8 @@ class Arm:
     def _pose(self, q):
         T = self.chain.forward(q)
         return {"xyz": [round(float(v), 4) for v in T[:3, 3]],
-                "rpy": [round(float(v), 2) for v in np.degrees(matrix_rpy(T[:3, :3]))]}
+                "rpy": [round(float(v), 2) for v in np.degrees(matrix_rpy(T[:3, :3]))],
+                "approach": [round(float(v), 3) + 0.0 for v in T[:3, 0]]}
 
     def joint_names(self):
         """Joint names, in the order joint vectors use."""
@@ -142,7 +163,8 @@ class Arm:
         return list(self.camera_names)
 
     def state(self):
-        """{"joints": {name: deg}, "gripper": 0..1 (1 open), "end_effector": pose}."""
+        """{"joints": {name: deg}, "gripper": 0..1 (0 closed, 1 open), "end_effector": pose},
+        the joints as measured."""
         obs = self._observation()[0]
         q = self._joints(obs)
         gripper = self._opening(obs[self.gripper_key]) if self.gripper_key in obs else None
@@ -154,7 +176,8 @@ class Arm:
 
     def limits(self):
         """{"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m} (the box the
-        end effector must stay in), "speed_deg_s": the joint speed of a move at speed=1}."""
+        end effector's position must stay in; not every orientation reaches all of it),
+        "speed_deg_s": the joint speed of a move at speed=1}."""
         return plain({"joints": {n: [round(float(a), 2), round(float(b), 2)] for n, (a, b) in zip(self.names, self.limits_deg)},
                       "workspace": {axis: list(box) for axis, box in self.workspace.items()},
                       "speed_deg_s": self.max_speed})
@@ -176,7 +199,7 @@ class Arm:
         return self._motor_values("torq", "torque")
 
     def camera(self, name):
-        """Latest frame of camera `name`: numpy uint8 HxWx3, for your code to process."""
+        """Latest frame of camera `name`: numpy uint8 HxWx3 in RGB order, for your code to process."""
         self._check_camera(name)
         return np.array(self._observation()[0][name], dtype=np.uint8, copy=True)
 
@@ -198,19 +221,73 @@ class Arm:
         left edge, which the right camera does not see)."""
         return self._stereo(name)[0]
 
-    def points(self, name):
-        """3D point per pixel, float32 HxWx3 metres in the camera's own frame (x right, y down,
-        z forward), on the same grid as arm.camera(name); NaN where unknown."""
-        return self._stereo(name)[1]
+    def points(self, name, frame="camera"):
+        """3D point per pixel, float32 HxWx3 metres, on the same grid as arm.camera(name); NaN
+        where unknown. frame="camera" is the camera's own frame (x right, y down, z forward);
+        frame="base" is the arm's base frame, for a calibrated camera."""
+        if frame not in ("camera", "base"):
+            raise ValueError(f'frame must be "camera" or "base", got {frame!r}')
+        T = self._camera_T(name) if frame == "base" else None
+        points = self._stereo(name)[1]
+        return points if T is None else (points @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
 
     def camera_matrix(self, name):
         """3x3 pinhole intrinsics K, as nested lists: a camera-frame point (x, y, z) is at
-        pixel u = K[0][0] * x / z + K[0][2], v = K[1][1] * y / z + K[1][2]."""
+        pixel u = K[0][0] * x / z + K[0][2], v = K[1][1] * y / z + K[1][2], before lens
+        distortion (project and pixel_to_plane account for it)."""
         self._check_camera(name)
         known = [n for n in self.camera_names if n in self.intrinsics]
         if name not in self.intrinsics:
             raise ValueError(f"the intrinsics of camera {name!r} are unknown; known for: {known}")
         return plain(np.round(self.intrinsics[name], 4))
+
+    def calibrated_cameras(self):
+        """Cameras whose pose relative to the base is measured."""
+        return [n for n in self.camera_names if n in self.poses]
+
+    def _camera_T(self, name):
+        self._check_camera(name)
+        if name not in self.poses:
+            raise ValueError(f"camera {name!r} is not calibrated; calibrated cameras: {self.calibrated_cameras()}")
+        return self.poses[name]
+
+    def camera_pose(self, name):
+        """4x4 camera-to-base transform T, as nested lists: p_base = T[:3,:3] @ p_cam + T[:3,3].
+        Camera axes are x right, y down, z forward."""
+        return plain(np.round(self._camera_T(name), 6))
+
+    def project(self, name, xyz):
+        """Pixel [u, v] of a base-frame point in camera `name` (a list of points gives a list
+        of pixels), lens distortion included. The pixel may lie outside the image; a point
+        behind the camera raises."""
+        import cv2
+
+        T = self._camera_T(name)
+        try:
+            points = np.asarray(xyz, dtype=float)
+            single = points.ndim == 1
+            points = points.reshape(-1, 3)
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"xyz must be [x, y, z] or a list of them, got {xyz!r}") from err
+        cam = (points - T[:3, 3]) @ T[:3, :3]
+        if (cam[:, 2] <= 1e-6).any():
+            raise ValueError("a point is behind the camera")
+        uv, _ = cv2.projectPoints(cam, np.zeros(3), np.zeros(3), self.intrinsics[name], self.distortion[name])
+        uv = uv.reshape(-1, 2)
+        return plain(np.round(uv[0] if single else uv, 2))
+
+    def pixel_to_plane(self, name, u, v, z):
+        """Base-frame [x, y, z] where the ray through pixel (u, v) of camera `name` meets the
+        horizontal plane at base-frame height z. Raises if the ray never does."""
+        import cv2
+
+        T = self._camera_T(name)
+        x, y = cv2.undistortPoints(np.array([[[float(u), float(v)]]]), self.intrinsics[name],
+                                   self.distortion[name]).reshape(2)
+        ray = T[:3, :3] @ np.array([x, y, 1.0])
+        if abs(ray[2]) < 1e-9 or (float(z) - T[2, 3]) / ray[2] <= 0:
+            raise ValueError(f"the ray through pixel ({u}, {v}) does not meet the plane z = {z}")
+        return plain(np.round(T[:3, 3] + (float(z) - T[2, 3]) / ray[2] * ray, 4))
 
     def _check_camera(self, name):
         if name not in self.camera_names:
@@ -263,24 +340,37 @@ class Arm:
         return [n for n, v, a, b in zip(self.names, q, lo, hi) if v - a < 1.0 or b - v < 1.0]
 
     def _solve(self, pos, rot, seed):
-        q = self.chain.inverse(pos, rot, seed)
-        residual = float(np.linalg.norm(self.chain.forward(q)[:3, 3] - pos))
-        return q, residual
+        """(joints, residual m, residual deg, reached): the closest the arm gets to the pose
+        from `seed`, reached when within ik_tol_m and ik_tol_deg."""
+        q, res_m, res_rad = self.chain.closest(pos, rot, seed)
+        res_deg = float(np.degrees(res_rad))
+        return q, res_m, res_deg, res_m <= self.ik_tol_m and res_deg <= self.ik_tol_deg
+
+    def _out_of_reach(self, pos, q, res_m, res_deg):
+        lo, hi = self.limits_deg.T
+        limits = [f"{n} at its limit ({a if v - a < 1.0 else b:.1f})" for n, v, a, b in zip(self.names, q, lo, hi)
+                  if v - a < 1.0 or b - v < 1.0]
+        return (f"out of reach: the closest the arm gets to xyz {np.round(pos, 4).tolist()} at that orientation is "
+                f"{res_m * 100:.1f} cm and {res_deg:.1f} deg off" + (f", with {', '.join(limits)}" if limits else ""))
 
     def ik(self, pose, seed=None):
-        """Joints reaching `pose`: {"q": [deg], "residual_m": float, "at_limit": [joint names
-        within 1 deg of a limit]}. Raises if the pose is unreachable. Does not move the arm.
-        `seed` (a joint vector) is where the search starts; default the current joints."""
+        """The closest the arm gets to `pose`: {"q": [deg], "reached": bool, "residual_m",
+        "residual_deg", "at_limit": [joint names within 1 deg of a limit]}. reached is True
+        within ik_tol_m and ik_tol_deg; otherwise q is the closest pose found and at_limit says
+        what stops it. Does not move the arm. `seed` (a joint vector) is where the search
+        starts; default the current joints."""
         pos, rot = self._parse_pose(pose)
         seed = self._joints() if seed is None else self._vector(seed)
-        q, residual = self._solve(pos, rot, seed)
-        return plain({"q": np.round(q, 3), "residual_m": round(residual, 6), "at_limit": self._at_limit(q)})
+        q, res_m, res_deg, reached = self._solve(pos, rot, seed)
+        return plain({"q": np.round(q, 3), "reached": reached, "residual_m": round(res_m, 5),
+                      "residual_deg": round(res_deg, 2), "at_limit": self._at_limit(q)})
 
     def ik_line(self, start, end, n=20):
         """n joint vectors (lists, deg) along the straight line from pose `start` to pose
         `end`, endpoints included: positions interpolated linearly, orientation by slerp,
         each solved seeded from the one before (the first from the current joints). Raises
-        if any point is unreachable. Does not move the arm."""
+        if any point is out of reach, saying how far and which joints are at their limits.
+        Does not move the arm."""
         if isinstance(n, bool) or int(n) != n or n < 2:
             raise ValueError(f"n must be an integer >= 2, got {n!r}")
         p0, r0 = self._parse_pose(start)
@@ -293,10 +383,10 @@ class Arm:
         slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([r0, r1])))
         out = []
         for i, s in enumerate(np.linspace(0.0, 1.0, n)):
-            try:
-                seed = self.chain.inverse(p0 + s * (p1 - p0), slerp([s]).as_matrix()[0], seed)
-            except ValueError as err:
-                raise ValueError(f"point {i} of {n} on the line: {err}") from None
+            pos = p0 + s * (p1 - p0)
+            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed)
+            if not reached:
+                raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg)}")
             out.append(np.round(seed, 3))
         return out
 
@@ -352,11 +442,12 @@ class Arm:
 
     def move_joints(self, q, relative=False, speed=None):
         """Move through one joint vector or a list of them (waypoints), blocking until the
-        arm arrives; returns arm.state(). Vectors are lists in arm.joint_names() order or
+        commanded motion is done; returns arm.state(). Vectors are lists in arm.joint_names() order or
         {name: deg} dicts (a dict may name some joints only). With relative=True every
         vector is an offset from where the arm is when the call starts. `speed` scales the
         default joint speed, in (0, 1]. Joint limits and the workspace box on the end effector
-        are checked along the whole path first: a violation raises and nothing moves."""
+        are checked along the whole path first: a violation raises and nothing moves. A move
+        starts from the commanded joints, which the measured ones can differ from."""
         if speed is None:
             speed = 1.0
         if isinstance(speed, bool) or not isinstance(speed, int | float | np.number) or not 0 < float(speed) <= 1:
@@ -382,9 +473,9 @@ class Arm:
         return self._execute(ticks)
 
     def move_ee(self, dxyz=(0.0, 0.0, 0.0), drpy=(0.0, 0.0, 0.0), frame="gripper", speed=None):
-        """Step the end effector from where it is now, in a straight line by `dxyz` (m) while
-        turning it by `drpy` (deg; roll, pitch, yaw about the frame's x, y, z), blocking until it
-        arrives; returns arm.state(). Frame "gripper" is the gripper's own (x along the fingers
+        """Step the end effector from where it was commanded to be, in a straight line by `dxyz` (m) while
+        turning it by `drpy` (deg; roll, pitch, yaw about the frame's x, y, z), blocking until the
+        commanded motion is done; returns arm.state(). Frame "gripper" is the gripper's own (x along the fingers
         toward their tips, y the way they close, z = x cross y) and turns with it; frame "base"
         is the base frame, the turn about the end effector point. One waypoint per cm or 5 deg."""
         if frame not in ("gripper", "base"):
@@ -442,6 +533,7 @@ class Arm:
         else:
             image, name = to_rgb(view), "image"
         h, w = image.shape[:2]
+        full = (w, h)
         if crop is not None:
             try:
                 box = [int(round(float(c))) for c in crop]
@@ -453,8 +545,13 @@ class Arm:
             if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
                 raise ValueError(f"crop {box} is not inside the {w}x{h} image with x0 < x1, y0 < y1")
             image, crop = image[y0:y1, x0:x1], box
-        name = str(label) if label is not None else (name if crop is None else f"{name} {crop}")
-        self.shown.append({"label": name, "image": downscale(image, self.show_max_side, Image)})
+        name = str(label) if label is not None else name
+        if crop is not None:
+            name += f", crop {crop} of {full[0]}x{full[1]}"
+        sent = downscale(image, self.show_max_side, Image)
+        if sent.shape[:2] != image.shape[:2]:
+            name += f", scaled from {image.shape[1]}x{image.shape[0]}"
+        self.shown.append({"label": name, "image": sent})
         return f"shown {name}"
 
     def done(self, success, summary=""):

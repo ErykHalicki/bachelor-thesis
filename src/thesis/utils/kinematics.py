@@ -123,24 +123,34 @@ class Chain:
     def _error(self, T, pos, rot):
         return np.concatenate([pos - T[:3, 3], rotation_error(T[:3, :3], rot)])
 
-    def inverse(self, pos, rot, seed_deg, iters=200, tol=1e-4):
-        """Joint angles (deg) within the URDF's limits putting the tool at `pos` with
-        orientation `rot` (3x3), by damped least squares from `seed_deg`. Raises ValueError
-        if it does not converge within `tol` (m, and 10 * tol rad)."""
+    def closest(self, pos, rot, seed_deg, iters=200, tol=1e-4):
+        """Damped least squares from `seed_deg` toward the tool at `pos` with orientation `rot`
+        (3x3), within the URDF's limits: (joint angles in deg, position error in m, orientation
+        error in rad) where it stopped, which is the closest it got when the pose is out of
+        reach. Stops early once within `tol` (m, and 10 * tol rad)."""
         q = np.radians(np.asarray(seed_deg, dtype=float))
         lo, hi = np.radians(self.limits()).T
         n = len(q)
-        err = np.full(6, np.inf)
         pos, rot, eps, damping = np.asarray(pos, dtype=float), np.asarray(rot, dtype=float), 1e-6, 1e-3
         for _ in range(iters):
             err = self._error(self.forward(np.degrees(q)), pos, rot)
             if np.linalg.norm(err[:3]) < tol and np.linalg.norm(err[3:]) < 10 * tol:
-                return np.degrees(q)
+                break
             J = np.empty((6, n))
             for i in range(n):
                 dq = q.copy()
                 dq[i] += eps
                 J[:, i] = (err - self._error(self.forward(np.degrees(dq)), pos, rot)) / eps
             q = np.clip(q + J.T @ np.linalg.solve(J @ J.T + damping * np.eye(6), err), lo, hi)
-        raise ValueError(f"IK did not converge to {np.round(pos, 4).tolist()} "
-                         f"(residual {np.linalg.norm(err[:3]):.4f} m, {np.degrees(np.linalg.norm(err[3:])):.1f} deg)")
+        err = self._error(self.forward(np.degrees(q)), pos, rot)
+        return np.degrees(q), float(np.linalg.norm(err[:3])), float(np.linalg.norm(err[3:]))
+
+    def inverse(self, pos, rot, seed_deg, iters=200, tol=1e-4):
+        """Joint angles (deg) within the URDF's limits putting the tool at `pos` with
+        orientation `rot` (3x3), by damped least squares from `seed_deg` (closest). Raises
+        ValueError if it does not converge within `tol` (m, and 10 * tol rad)."""
+        q, pos_err, rot_err = self.closest(pos, rot, seed_deg, iters, tol)
+        if pos_err < tol and rot_err < 10 * tol:
+            return q
+        raise ValueError(f"IK did not converge to {np.round(np.asarray(pos, dtype=float), 4).tolist()} "
+                         f"(residual {pos_err:.4f} m, {np.degrees(rot_err):.1f} deg)")

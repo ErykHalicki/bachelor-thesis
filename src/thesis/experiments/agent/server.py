@@ -92,6 +92,8 @@ DEFAULTS = {
     "settle_s": 0.2,
     "gripper_s": 1.2,
     "max_wait_s": 30.0,
+    "ik_tol_m": 0.005,
+    "ik_tol_deg": 1.0,
     "show_max_side": 672,
     "jpeg_quality": 90,
     "judge": "auto",
@@ -257,8 +259,8 @@ class Harness:
         intrinsics = self._intrinsics(stereo)
         self.lenses = {name: (np.asarray(K, dtype=float), stereo[name][1].D if name in stereo else np.zeros(5))
                        for name, K in intrinsics.items()}
-        self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts,
-                       stereo=stereo, intrinsics=intrinsics)
+        self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts, stereo=stereo,
+                       intrinsics=intrinsics, distortion={name: D for name, (_, D) in self.lenses.items()})
         self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np\nimport cv2\nimport scipy",
                                timeout_s=float(opts.get("exec_timeout_s", 120.0)))
         self.lock = threading.RLock()
@@ -278,8 +280,7 @@ class Harness:
     def _intrinsics(self, stereo):
         """{camera: 3x3 K} for arm.camera_matrix(): a depth camera's from its stereo
         calibration (a ZED's factory file), others from robot.camera_calibration() where the
-        robot has one. Only intrinsics: where a camera sits relative to the arm is never
-        given, since a knocked camera or a loose mount would make it silently wrong."""
+        robot has one. Where a camera sits is agent.camera_poses (calibration.py), separately."""
         get = getattr(self.robot, "camera_calibration", None)
         out = {name: cal["K"] for name, cal in (get() if get else {}).items() if name in self.cameras}
         return {**out, **{name: s.K for name, (_, s) in stereo.items()}}
@@ -449,7 +450,9 @@ class Harness:
         except Exception as err:  # noqa: BLE001 - a status line must always come back
             return f"status unavailable: {err}"
         gripper = "n/a" if s["gripper"] is None else f"{s['gripper']:.2f}"
-        line = f"gripper {gripper} (1 open) | end effector xyz {s['end_effector']['xyz']} m rpy {s['end_effector']['rpy']} deg"
+        ee = s["end_effector"]
+        line = (f"gripper {gripper} (0 closed, 1 open) | end effector xyz {ee['xyz']} m rpy {ee['rpy']} deg, "
+                f"approach {ee['approach']}")
         return line
 
     def _frame(self, camera):
@@ -457,7 +460,14 @@ class Harness:
         return downscale(np.asarray(obs[camera], dtype=np.uint8), int(self.opts["show_max_side"]))
 
     def _views(self):
-        return [{"label": cam, "image": self._frame(cam)} for cam in self.cameras]
+        out = []
+        obs, _ = self.controller.latest_observation()
+        for cam in self.cameras:
+            h, w = np.asarray(obs[cam]).shape[:2]
+            image = self._frame(cam)
+            scaled = image.shape[:2] != (h, w)
+            out.append({"label": f"{cam}, scaled from {w}x{h}" if scaled else cam, "image": image})
+        return out
 
     def _jpeg(self, image):
         from PIL import Image
@@ -469,13 +479,19 @@ class Harness:
 
     def _encode(self, items):
         """[{label, image or jpeg}] as the model gets them: [{label, jpeg}], each image encoded
-        once at `jpeg_quality` (an item that is already JPEG is kept as it is), and the same
+        once at `jpeg_quality` (an item that is already JPEG is kept as it is) and its label
+        ending in its size, e.g. "zed_left (672x376)", and the same
         bytes saved under views/ beside the dataset, named by their hash. Returns (the items to
         send, [{label, path}] for the transcript)."""
+        from PIL import Image
+
         sent, refs = [], []
         for item in items:
             data = bytes(item["jpeg"]) if "jpeg" in item else self._jpeg(item["image"])
-            ref = {"label": item["label"]}
+            with Image.open(io.BytesIO(data)) as im:
+                width, height = im.size
+            label = f"{item['label']} ({width}x{height})"
+            ref = {"label": label}
             if self.record_root is not None:
                 rel = f"{VIEWS_DIR}/{hashlib.sha256(data).hexdigest()[:32]}.jpg"
                 path = Path(self.record_root) / rel
@@ -483,7 +499,7 @@ class Harness:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
                 ref["path"] = rel
-            sent.append({"label": item["label"], "jpeg": data})
+            sent.append({"label": label, "jpeg": data})
             refs.append(ref)
         return sent, refs
 

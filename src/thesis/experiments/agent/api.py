@@ -111,51 +111,81 @@ Python runs in a namespace that persists across calls within an episode. It hold
 
 arm.joint_names()                 joint names, in the order joint vectors use
 arm.cameras()                     camera names
-arm.state()                       {"joints": {name: deg}, "gripper": 0..1 (1 open), "end_effector": pose}
+arm.state()                       {"joints": {name: deg} as measured, "gripper": 0..1 (0 closed, 1 open),
+                                  "end_effector": pose}
 arm.limits()                      {"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m}, the box
-                                  the end effector must stay in, "speed_deg_s": the joint speed of a move at speed=1}
+                                  the end effector's position must stay in (not every orientation reaches all
+                                  of it), "speed_deg_s": the joint speed of a move at speed=1}
 arm.velocity()                    {name: deg/s} for the joints and the gripper, as the motors report it
 arm.torque()                      {name: N.m} for the joints and the gripper, as the motors report it;
                                   the gripper's rises when it squeezes something
-arm.camera(name)                  latest frame of that camera, numpy uint8 HxWx3, for your code to process
+arm.camera(name)                  latest frame of that camera, numpy uint8 HxWx3 in RGB order, for your code
+                                  to process (cv2 conversions from it are cv2.COLOR_RGB2...)
 arm.depth_cameras()               cameras with stereo depth (may be empty)
 arm.depth(name)                   depth in metres, float32 HxW aligned with arm.camera(name); NaN = unknown
-arm.points(name)                  3D points, float32 HxWx3 metres, aligned with arm.camera(name); NaN = unknown.
-                                  In that camera's own frame: x right, y down, z forward
-arm.camera_matrix(name)           3x3 pinhole intrinsics K: u = K[0][0]*x/z + K[0][2], v = K[1][1]*y/z + K[1][2];
-                                  raises for a camera whose intrinsics are unknown
+arm.points(name, frame="camera")  3D points, float32 HxWx3 metres, aligned with arm.camera(name); NaN = unknown.
+                                  frame="camera" is that camera's own frame (x right, y down, z forward);
+                                  frame="base" is the arm's base frame, for a calibrated camera
+arm.camera_matrix(name)           3x3 pinhole intrinsics K: u = K[0][0]*x/z + K[0][2], v = K[1][1]*y/z + K[1][2]
+                                  before lens distortion, which this formula leaves out: to go between
+                                  pixels and points use arm.project and arm.pixel_to_plane, which include it.
+                                  Raises for a camera whose intrinsics are unknown
+arm.calibrated_cameras()          cameras whose pose relative to the base is measured (may be empty)
+arm.camera_pose(name)             4x4 camera-to-base transform T: p_base = T[:3,:3] @ p_cam + T[:3,3]
+arm.project(name, xyz)            pixel [u, v] of a base-frame point (or a list of them) in that camera's
+                                  full frame, lens distortion included
+arm.pixel_to_plane(name, u, v, z)
+                                  base-frame [x, y, z] where the ray through pixel (u, v) of that camera's
+                                  full frame meets the horizontal plane at base-frame height z
 arm.fk(q=None)                    end effector pose for joint vector q (default: current joints)
-arm.ik(pose, seed=None)           {"q": [deg], "residual_m": float, "at_limit": [joint names]};
-                                  raises if the pose is unreachable. Does not move the arm
-arm.ik_line(start, end, n=20)     n joint vectors along the straight line between two poses
+arm.ik(pose, seed=None)           the closest the arm gets to pose: {"q": [deg], "reached": bool, "residual_m",
+                                  "residual_deg", "at_limit": [joints within 1 deg of a limit]}; reached is
+                                  whether q is within the harness's tolerance, which moves need too; the
+                                  residuals say how close it is. Does not move the arm
+arm.ik_line(start, end, n=20)     n joint vectors along the straight line between two poses; raises if a
+                                  point is out of reach
 arm.move_joints(q, relative=False, speed=None)
                                   move through one joint vector or a list of them (waypoints);
-                                  blocks until the arm arrives. `speed` scales the default (<= 1)
+                                  blocks until the commanded motion is done. `speed` scales the default (<= 1)
 arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None)
-                                  step the end effector from where it is: straight by dxyz (m), turning by
-                                  drpy (deg, about the frame's x, y, z); blocks until it arrives. The gripper
-                                  frame moves with it: x along the fingers toward their tips, y the way they
-                                  close, z = x cross y. frame="base" steps in the base frame instead
+                                  step the end effector from where it was commanded to be: straight by dxyz
+                                  (m), turning by drpy (deg, about the frame's x, y, z); blocks until the
+                                  commanded motion is done. The gripper frame moves with it: x along the
+                                  fingers toward their tips, y the way they close, z = x cross y.
+                                  frame="base" steps in the base frame instead
 arm.set_gripper(opening)          0 closed, 1 open; blocks until done
 arm.wait(seconds)                 hold still for that long, e.g. to let something settle
 show(view, crop=None, label=None) attach an image to this call's result so you can see it: a camera name
                                   (its latest frame) or any image array your code made, e.g. a colour map
-                                  of arm.depth() or a mask. Arrays are HxW or HxWx3 in RGB order (cv2 gives
-                                  BGR); uint8 is shown as it is, other numbers scaled from their min to their
-                                  max, NaN black. crop = [x0, y0, x1, y1] in pixels zooms in; label names it
+                                  of arm.depth() or a mask. Arrays are HxW or HxWx3 in RGB order, as
+                                  arm.camera gives them; uint8 is shown as it is, other numbers scaled from
+                                  their min to their max, NaN black. crop = [x0, y0, x1, y1] in pixels zooms
+                                  in; label names it. Every image you get is labelled with its size (WxH);
+                                  a crop's label also gives its box in the full frame, and an image scaled
+                                  down to be sent gives the size it was scaled from
 done(success, summary="")         end the episode, saying whether the directive was carried out
 np, cv2, scipy                    numpy, OpenCV and SciPy, already imported
 
-Where the cameras sit is not measured, and you do not need it: do not try to work out camera
-poses or calibrate anything. Instead, check what you do against the images as you go: move,
-look, correct (arm.move_ee steps from where the end effector is). Take a large move when you are
-sure where it should go, and smaller ones as you get close or when you are unsure. The first
-message may say roughly, in words, where each camera is and which way it points.
+A calibrated camera's pose is measured roughly: arm.points(name, "base"), arm.project and
+arm.pixel_to_plane turn what it sees into base-frame positions and back. Still
+check what you do against the images as you go: move, look, correct. Take a large move when
+you are sure where it should go, and smaller ones as you get close or when you are unsure. The
+first message may say roughly, in words, where each camera is and which way it points; for a
+calibrated camera, its measured pose takes precedence over those words.
 
 Joint vectors are lists of degrees in arm.joint_names() order, or {name: deg} dicts.
 A pose is {"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}: metres in the arm's base frame
-(x forward, y left, z up, origin at the base) and degrees. The end effector is the
-point midway between the two fingers, at their tips. A top-down grasp is rpy [0, 90, yaw], fingers closing along the yawed y axis.
+(x forward, y left, z up, origin at the base) and degrees, the rotation being
+Rz(yaw) @ Ry(pitch) @ Rx(roll) (drpy turns combine the same way). The end effector is the
+point midway between the two fingers, at their tips.
+A reported pose (arm.state(), arm.fk) also has "approach", the unit vector the fingers point
+along (the gripper's x) in the base frame. Near pitch +-90 (fingers vertical) roll and yaw are
+not separate: only yaw - roll (pitch +90) or yaw + roll (pitch -90) matters, so rpy that look
+far apart, such as [-25, 88, -26] and [0, 90, 0], are nearly the same pose; compare where the
+fingers point by "approach" rather than by rpy.
+
+The arm's measured joints (arm.state()) can differ from the commanded ones. A move starts from where the arm was commanded, not where it was measured, so
+sending the same target again moves nothing: to correct, command the target plus the difference.
 
 Every motion is checked before anything moves: joint limits, joint speed, and a workspace
 box on the end effector at every waypoint. A violation raises and the arm stays put.

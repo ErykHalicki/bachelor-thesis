@@ -66,13 +66,14 @@ Claude Code sessions are recorded like any other client's. Only the code and res
   arm.velocity() / arm.torque()   # per-joint velocity and torque, when the motors report them
   arm.limits()                    # joint limits, workspace box, max joint speed
   arm.camera(name)                # latest frame as numpy, for the code to process
-  arm.depth(name) / arm.points(name)   # stereo depth and a 3D point per pixel in the camera's frame (ZED pair, real or Genesis)
-  arm.camera_matrix(name)         # intrinsics; where a camera sits relative to the arm is never given
+  arm.depth(name) / arm.points(name, frame)   # stereo depth and a 3D point per pixel, camera or base frame (ZED pair, real or Genesis)
+  arm.camera_matrix(name)         # intrinsics
+  arm.camera_pose(name) / arm.project(name, xyz) / arm.pixel_to_plane(name, u, v, z)   # calibrated cameras (agent.camera_poses)
   arm.fk(q=None)                  # end effector pose for joints q (or current)
-  arm.ik(pose, seed=None)         # joints, residual, at-limit flags; raises if unreachable
+  arm.ik(pose, seed=None)         # the closest joints, reached, residuals, at-limit flags
   arm.ik_line(start, end, n)      # n joint waypoints along a straight Cartesian line
   arm.move_joints(q_or_waypoints, relative=False)
-  arm.move_ee(dxyz, drpy, frame="gripper")   # a straight step from where the end effector is, in the gripper's or the base frame
+  arm.move_ee(dxyz, drpy, frame="gripper")   # a straight step from where the end effector was commanded, in the gripper's or the base frame
   arm.set_gripper(opening)        # 0 closed, 1 open
   arm.wait(seconds)
   show(view, crop=None, label=None)   # put a camera view or any image array the code made into the model's context
@@ -232,6 +233,7 @@ Each line gives what the work does and how this project differs.
 - **Code and tool-calling agents for manipulation:**
   - Code as Policies, CaP-X/CaP-RL, Make Code as Policy Great Again;
   - Guava and RoboHarness-RL: GRPO with the simulator's success signal;
+  - PEAR (Tang et al., arXiv 2611.18562): critic-free GRPO with the simulator's success signal on a 27B reasoning model that writes the next end-effector pose as text, trained only in simulation (LIBERO, RoboDojo) and transferred zero-shot to a real dual-arm robot (18/30). We need neither a success signal nor identical resets, so RL can run on the real arm. PEAR's algorithm details come from a summary of its blog and still need checking against the paper;
   - VoLo and PAT: a VLM orchestrating VLAs.
 - **Critic-based RL on language agents:** MiRA (goal-conditioned critics for web agents), AgentPRM, DigiRL / Digi-Q, ArCHer. These critics are trained on returns from task rewards. DigiRL, Digi-Q and ArCHer are cited from memory and still need checking.
 - **Value or reward learning for real-robot VLAs:** DistAL, Learning from Hindsight, RL Token, ALOE.

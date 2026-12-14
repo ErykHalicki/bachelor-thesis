@@ -1,10 +1,10 @@
 # Agent harness: changes under consideration
 
-Status: proposed, none applied (2026-12-13).
+Status: applied 2026-12-13 (items 1–6), with the follow-ups listed under item 8.
 
 Source: the first real-robot Qwen4 episode run through the evaluation GUI (stack three cups, two goal images). It ended on the token budget at turn 14 of 60 without grasping anything. Each item below is something in the harness or the system prompt that misled the model. None of them are about the task itself. Ordered by how many turns each cost.
 
-## 1. Moves stop short, and nothing says so
+## 1. Commanded and measured joints can differ, and the docs don't say so
 
 What happened (turns 10–14):
 - `move_joints` to a top-down pose ended with `wrist_flex` at 82.7° instead of 86.1° and `elbow_flex` 2° short.
@@ -18,9 +18,7 @@ Cause:
 - `_execute` plays the trajectory and returns; it never checks arrival. The docs say "blocks until the arm arrives", which isn't true.
 
 Changes:
-- **Report the gap.** After a move, compare measured with commanded. If any joint is off by more than about 2°, say so in the result, e.g. `stopped short: wrist_flex 82.7 (commanded 86.1)`. Saying so also tells the model when it is pushing against something, which it needs for closed-loop work.
-- **Docs.** Replace "blocks until the arm arrives" with "blocks until the commanded motion finishes; the arm may settle short under load (see the result)".
-- **Optional:** expose `arm.state()["commanded"]` next to the measured joints.
+- **Docs only.** Replace "blocks until the arm arrives" with: "blocks until the commanded motion finishes. The arm's measured joints (arm.state()) can differ from the commanded ones by a few degrees, more under load. A move starts from where the arm was commanded, not where it was measured, so sending the same target again moves nothing: to correct, command the target plus the difference." The model already sees the measured joints and knows what it commanded, so it can work out the difference itself.
 - **Hardware, check separately:** the wrist position gains are low (`mit_kp` 8–9, against 45 on the shoulder and elbow). With the arm folded and the wrist near its 90° limit, a steady 3–4° error is plausible. Measure the steady-state error at a few top-down poses before deciding whether to raise the wrist gains or add an integral term.
 
 ## 2. IK raises instead of explaining
@@ -49,7 +47,7 @@ What happened (turns 10–13):
 - The prompt tells it to use `rpy [0, 90, yaw]` for top-down grasps, so it lands here every time.
 
 Changes:
-- **Report the finger direction.** Add a unit vector to every reported end-effector pose (`state()`, `fk`, the status line), e.g. `"fingers": [0, 0, -1]`, and possibly the closing axis as well. Both stay readable at any pitch.
+- **Report the approach vector.** Add to every reported end-effector pose (`state()`, `fk`, the status line) the unit vector the fingers point along, named after the standard n-o-a "approach" vector, e.g. `"approach": [0, 0, -1]`. It stays readable at any pitch.
 - **Prompt, one line:** near pitch ±90° roll and yaw trade off against each other; compare poses by the finger direction, or by `ik` residuals, rather than by rpy numbers.
 - **Optional:** make the reported rpy canonical near the singularity (put all of the rotation into yaw when |pitch| > 85°), so a top-down pose always reads `[0, ~90, yaw]`.
 
@@ -106,7 +104,16 @@ Change:
 - **Still to do:** load `agent.camera_poses` in the harness and expose the restored API to the model.
 - **Prompt:** replace the "do not work out camera poses or calibrate" paragraph with the calibrated API. Keep "check what you do against the images as you go", since extrinsics drift and grasps still need visual confirmation.
 
-## 7. Budgets (configuration, not code)
+## 7. Thinking budget (configuration, not code)
 
-- **Context:** at 32,768 tokens the episode ran out at turn 14, after one real move. Turns 1 and 5 each used the full 4096-token reasoning budget, and the images it showed add up. Raise the context, or count image tokens more tightly.
-- **Thinking:** `agent_servers.sbatch` / `agent_eval.sbatch` already set THINK 16384, but the running server (job 3241) was started with 4096. Resubmitting it applies the change. Larger thinking makes the context limit worse, so change the two together.
+- The context budget stays at 32,768 tokens.
+- `agent_servers.sbatch` / `agent_eval.sbatch` already set THINK 16384, but the running server (job 3241) was started with 4096; resubmitting it applies that.
+
+## 8. Follow-ups made while applying them
+
+- `move_ee` is documented as stepping from where the end effector was *commanded* to be, matching item 1.
+- `pixel_to_plane` takes `z` explicitly. The prompt makes no claim about what lies at any height.
+- The prompt gives no IK tolerance numbers: `reached` is "within the harness's tolerance" (`agent.ik_tol_m` 5 mm, `agent.ik_tol_deg` 1°).
+- `camera_matrix` says K leaves out lens distortion, and points to `project` / `pixel_to_plane`, which include it.
+- Image labels: a `show()` crop names its box in the full frame (`zed_left, crop [x0, y0, x1, y1] of 672x376 (100x50)`), and any image scaled down to be sent names the size it came from.
+- Camera notes in words give way to a calibrated camera's measured pose.

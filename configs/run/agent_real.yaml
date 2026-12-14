@@ -12,5 +12,5 @@ defaults:
 agent:
   cameras: [zed_left, wrist_cam]
   camera_notes:                # where the cameras sit now, in words; update when one moves
-    zed_left: above the arm and a little to its right (the base's -y side), facing the way the arm faces and tilted down at roughly 45 degrees below horizontal, like a head looking at the arm reaching out in front of it; the arm's forward (+x) runs away from the camera, up the image, its left (+y) is toward the image's left and its right (-y) toward the image's right, and the arm's base is near the bottom left
-    wrist_cam: on the gripper, behind the fingers and offset from them toward the gripper's +z, looking along the fingers toward their tips; it moves and turns with the gripper. Up in its image is roughly the gripper's +z, right its -y
+    zed_left: above the arm and a little to its right, facing the way the arm faces and tilted down; the arm's +x runs up the image and its +y toward the image's left
+    wrist_cam: on the gripper behind the fingers, looking along them toward their tips, and moving with the gripper; up in its image is roughly the gripper's +z, right its -y

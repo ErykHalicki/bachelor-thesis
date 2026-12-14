@@ -1,5 +1,6 @@
 """The camera geometry the agent harness hands the model: the simulated stereo pair, camera-frame
-points and intrinsics only. Where a camera sits relative to the arm is never given."""
+points, intrinsics, and for a calibrated camera (agent.camera_poses) its pose, base-frame points,
+projection and pixel rays."""
 
 from types import SimpleNamespace
 
@@ -44,10 +45,21 @@ def intrinsics():
     return np.array([[f, 0, (W - 1) / 2], [0, f, (H - 1) / 2], [0, 0, 1]])
 
 
-def make_arm(known, stereo=None):
+def make_arm(known, stereo=None, poses=None, distortion=None):
     image = np.zeros((H, W, 3), np.uint8)
     obs = {"a.pos": 0.0, "zed_left": image, "zed_right": image, "wrist_cam": image}
-    return Arm(FakeController(obs), FakeChain(), {}, ["zed_left", "wrist_cam"], {}, stereo=stereo, intrinsics=known)
+    return Arm(FakeController(obs), FakeChain(), {}, ["zed_left", "wrist_cam"], {"camera_poses": poses or {}},
+               stereo=stereo, intrinsics=known, distortion=distortion)
+
+
+def camera_pose():
+    """Above and behind the base, looking forward and 45 degrees down."""
+    forward = np.array([np.cos(np.radians(45)), 0.0, -np.sin(np.radians(45))])
+    right = np.array([0.0, -1.0, 0.0])
+    T = np.eye(4)
+    T[:3, :3] = np.stack([right, np.cross(forward, right), forward], axis=1)
+    T[:3, 3] = [-0.15, -0.12, 0.45]
+    return T
 
 
 def test_pinhole_pair_matches_the_rendered_cameras():
@@ -62,26 +74,52 @@ def test_pinhole_pair_matches_the_rendered_cameras():
     assert abs(centre[0]) < 2e-3 and abs(centre[1]) < 2e-3
 
 
-def test_points_stay_in_the_camera_frame():
+def test_points_are_in_the_camera_frame_and_the_base_frame_once_calibrated():
     cam = np.array([[[0.1, -0.05, 0.7], [0.0, 0.02, 0.65]]], np.float32)
-    arm = make_arm({}, stereo={"zed_left": ("zed_right", FakeStereo(cam))})
-    assert arm.depth_cameras() == ["zed_left"]
+    stereo = {"zed_left": ("zed_right", FakeStereo(cam))}
+    arm = make_arm({"zed_left": intrinsics()}, stereo=stereo)
+    assert arm.depth_cameras() == ["zed_left"] and arm.calibrated_cameras() == []
     assert np.allclose(arm.points("zed_left"), cam)
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError, match="not calibrated"):
         arm.points("zed_left", frame="base")
+    T = camera_pose()
+    arm = make_arm({"zed_left": intrinsics()}, stereo=stereo, poses={"zed_left": {"pose": T.tolist(), "calibrated": "x"}})
+    assert arm.calibrated_cameras() == ["zed_left"]
+    assert np.allclose(arm.camera_pose("zed_left"), T)
+    assert np.allclose(arm.points("zed_left", frame="base"), cam @ T[:3, :3].T + T[:3, 3], atol=1e-6)
+    with pytest.raises(ValueError, match="frame"):
+        arm.points("zed_left", frame="world")
 
 
-def test_only_intrinsics_are_known():
+def test_project_and_pixel_to_plane_invert_each_other_through_lens_distortion():
+    D = np.array([-0.17, 0.03, 0.0005, -0.0003, 0.0])
+    arm = make_arm({"zed_left": intrinsics()}, poses={"zed_left": camera_pose()}, distortion={"zed_left": D})
+    for xyz in ([0.3, 0.05, 0.0], [0.4, -0.1, 0.08]):
+        u, v = arm.project("zed_left", xyz)
+        assert np.allclose(arm.pixel_to_plane("zed_left", u, v, z=xyz[2]), xyz, atol=2e-3)
+    assert len(arm.project("zed_left", [[0.3, 0, 0], [0.35, 0, 0]])) == 2
+    with pytest.raises(ValueError, match="behind the camera"):
+        arm.project("zed_left", [-1.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="not calibrated"):
+        arm.project("wrist_cam", [0.3, 0, 0])
+
+
+def test_a_bad_camera_pose_is_refused_at_startup():
+    with pytest.raises(ValueError, match="rigid transform"):
+        make_arm({"zed_left": intrinsics()}, poses={"zed_left": np.ones((4, 4))})
+    with pytest.raises(ValueError, match="intrinsics are unknown"):
+        make_arm({}, poses={"zed_left": camera_pose()})
+    assert make_arm({}, poses={"top": np.ones((4, 4))}).calibrated_cameras() == [], "cameras the model lacks are ignored"
+
+
+def test_intrinsics_are_known_per_camera():
     arm = make_arm({"zed_left": intrinsics()})
     assert np.allclose(arm.camera_matrix("zed_left"), intrinsics(), atol=1e-4)
     with pytest.raises(ValueError, match="unknown"):
         arm.camera_matrix("wrist_cam")
-    handlers = set(arm.handlers())
-    for gone in ("camera_pose", "project", "pixel_to_plane", "calibrated_cameras"):
-        assert f"arm.{gone}" not in handlers
 
 
-def test_the_harness_passes_intrinsics_from_stereo_and_sim_but_never_poses():
+def test_the_harness_passes_intrinsics_from_stereo_and_sim():
     robot = SimpleNamespace(camera_calibration=lambda: {
         "wrist_cam": {"K": np.eye(3), "pose": np.eye(4), "link": "end_link"},
         "zed_left": {"K": np.eye(3) * 2, "pose": np.eye(4), "link": None},
@@ -94,8 +132,7 @@ def test_the_harness_passes_intrinsics_from_stereo_and_sim_but_never_poses():
 
 
 def test_the_prompt_gives_no_task_scene_or_camera_placement():
-    for word in ("camera_pose", "pixel_to_plane", "arm.project", 'points(name, frame', "table", "cube", "task notes",
-                 "zed", "wrist_cam", "seen from"):
+    for word in ("table", "cube", "task notes", "zed", "wrist_cam", "seen from"):
         assert word not in SYSTEM_PROMPT
 
 
@@ -117,16 +154,43 @@ def test_show_takes_any_image_array():
     arm = make_arm({})
     depth = np.array([[0.5, 1.0], [np.nan, 1.5]], np.float32)
     assert arm.show(depth, label="depth") == "shown depth"
-    assert arm.show(np.zeros((4, 6, 3), np.uint8), crop=[0, 0, 3, 2]) == "shown image [0, 0, 3, 2]"
+    assert arm.show(np.zeros((4, 6, 3), np.uint8), crop=[0, 0, 3, 2]) == "shown image, crop [0, 0, 3, 2] of 6x4"
     assert arm.show("zed_left") == "shown zed_left"
     shown, _ = arm.end_call()
     grey = shown[0]["image"]
     assert grey.shape == (2, 2, 3) and grey.dtype == np.uint8
     assert grey[0, 0, 0] == 0 and grey[1, 1, 0] == 255 and grey[1, 0, 0] == 0 and grey[0, 1, 0] == 128
     assert shown[1]["image"].shape == (2, 3, 3)
-    assert [s["label"] for s in shown] == ["depth", "image [0, 0, 3, 2]", "zed_left"]
+    assert [s["label"] for s in shown] == ["depth", "image, crop [0, 0, 3, 2] of 6x4", "zed_left"]
     assert np.array_equal(to_rgb(np.ones((2, 2), bool)), np.full((2, 2, 3), 255, np.uint8))
     assert to_rgb(np.zeros((2, 2, 4), np.uint8)).shape == (2, 2, 3)
     for bad in ("not a camera", np.zeros((2, 2, 2)), np.zeros(5), np.array([["a"]]), None):
         with pytest.raises(ValueError):
             arm.show(bad)
+
+
+def test_every_image_the_model_gets_is_labelled_with_its_size():
+    fake = SimpleNamespace(opts={"jpeg_quality": 90}, record_root=None)
+    fake._jpeg = lambda image: Harness._jpeg(fake, image)
+    upload = Harness._jpeg(fake, np.zeros((20, 30, 3), np.uint8))
+    sent, refs = Harness._encode(fake, [{"label": "zed_left", "image": np.zeros((H, W, 3), np.uint8)},
+                                        {"label": "goal 1: stacked", "jpeg": upload}])
+    assert [s["label"] for s in sent] == ["zed_left (672x376)", "goal 1: stacked (30x20)"]
+    assert [r["label"] for r in refs] == [s["label"] for s in sent]
+
+
+def test_the_status_line_spells_out_the_gripper_and_the_fingers():
+    state = {"gripper": 0.008, "end_effector": {"xyz": [0.26, 0.0, 0.2], "rpy": [0.0, 90.0, 0.0],
+                                                 "approach": [0.0, 0.0, -1.0]}}
+    line = Harness._status_line(SimpleNamespace(arm=SimpleNamespace(state=lambda: state)))
+    assert line.startswith("gripper 0.01 (0 closed, 1 open)")
+    assert line.endswith("deg, approach [0.0, 0.0, -1.0]")
+
+
+def test_a_shown_crop_or_scaled_image_says_what_it_came_from():
+    arm = make_arm({})
+    arm.show("zed_left", crop=[10, 20, 110, 70])
+    arm.show(np.zeros((800, 1600), np.uint8), label="mask")
+    arm.show("wrist_cam", label="wrist")
+    labels = [s["label"] for s in arm.shown]
+    assert labels == ["zed_left, crop [10, 20, 110, 70] of 672x376", "mask, scaled from 1600x800", "wrist"]

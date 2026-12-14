@@ -72,3 +72,30 @@ def test_a_step_out_of_the_workspace_raises_and_nothing_moves(arm):
     assert arm.controller.played == []
     with pytest.raises(ValueError, match="frame"):
         arm.move_ee([0, 0, 0.01], frame="camera")
+
+
+def test_ik_gives_the_closest_pose_and_what_stops_it(arm):
+    down = [0, 90, 0]
+    near = arm.ik({"xyz": [0.26, 0.0, 0.15], "rpy": down})
+    assert near["reached"] and near["residual_m"] < 1e-3 and near["at_limit"] == []
+    high = arm.ik({"xyz": [0.26, 0.0, 0.27], "rpy": down})
+    assert not high["reached"] and high["residual_m"] > 0.01 and "wrist_flex" in high["at_limit"]
+
+
+def test_a_pose_within_the_tolerance_counts_as_reached(arm):
+    edge = arm.ik({"xyz": [0.26, 0.0, 0.20], "rpy": [0, 90, 0]})
+    assert edge["reached"] and 1e-3 < edge["residual_m"] <= arm.ik_tol_m, "4 mm off at the wrist's limit still counts"
+    assert not arm.ik({"xyz": [0.26, 0.0, 0.203], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
+
+
+def test_an_out_of_reach_step_names_the_joint_at_its_limit_and_does_not_move(arm):
+    with pytest.raises(ValueError, match=r"out of reach: .* cm and .* deg off, with wrist_flex at its limit"):
+        arm.move_ee([0, 0, 0.13], frame="base")
+    assert arm.controller.played == []
+
+
+def test_a_reported_pose_says_where_the_fingers_point(arm):
+    ee = arm.state()["end_effector"]
+    np.testing.assert_allclose(ee["approach"], [0, 0, -1], atol=1e-3)
+    assert set(ee) == {"xyz", "rpy", "approach"}
+
