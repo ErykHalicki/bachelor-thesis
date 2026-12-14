@@ -137,8 +137,7 @@ tr.mine td { background: var(--lavender-tint); }
     <h2>Camera calibration</h2>
     <div class="note">Close the gripper and pose the arm, take a frame, and click the point between the fingertips.
       Repeat at 6 or more poses spread over the workspace and its heights, then solve: in any new frame the pink
-      cross should sit between the fingertips. Save writes the pose into configs/run/agent_real.yaml; commit it and
-      pull it on the rig.</div>
+      cross should sit between the fingertips. Save keeps the pose on the harness, which uses it at once.</div>
     <div class="row"><select id="calib-camera"></select><button id="calib-take">Take frame</button>
       <button id="calib-undo" class="quiet">Undo</button><button id="calib-solve" class="quiet">Solve</button>
       <button id="calib-save" class="primary">Save</button></div>

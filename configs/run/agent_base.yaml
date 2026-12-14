@@ -29,5 +29,5 @@ agent:
   ik_tol_m: 0.005              # an IK solution counts as reaching a pose within this distance...
   ik_tol_deg: 1.0              # ...and this turn; otherwise arm.ik says reached: false and moves refuse it
   camera_notes: {}             # {camera: words}: roughly where each camera sits and points, no numbers; shown with each episode's first observation
-  camera_poses: {}             # {camera: {pose: 4x4 camera-to-base, metres, calibrated: when and how well}}, written by scripts/agent/calibrate_camera.py; the model gets them through arm.camera_pose, points(frame="base"), project and pixel_to_plane
+  camera_poses: {}             # {camera: {pose: 4x4 camera-to-base, metres, calibrated: when and how well}}, from configs/calibration/cameras.yaml, which the harness writes when a camera is calibrated (calibrate_camera.py, the GUI); the model gets them through arm.camera_pose, points(frame="base"), project and pixel_to_plane
   judge: auto                  # who gives each episode its verdict (next.success): robot (privileged.task_success, passed on by the client) or client; none records no outcome columns; auto = robot if it can check, else client

@@ -437,7 +437,7 @@ class App:
                 cal.solve()
                 message = "take a frame anywhere: the pink cross should sit between the fingertips"
             elif op == "save":
-                message = f"written to {cal.save()}: commit it and pull it on the rig"
+                message = f"saved on the harness ({cal.save()}): the model has it from the next call on"
             elif op != "status":
                 raise ValueError(f"unknown calibration step {op!r}")
             image = cal.view()

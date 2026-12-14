@@ -10,7 +10,7 @@ In the window:
   u        undo the last point
   s        solve (6+ points over the workspace and its heights); the pink cross is where the
            solution puts the end effector: take a new frame anywhere to check it lands on the fingertips
-  w        write agent.camera_poses.<camera> into configs/run/agent_real.yaml (commit it, pull on the rig)
+  w        save the pose on the harness (its configs/calibration/cameras.yaml); the model has it at once
   h        home the arm
   q / Esc  quit (a limp arm is held first)
 
@@ -23,7 +23,7 @@ import argparse
 import cv2
 import numpy as np
 
-from thesis.experiments.agent.calibration import CONFIG, Calibration
+from thesis.experiments.agent.calibration import Calibration
 from thesis.experiments.agent.gui import Link, Settings
 
 WINDOW = "camera calibration"
@@ -45,7 +45,6 @@ def main(argv=None):
     parser.add_argument("--harness", default=Settings().data["last"].get("harness"),
                         help="the harness's HOST:PORT (default: the GUI's last one)")
     parser.add_argument("--camera", default="zed_left")
-    parser.add_argument("--config", default=str(CONFIG), help="the run config to write the pose into")
     parser.add_argument("--zoom", type=float, default=2.0, help="window scale, for precise clicks")
     args = parser.parse_args(argv)
     if not args.harness:
@@ -85,7 +84,7 @@ def main(argv=None):
             elif key == ord("s"):
                 act(lambda: cal.solve() and "solved: take a frame anywhere to check the pink cross")
             elif key == ord("w"):
-                act(lambda: f"written to {cal.save(args.config)}")
+                act(lambda: f"saved on the harness: {cal.save()}")
             elif key == ord("p") and can_pose:
                 def toggle():
                     nonlocal compliant

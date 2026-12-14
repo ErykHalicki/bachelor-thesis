@@ -630,6 +630,24 @@ class Harness:
         return {"image": np.ascontiguousarray(obs[camera], dtype=np.uint8), "xyz": [float(v) for v in xyz],
                 "K": K.tolist(), "D": [float(v) for v in D]}
 
+    def save_camera_pose(self, camera, pose, calibrated=""):
+        """Keep `camera`'s calibrated camera-to-base `pose` (4x4): written to this machine's
+        calibration file (calibration.CALIBRATION_FILE, included as agent.camera_poses) and
+        given to the model from the next call on. Only between episodes. Returns {"path",
+        "calibrated_cameras"}."""
+        from .calibration import write_camera_pose
+
+        if camera not in self.lenses:
+            raise ValueError(f"camera {camera!r} cannot be calibrated; can: {sorted(self.lenses)}")
+        with self.lock:
+            if self.active:
+                raise RuntimeError("cameras cannot be calibrated during an episode")
+            entry = {"calibrated": str(calibrated), "pose": np.asarray(pose, dtype=float).tolist()}
+            self.arm.poses.update(self.arm._camera_poses({camera: entry}))
+            path = write_camera_pose(camera, entry["pose"], entry["calibrated"])
+            print(f"camera pose of {camera} saved to {path}", flush=True)
+            return {"path": str(path), "calibrated_cameras": self.arm.calibrated_cameras()}
+
     def pose_by_hand(self, on):
         """On: the arm goes limp (gravity still carried) so it can be moved by hand, the gripper
         too; off: it holds where it was let go. Only between episodes, on a robot that provides
@@ -908,7 +926,7 @@ class AgentSession:
 
     METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "finish_episode",
                "discard_episode", "stop", "interrupt", "status", "describe", "datasets", "open_dataset", "dataset_info",
-               "capture", "pose_by_hand", "home", "calibration_sample")
+               "capture", "pose_by_hand", "home", "calibration_sample", "save_camera_pose")
 
     def __init__(self, harness, body):
         self.harness = harness

@@ -88,7 +88,7 @@ Change:
   - `arm.pixel_to_plane(name, u, v, z)`.
 
   Recover them from `git show 14a291e -- src/thesis/experiments/agent/arm.py`.
-- **Where the pose lives:** `agent.camera_poses` in `configs/run/agent_real.yaml` (`{camera: {pose: 4x4 camera-to-base, calibrated: date, points, error}}`), next to `camera_notes`, its description in words. Genesis knows its camera poses already.
+- **Where the pose lives:** `configs/calibration/cameras.yaml` on the harness machine, which git ignores (`{camera: {calibrated, pose}}`, `# @package agent.camera_poses`). `run=agent_real` includes it as an optional default, so without the file there are simply no calibrated cameras. The harness writes it itself when a calibration is saved (`Harness.save_camera_pose`) and gives the model the pose from the next call on, so nothing has to be synced or restarted. Genesis knows its camera poses already.
 - **Measuring the real ZED (done, 2026-12-13): click calibration.**
   - Close the gripper and pose the arm by hand. Take a frame, then click the point between the fingertips, which is the end effector whose base-frame position the harness knows.
   - Repeat at 6+ poses spread over the workspace and its heights. `cv2.solvePnP` (SQPnP, then LM refinement) uses the ZED's raw left K and distortion, the frame `arm.points()` is in.
@@ -99,7 +99,7 @@ Change:
     - the GUI's **Calibrate camera** button;
     - `src/thesis/scripts/agent/calibrate_camera.py` (an OpenCV window, 2× zoom).
 
-    Both front ends run on the Mac. They write the Mac's `agent_real.yaml`, which is then committed and pulled on zima.
+    Both front ends run on the Mac; Save hands the pose to the harness.
 - **Knocked camera:** recalibrate when targets start missing; it takes a minute. If wanted, a one-click check at episode start can compare against the projected end effector.
 - **Still to do:** load `agent.camera_poses` in the harness and expose the restored API to the model.
 - **Prompt:** replace the "do not work out camera poses or calibrate" paragraph with the calibrated API. Keep "check what you do against the images as you go", since extrinsics drift and grasps still need visual confirmation.

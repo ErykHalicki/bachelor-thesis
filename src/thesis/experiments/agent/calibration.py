@@ -1,11 +1,12 @@
 """Where a camera sits relative to the arm's base, found by clicking: pose the arm, take a
 frame, click the point between the fingertips (the end effector, whose base-frame position
 the harness knows from the joints), and repeat at 6 or more poses spread over the workspace
-and its heights. cv2.solvePnP then gives the camera-to-base pose, written to the rig's
-config (agent.camera_poses in configs/run/agent_real.yaml).
+and its heights. cv2.solvePnP then gives the camera-to-base pose.
 
-The harness serves the frames and positions (Harness.calibration_sample); the clicking
-happens on this machine, in the GUI's calibration card or scripts/agent/calibrate_camera.py.
+The harness serves the frames and positions (Harness.calibration_sample) and keeps the result
+(Harness.save_camera_pose): it writes CALIBRATION_FILE on its own machine, which the run
+config includes as agent.camera_poses, and the model has it from the next call on. The
+clicking happens on the client, in the GUI's calibration card or scripts/agent/calibrate_camera.py.
 """
 
 import datetime
@@ -18,7 +19,10 @@ import yaml
 from thesis.utils.stream.style import GREEN, PINK
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-CONFIG = REPO_ROOT / "configs" / "run" / "agent_real.yaml"
+# the rig's own camera poses, beside the configs but ignored by git; agent_real.yaml includes it
+CALIBRATION_FILE = REPO_ROOT / "configs" / "calibration" / "cameras.yaml"
+HEADER = ("# @package agent.camera_poses\n# camera-to-base 4x4 poses (metres), written by the harness when a camera is calibrated\n"
+          "# (experiments/agent/calibration.py); this machine's own file, ignored by git")
 MIN_POINTS = 6
 
 
@@ -65,32 +69,27 @@ def project(pose, xyz, K, D):
     return uv.reshape(2)
 
 
+def read_camera_poses(path=None):
+    """{camera: {"calibrated", "pose"}} from the calibration file (empty if there is none)."""
+    path = Path(path or CALIBRATION_FILE)
+    return dict((yaml.safe_load(path.read_text()) or {}) if path.is_file() else {})
+
+
 def write_camera_pose(camera, pose, calibrated, path=None):
-    """Set agent.camera_poses.<camera> in the run config at `path`, keeping the rest of the
-    file (its comments too) as it is. `path` defaults to CONFIG."""
-    path = Path(path or CONFIG)
-    text = path.read_text()
-    poses = dict(((yaml.safe_load(text) or {}).get("agent") or {}).get("camera_poses") or {})
-    poses[camera] = {"calibrated": calibrated, "pose": [[round(float(v), 6) for v in row] for row in np.asarray(pose)]}
-    block = ["  camera_poses:                # camera-to-base 4x4 (metres), from scripts/agent/calibrate_camera.py; redo when a camera moves"]
+    """Set `camera`'s pose in the calibration file at `path` (default CALIBRATION_FILE), keeping
+    the other cameras'. The file is this machine's own (git ignores it); the run config
+    includes it as agent.camera_poses."""
+    path = Path(path or CALIBRATION_FILE)
+    poses = read_camera_poses(path)
+    poses[str(camera)] = {"calibrated": str(calibrated), "pose": [[round(float(v), 6) for v in row] for row in np.asarray(pose)]}
+    lines = [HEADER]
     for name, entry in sorted(poses.items()):
-        block += [f"    {name}:", f"      calibrated: {entry['calibrated']}", "      pose:"]
-        block += [f"        - [{', '.join(f'{v:.6f}' for v in row)}]" for row in entry["pose"]]
-    lines = text.splitlines()
-    if "agent:" not in lines:
-        raise ValueError(f"{path} has no agent: section")
-    start = lines.index("agent:")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i] and not lines[i].startswith(" ")), len(lines))
-    old = next((i for i in range(start + 1, end) if lines[i].startswith("  camera_poses:")), None)
-    if old is None:
-        at = end
-        while at > start + 1 and not lines[at - 1].strip():
-            at -= 1
-        lines[at:at] = block
-    else:
-        stop = next((i for i in range(old + 1, end) if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) <= 2), end)
-        lines[old:stop] = block
-    path.write_text("\n".join(lines) + "\n")
+        lines += [f"{name}:", f"  calibrated: {entry['calibrated']}", "  pose:"]
+        lines += [f"    - [{', '.join(f'{v:.6f}' for v in row)}]" for row in entry["pose"]]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(path)
     return path
 
 
@@ -138,13 +137,15 @@ class Calibration:
         self.solution = solve([p["xyz"] for p in self.points], [p["uv"] for p in self.points], self.K, self.D)
         return self.solution
 
-    def save(self, path=None):
+    def save(self):
+        """Hand the solved pose to the harness, which writes it to its calibration file and
+        gives it to the model from the next call on. Returns the file's path there."""
         if self.solution is None:
             self.solve()
         s = self.solution
         calibrated = (f"{datetime.date.today().isoformat()}, {len(self.points)} points, "
                       f"{s['rms_px']:.1f} px rms ({s['rms_mm']:.1f} mm)")
-        return write_camera_pose(self.camera, s["pose"], calibrated, path)
+        return self.link.call("save_camera_pose", self.camera, np.asarray(s["pose"]).tolist(), calibrated)["path"]
 
     def status(self):
         """One line on where the calibration stands."""

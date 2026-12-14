@@ -27,3 +27,4 @@ scratch/
 data/
 weights/
 src/thesis/scripts/b601/.env
+configs/calibration/cameras.yaml

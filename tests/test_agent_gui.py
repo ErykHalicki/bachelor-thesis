@@ -43,6 +43,10 @@ class FakeHarness:
         return {"image": np.full((376, 672, 3), 200, np.uint8), "xyz": list(CALIB_XYZ[self.samples % len(CALIB_XYZ)]),
                 "K": CALIB_K.tolist(), "D": [0.0] * 5}
 
+    def save_camera_pose(self, camera, pose, calibrated=""):
+        self.saved_pose = (camera, pose, calibrated)
+        return {"path": "/rig/configs/calibration/cameras.yaml", "calibrated_cameras": [camera]}
+
     def datasets(self):
         return ["local/old"]
 
@@ -329,13 +333,10 @@ def test_pose_toggles_from_the_live_flags_and_home_holds_the_arm(served):
     assert wait_for(lambda: app.state()["about"]["compliant"] is False)
 
 
-def test_the_calibration_card_clicks_solves_and_saves(served, tmp_path, monkeypatch):
+def test_the_calibration_card_clicks_solves_and_saves_on_the_harness(served):
     from thesis.experiments.agent import calibration
 
     harness, app, address = served
-    config = tmp_path / "agent_real.yaml"
-    config.write_text("agent:\n  cameras: [front]\n")
-    monkeypatch.setattr(calibration, "CONFIG", config)
     app.connect(address)
     assert app.state()["about"]["calibratable"] == ["front"]
     for xyz in CALIB_XYZ:
@@ -343,8 +344,6 @@ def test_the_calibration_card_clicks_solves_and_saves(served, tmp_path, monkeypa
         app.calibrate("click", "front", *calibration.project(CALIB_POSE, xyz, CALIB_K, np.zeros(5)))
     out = app.calibrate("solve", "front")
     assert "6 points" in out["status"] and "rms 0.0 px" in out["status"]
-    assert "written to" in app.calibrate("save", "front")["message"]
-    import yaml
-
-    pose = yaml.safe_load(config.read_text())["agent"]["camera_poses"]["front"]["pose"]
-    assert np.allclose(pose, CALIB_POSE, atol=1e-4)
+    assert "/rig/configs/calibration/cameras.yaml" in app.calibrate("save", "front")["message"]
+    camera, pose, calibrated = harness.saved_pose
+    assert camera == "front" and np.allclose(pose, CALIB_POSE, atol=1e-4) and "6 points" in calibrated
