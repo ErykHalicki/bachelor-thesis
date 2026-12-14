@@ -388,7 +388,7 @@ def test_gravity_torques_reports_what_the_follower_is_applying(monkeypatch):
 def test_set_compliant_swaps_in_its_gains_and_restores_the_ones_before(gripper_mode, limp):
     """What pose_by_hand and gravity_compensation.py both float the arm with: kp to
     compliant_kp, kd to compliant_kd, on the joints MIT drives (a FORCE_POS gripper
-    keeps its own), and back to whatever the gains were, idempotently both ways."""
+    keeps its own gains, its force cap dropping to compliant_gripper_torque_ratio), and back to whatever the gains were, idempotently both ways."""
     bot = RebotB601Follower(RebotB601FollowerRobotConfig(
         port="/dev/null", id="t", control_mode="mit", gripper_control_mode=gripper_mode,
         compliant_kp=0.5, compliant_kd=0.9))
@@ -400,8 +400,10 @@ def test_set_compliant_swaps_in_its_gains_and_restores_the_ones_before(gripper_m
     for name in MOTORS:
         expected = (0.5, 0.9) if name in limp else (before[0][name], before[1][name])
         assert (kp[name], kd[name]) == pytest.approx(expected), name
+    ratio = bot._gripper_ratio_shared.value
+    assert ratio == (0.0 if gripper_mode == "force_pos" else bot.config.gripper_torque_ratio)
     bot.set_compliant(False)
-    assert bot.get_mit_gains() == before
+    assert bot.get_mit_gains() == before and bot._gripper_ratio_shared.value == bot.config.gripper_torque_ratio
     bot.set_compliant(False)
     assert bot.get_mit_gains() == before
 
