@@ -303,7 +303,7 @@ function render() {
   $("pose-note").textContent = about.compliant ? "the arm is limp: move it, then hold it" : "";
   const calibratable = about.calibratable || [];
   $("calibrate").classList.toggle("hidden", !calibratable.length);
-  if (!calibratable.length) $("calib-card").classList.add("hidden");
+  if (!calibratable.length || ["running", "aborting", "busy"].includes(phase)) $("calib-card").classList.add("hidden");
   if ($("calib-camera").dataset.sig !== calibratable.join(",")) {
     $("calib-camera").dataset.sig = calibratable.join(",");
     $("calib-camera").replaceChildren(...calibratable.map(c => { const o = el("option", null, c); o.value = c; return o; }));
