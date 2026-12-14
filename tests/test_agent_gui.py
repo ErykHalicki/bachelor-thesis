@@ -53,6 +53,11 @@ class FakeHarness:
         self.compliant = bool(on)
         return {"compliant": self.compliant}
 
+    def home(self):
+        self.calls.append(("home",))
+        self.compliant = False
+        return {"compliant": False}
+
     def start_episode(self, directive, goals=None, seed=None, camera_notes=None, player=None):
         self.calls.append(("start_episode", directive, goals, player))
         self.active, self.generation, self.live_log = True, self.generation + 1, [{"kind": "start", "episode_index": 0,
@@ -299,3 +304,16 @@ def test_claude_code_plays_through_the_mcp_kind_and_is_nudged(served, tmp_path, 
     logged = [c for c in harness.calls if c[0] == "log_message"]
     assert logged == [("log_message", "assistant"), ("log_message", "user")]
     assert {"kind": "delta", "style": "content", "text": "Looking."} in harness.live_log
+
+
+def test_pose_toggles_from_the_live_flags_and_home_holds_the_arm(served):
+    harness, app, address = served
+    app.connect(address)
+    app.pose(True)
+    assert wait_for(lambda: app.state()["about"]["compliant"] is True)
+    harness.compliant = False
+    assert wait_for(lambda: app.state()["about"]["compliant"] is False), "the page follows the harness, not its first describe()"
+    app.pose(True)
+    app.home()
+    assert ("home",) in harness.calls and not harness.compliant
+    assert wait_for(lambda: app.state()["about"]["compliant"] is False)

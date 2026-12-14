@@ -29,7 +29,7 @@ header .health { display: flex; gap: 14px; }
 #message.error { color: #8a2240; }
 main { display: grid; grid-template-columns: 430px 1fr; gap: 18px; align-items: start; }
 main.watch { grid-template-columns: 1fr; }
-main.watch #controls { display: none; }
+main.watch #controls, main.watch #episode-card { display: none; }
 #controls { display: flex; flex-direction: column; gap: 14px; }
 #live { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .row { display: flex; gap: 6px; align-items: center; margin: 5px 0; }
@@ -95,18 +95,22 @@ tr.mine td { background: var(--lavender-tint); }
 <section id="controls">
   <div class="card">
     <h2>Servers</h2>
-    <div class="row"><label class="small">harness</label><input id="harness" list="l-harness" placeholder="host:port">
+    <div class="row"><label class="small">harness</label><select id="harness-sel"></select>
+      <input id="harness" class="hidden" placeholder="host:port">
       <button id="connect">Connect</button></div>
     <div class="row"><label class="small">model</label>
       <select id="backend"><option value="llama">llama.cpp</option><option value="openrouter">OpenRouter</option>
         <option value="claude">Claude Code</option></select></div>
-    <div class="row"><label class="small">endpoint</label><input id="endpoint" list="l-endpoint"></div>
-    <div class="row"><label class="small">name</label><input id="model" list="l-model"></div>
+    <div class="row"><label class="small">endpoint</label><select id="endpoint-sel"></select>
+      <input id="endpoint" class="hidden" placeholder="http://host:port/v1"></div>
+    <div class="row"><label class="small">name</label><select id="model-sel"></select>
+      <input id="model" class="hidden" placeholder="model name"></div>
     <div id="robot" class="note"></div>
   </div>
   <div class="card">
     <h2>Dataset</h2>
-    <div class="row"><input id="repo" list="l-repo" placeholder="local/agent_real"><button id="open">Open</button></div>
+    <div class="row"><select id="repo-sel"></select><input id="repo" class="hidden" placeholder="local/agent_real">
+      <button id="open">Open</button></div>
     <div id="dataset-line" class="note">no dataset open</div>
   </div>
   <div class="card">
@@ -122,10 +126,12 @@ tr.mine td { background: var(--lavender-tint); }
       <button id="render" class="quiet hidden">Render</button>
       <button id="upload" class="quiet">Upload</button><input id="file" type="file" accept="image/*" class="hidden">
     </div>
-    <div class="row hidden" id="pose-row"><button id="pose" class="quiet">Pose by hand</button>
-      <span class="note" id="pose-note"></span></div>
+    <div class="row" id="pose-row"><button id="pose" class="quiet">Pose by hand</button>
+      <button id="home" class="quiet">Home</button><span class="note" id="pose-note"></span></div>
   </div>
-  <div class="card">
+</section>
+<section id="live">
+  <div class="card" id="episode-card">
     <h2>Episode</h2>
     <div class="buttons" id="b-idle"><button id="start" class="primary">Start episode</button></div>
     <div class="buttons hidden" id="b-running"><button id="abort" class="danger">Abort</button></div>
@@ -139,15 +145,13 @@ tr.mine td { background: var(--lavender-tint); }
       <div class="grid2">
         <label>context budget (tokens)<input id="a-token_budget" type="number"></label>
         <label>max turns<input id="a-max_turns" type="number"></label>
-        <label>text-only replies in a row<input id="a-max_text_only" type="number"></label>
+        <label>Maximum text-only replies in a row<input id="a-max_text_only" type="number"></label>
         <label>max reply tokens<input id="a-max_reply_tokens" type="number"></label>
       </div>
       <label class="small" style="display:block;margin-top:6px">sampling (JSON)<input id="a-sampling" style="width:100%"></label>
       <div class="note" style="margin-top:4px">reasoning effort is always xhigh</div>
     </details>
   </div>
-</section>
-<section id="live">
   <div class="card"><h2>Cameras</h2><div id="cameras"><div class="note">not connected</div></div></div>
   <div class="card" id="budget-card">
     <div id="budget">
@@ -157,12 +161,11 @@ tr.mine td { background: var(--lavender-tint); }
     </div>
   </div>
   <div class="card"><h2>Transcript</h2><div id="transcript"><div class="note">waiting for an episode</div></div></div>
-  <div class="card"><h2>State</h2><div id="chart-toggles"></div><div id="charts"></div></div>
   <div class="card"><h2>This session</h2><div class="scroll"><table id="history"></table></div></div>
   <div class="card"><h2>Dataset</h2><div id="dataset-summary" class="note"></div><div class="scroll"><table id="episodes"></table></div></div>
+  <div class="card"><h2>State</h2><div id="chart-toggles"></div><div id="charts"></div></div>
 </section>
 </main>
-<datalist id="l-harness"></datalist><datalist id="l-endpoint"></datalist><datalist id="l-model"></datalist><datalist id="l-repo"></datalist>
 <script>
 const WATCH_ONLY = __WATCH_ONLY__;
 const SERIES = __SERIES__;
@@ -181,37 +184,62 @@ async function post(name, body) {
     if (!out.ok) { say(out.error, true); return null; }
     say("");
     await refresh();
-    return out.result === undefined ? true : out.result;
+    return out.result ?? true;
   } catch (e) { say(String(e), true); return null; }
 }
 
-function fillList(id, values) {
-  const list = $(id); list.replaceChildren();
-  for (const v of values || []) { const o = el("option"); o.value = v; list.appendChild(o); }
+
+// A dropdown of known values, its last entry "new…" showing a text box for one not listed.
+const NEW = "\u0000new";
+function combo(name, values, current) {
+  const sel = $(name + "-sel"), box = $(name);
+  values = [...new Set(values.filter(Boolean))];
+  const prev = sel.value, sig = JSON.stringify(values);
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    sel.replaceChildren(...values.map(v => { const o = el("option", null, v); o.value = v; return o; }),
+                        Object.assign(el("option", null, "new…"), {value: NEW}));
+  }
+  if (current === undefined) {
+    sel.value = prev === NEW || values.includes(prev) ? prev : (values[0] ?? NEW);
+  } else {
+    sel.value = current && values.includes(current) ? current : (current || !values.length ? NEW : values[0]);
+    if (sel.value === NEW) box.value = current || "";
+  }
+  box.classList.toggle("hidden", sel.value !== NEW);
+}
+function val(name) { const sel = $(name + "-sel"); return (sel.value === NEW ? $(name).value : sel.value || "").trim(); }
+function onCombo(name, then) {
+  $(name + "-sel").onchange = () => {
+    const isNew = $(name + "-sel").value === NEW;
+    $(name).classList.toggle("hidden", !isNew);
+    if (isNew) { $(name).value = ""; $(name).focus(); } else if (then) then();
+  };
+  if (then) $(name).onchange = () => { if ($(name).value.trim()) then(); };
 }
 
 function recent(kind) { return (S.settings.recent[kind] || []); }
 
 function modelFields(backend, fromSettings) {
   const last = S.settings.last;
-  if (fromSettings) {
-    $("endpoint").value = last["endpoint." + backend] || S.defaults.endpoint[backend];
-    $("model").value = last["model." + backend] || S.defaults.model[backend];
-  }
-  fillList("l-endpoint", [...recent("endpoint." + backend), S.defaults.endpoint[backend]].filter(Boolean));
-  fillList("l-model", [...recent("model." + backend), S.defaults.model[backend]]);
-  $("endpoint").disabled = backend === "claude";
+  const endpoints = [...recent("endpoint." + backend), S.defaults.endpoint[backend]];
+  const models = [...recent("model." + backend), S.defaults.model[backend]];
+  combo("endpoint", endpoints, fromSettings ? (last["endpoint." + backend] || S.defaults.endpoint[backend]) : undefined);
+  combo("model", models, fromSettings ? (last["model." + backend] || S.defaults.model[backend]) : undefined);
+  $("endpoint-sel").disabled = $("endpoint").disabled = backend === "claude";
 }
+
+function repoIds() { return [...(S.repo_ids.recent || []), ...(S.repo_ids.harness || [])]; }
 
 function fillOnce() {
   if (filled) return;
   filled = true;
   const last = S.settings.last, adv = S.settings.advanced;
-  $("harness").value = S.harness || last.harness || "";
+  combo("harness", recent("harness"), S.harness || last.harness || "");
   $("backend").value = last.backend || "llama";
   modelFields($("backend").value, true);
   $("directive").value = last.directive || "";
-  $("repo").value = (S.dataset && S.dataset.repo_id) || last.repo_id || "";
+  combo("repo", repoIds(), (S.dataset && S.dataset.repo_id) || last.repo_id || "");
   for (const k of ["token_budget", "max_turns", "max_text_only", "max_reply_tokens"]) $("a-" + k).value = adv[k];
   $("a-sampling").value = JSON.stringify(adv.sampling);
 }
@@ -240,8 +268,8 @@ function render() {
   }
   if (WATCH_ONLY) return;
   fillOnce();
-  fillList("l-harness", recent("harness"));
-  fillList("l-repo", [...new Set([...(S.repo_ids.harness || []), ...(S.repo_ids.recent || [])])]);
+  combo("harness", recent("harness"));
+  combo("repo", repoIds());
   const rd = $("recent-directives");
   if (rd.options.length - 1 !== recent("directive").length) {
     rd.replaceChildren(el("option", null, "recent directives…"), ...recent("directive").map(d => { const o = el("option", null, d.length > 70 ? d.slice(0, 70) + "…" : d); o.value = d; return o; }));
@@ -256,13 +284,13 @@ function render() {
   }
   const renders = provides.filter(p => p.startsWith("privileged.goal_image.")).map(p => p.slice("privileged.goal_image.".length));
   $("render").classList.toggle("hidden", !renders.length);
-  $("pose-row").classList.toggle("hidden", !provides.includes("control.compliant"));
+  $("pose").classList.toggle("hidden", !provides.includes("control.compliant"));
   $("pose").textContent = about.compliant ? "Hold the arm again" : "Pose by hand";
   $("pose").className = about.compliant ? "danger" : "quiet";
   $("pose-note").textContent = about.compliant ? "the arm is limp: move it, then hold it" : "";
   renderGoals();
   const idle = phase === "idle";
-  for (const id of ["connect", "open", "capture", "render", "upload", "pose"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
+  for (const id of ["connect", "open", "capture", "render", "upload", "pose", "home"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
   $("start").disabled = !idle;
   $("start").textContent = S.history.length ? "Next episode" : "Start episode";
   $("b-idle").classList.toggle("hidden", !(idle || phase === "disconnected" || phase === "busy"));
@@ -492,11 +520,16 @@ async function refresh() {
 }
 
 // controls
-$("connect").onclick = async () => { say("connecting…"); if (await post("connect", {harness: $("harness").value})) { say(""); wGen = null; wCursor = 0; camerasShown = ""; filled = false; refresh(); } };
+$("connect").onclick = async () => { say("connecting…"); if (await post("connect", {harness: val("harness")})) { say(""); wGen = null; wCursor = 0; camerasShown = ""; filled = false; refresh(); } };
 $("backend").onchange = () => { modelFields($("backend").value, true); saveModel(); };
-const saveModel = () => post("model", {backend: $("backend").value, endpoint: $("endpoint").value, model: $("model").value});
-$("endpoint").onchange = saveModel; $("model").onchange = saveModel;
-$("open").onclick = async () => { if (await post("dataset", {repo_id: $("repo").value})) say(""); };
+const saveModel = async () => {
+  if (await post("model", {backend: $("backend").value, endpoint: val("endpoint"), model: val("model")})) modelFields($("backend").value, true);
+};
+onCombo("endpoint", saveModel); onCombo("model", saveModel); onCombo("repo"); onCombo("harness");
+$("open").onclick = async () => {
+  const info = await post("dataset", {repo_id: val("repo")});
+  if (info) { say(""); combo("repo", repoIds(), info.repo_id); }
+};
 $("recent-directives").onchange = e => { if (e.target.value) $("directive").value = e.target.value; e.target.selectedIndex = 0; };
 $("capture").onclick = () => post("capture", {camera: $("goal-camera").value});
 $("render").onclick = () => {
@@ -512,11 +545,12 @@ $("file").onchange = () => {
   reader.readAsDataURL(file);
 };
 $("pose").onclick = () => post("pose", {on: !S.about.compliant});
+$("home").onclick = async () => { say("homing…"); if (await post("home")) say(""); };
 $("start").onclick = async () => {
   let adv; try { adv = advanced(); } catch (e) { return; }
   say("");
-  await post("start", {directive: $("directive").value, backend: $("backend").value, endpoint: $("endpoint").value,
-                       model: $("model").value, advanced: adv});
+  await post("start", {directive: $("directive").value, backend: $("backend").value, endpoint: val("endpoint"),
+                       model: val("model"), advanced: adv});
 };
 $("abort").onclick = () => post("abort");
 for (const b of document.querySelectorAll("#b-verdict button, #b-abort button")) b.onclick = () => post("verdict", {choice: b.dataset.v});

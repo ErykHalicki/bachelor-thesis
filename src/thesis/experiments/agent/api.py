@@ -26,6 +26,8 @@ log while the `agent` session is held (the GUI does); `watch` serves only watch(
     pose_by_hand(on: bool) -> {"compliant"}
         On a robot that provides control.compliant, between episodes: the arm (gripper too)
         goes limp to be moved by hand; off holds it where it was let go.
+    home() -> {"compliant": False}
+        Between episodes: the arm ramps home and holds there (a limp arm is held first).
     start_episode(directive: str, goals: [GOAL] | None, seed: int | None,
                   camera_notes: dict[str, str] | None, player: dict | None) -> OBSERVATION
         Resets the scene (a robot that resets itself does; otherwise the arm homes) and starts

@@ -616,6 +616,20 @@ class Harness:
             print(f"pose by hand {'on: the arm is limp' if on else 'off: holding'}", flush=True)
             return {"compliant": on}
 
+    def home(self):
+        """Ramp the arm home and hold it there, between episodes. A limp arm (pose_by_hand) is
+        held first. Returns {"compliant": False}."""
+        with self.lock:
+            if self.active:
+                raise RuntimeError("the arm cannot be homed during an episode")
+            if self.compliant:
+                self.controller.follow(False)
+                self.controller.call(lambda robot: robot.set_compliant(False))
+                self.compliant = False
+            self.controller.reset_scene(False)
+            print("homed", flush=True)
+            return {"compliant": False}
+
     def start_episode(self, directive, goals=None, seed=None, camera_notes=None, player=None):
         """Reset the scene, start recording, and return the first observation, with the system
         prompt and tool schema the client must send (exactly what is recorded). Everything
@@ -857,7 +871,7 @@ class AgentSession:
 
     METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "finish_episode",
                "discard_episode", "stop", "interrupt", "status", "describe", "datasets", "open_dataset", "dataset_info",
-               "capture", "pose_by_hand")
+               "capture", "pose_by_hand", "home")
 
     def __init__(self, harness, body):
         self.harness = harness

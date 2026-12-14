@@ -399,7 +399,16 @@ class App:
     def pose(self, on):
         with self.lock:
             self._need("idle")
-            return self.control.call("pose_by_hand", bool(on))
+            out = self.control.call("pose_by_hand", bool(on))
+            self.about = {**(self.about or {}), "compliant": bool(out["compliant"])}
+            return out
+
+    def home(self):
+        with self.lock:
+            self._need("idle")
+            out = self.control.call("home")
+            self.about = {**(self.about or {}), "compliant": False}
+            return out
 
     # episodes
 
@@ -537,7 +546,12 @@ class App:
                 rec = self.current.get("rec")
                 if rec:
                     current["end"] = rec.get("end")
-            return {"phase": self.phase, "message": self.message, "harness": self.harness, "about": self.about,
+            about = self.about
+            flags = self.watchers[0].flags if about and self.watchers else {}
+            if flags:
+                about = {**about, "compliant": bool(flags.get("compliant")), "pending": bool(flags.get("pending")),
+                         "episode_active": bool(flags.get("active"))}
+            return {"phase": self.phase, "message": self.message, "harness": self.harness, "about": about,
                     "dataset": self.dataset, "repo_ids": self.repo_ids, "watch_only": self.watch_only,
                     "goals": [{k: g[k] for k in ("id", "tag", "source", "src")} for g in self.goals],
                     "history": list(self.history), "current": current, "health": dict(self.health),
@@ -563,6 +577,7 @@ ACTIONS = {
     "render": lambda app, b: app.render_goal(b.get("camera")),
     "goals": lambda app, b: app.edit_goals(b.get("order") or [], b.get("tags") or {}),
     "pose": lambda app, b: app.pose(b.get("on")),
+    "home": lambda app, b: app.home(),
     "start": lambda app, b: app.start(b),
     "abort": lambda app, b: app.abort(),
     "verdict": lambda app, b: app.verdict(b.get("choice")),
