@@ -71,6 +71,9 @@ def decode_robot_config(raw):
 def make_robot(raw):
     from lerobot.robots.utils import make_robot_from_config
 
+    from thesis.utils.stderr_filter import quiet_camera_noise
+
+    quiet_camera_noise()
     return make_robot_from_config(decode_robot_config(raw))
 
 
@@ -88,8 +91,12 @@ def observation_features(robot) -> dict:
 
 
 def provides(robot) -> set:
-    """Every key the robot provides: its observation features and privileged capabilities."""
-    return set(observation_features(robot)) | set(getattr(robot, "privileged_capabilities", None) or ())
+    """Every key the robot provides: its observation features, privileged capabilities, and
+    `control.compliant` when it can go limp to be moved by hand (`set_compliant`)."""
+    out = set(observation_features(robot)) | set(getattr(robot, "privileged_capabilities", None) or ())
+    if callable(getattr(robot, "set_compliant", None)):
+        out.add("control.compliant")
+    return out
 
 
 def privileged_frame(robot, keys) -> dict:

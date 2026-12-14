@@ -13,11 +13,17 @@ chart-shaped panel -- a metric trace, a planner's cost curve -- is defined entir
 python and needs no entry here. A new entry is only warranted by a genuinely new way of
 drawing, not by a new thing to draw.
 
+Styled erykstyle (style.py), the look the agent GUI shares.
+
 Drawing happens on the viewer's machine, not the rig: the robot only serializes the
 numbers.
 """
 
-PAGE = b"""<!doctype html>
+import json
+
+from .style import AXIS, CSS
+
+PAGE = ("""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -26,24 +32,14 @@ PAGE = b"""<!doctype html>
 <link rel="stylesheet" href="/external/uplot.css">
 <script src="/external/uplot.js"></script>
 <style>
-  :root { color-scheme: dark; }
-  body {
-    margin: 0; padding: 12px; background: #14161a; color: #e6e8eb;
-    font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  }
+__CSS__
   .panel { margin-bottom: 14px; }
-  .panel img { display: block; width: 100%; border-radius: 6px; background: #000; }
-  .note { padding: 20px; text-align: center; color: #8b929c; }
+  .panel img { display: block; width: 100%; }
+  .note { padding: 20px; text-align: center; }
   /* two to a row, so a tall chart of one field sits beside the next rather than
      pushing it off the screen. One column once that would make them unreadable. */
-  .charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
   @media (max-width: 700px) { .charts { grid-template-columns: 1fr; } }
-  .chart { background: #1b1e24; border-radius: 6px; padding: 6px 8px; }
-  .uplot, .u-wrap { width: 100% !important; }
-  .u-title { font-size: 13px; font-weight: 600; letter-spacing: .02em; }
-  .u-legend { font-size: 11px; }
-  .u-legend .u-marker { width: 8px; height: 8px; border-radius: 2px; }
-  .u-axis, .u-legend th, .u-legend td { color: #8b929c; }
 </style>
 </head>
 <body>
@@ -54,6 +50,7 @@ const POLL_MS = 500;
 // ours to pick, and a tall narrow chart resolves a joint's motion far better than a
 // wide flat one, which is what these are read for.
 const CHART_HEIGHT = 300;
+const AXIS = __AXIS__;
 
 function el(tag, cls) {
   const node = document.createElement(tag);
@@ -76,9 +73,8 @@ function toOptions(spec, width) {
       i === 0 ? {value: (u, v) => v == null ? "--" : v.toFixed(1) + "s"}
               : Object.assign({}, s, {value: (u, v) => fmt(v)})),
     axes: [
-      {stroke: "#8b929c", grid: {stroke: "#2b3038"}, ticks: {stroke: "#2b3038"}},
-      {stroke: "#8b929c", grid: {stroke: "#2b3038"}, ticks: {stroke: "#2b3038"},
-       values: (u, splits) => splits.map(fmt)},
+      Object.assign({}, AXIS),
+      Object.assign({}, AXIS, {values: (u, splits) => splits.map(fmt)}),
     ],
   };
 }
@@ -187,4 +183,4 @@ main();
 </script>
 </body>
 </html>
-"""
+""").replace("__CSS__", CSS).replace("__AXIS__", json.dumps(AXIS)).encode()

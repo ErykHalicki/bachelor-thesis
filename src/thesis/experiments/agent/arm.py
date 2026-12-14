@@ -6,9 +6,10 @@ runs in a subprocess, and a call there runs the method here, in the harness's se
 thread, with whatever arguments the code passed. Anything raised comes back to the code
 as a HandlerError at the call site, so every check below is also the model's error message.
 
-Motion is joint-space only. A move is planned in full before anything is sent: every
-waypoint is checked against the URDF joint limits, every interpolated tick's fingertip
-(by FK) against the workspace box, and the speed scale against (0, 1]. Only then is the
+Motion is joint-space: move_ee solves its straight-line step into joint waypoints (as ik_line
+does) and moves through them like move_joints. A move is planned in full before anything is sent: every
+waypoint is checked against the URDF joint limits, every interpolated tick's end
+effector (by FK) against the workspace box, and the speed scale against (0, 1]. Only then is the
 tick-by-tick target list handed to the control thread, which plays it and blocks the call
 until the arm is there. A list of waypoints is one motion: the path through them is
 piecewise linear in joint space, measured by the largest joint change of each segment, and
@@ -67,12 +68,12 @@ class Arm:
     workspace); `opts` the `agent:` config; `cameras` the camera names the model may use.
     """
 
-    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, calibration=None):
+    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, intrinsics=None):
         self.controller = controller
         # {left camera: (right camera, utils.stereo.Stereo)}, for arm.depth / arm.points
         self.stereo = dict(stereo or {})
-        # {camera: {K, pose, link}}: pose is camera-to-base, or camera-to-tool-link with `link`
-        self.calibration = dict(calibration or {})
+        # {camera: 3x3 K}; where a camera sits relative to the arm is never known here
+        self.intrinsics = {k: np.asarray(v, dtype=float) for k, v in (intrinsics or {}).items()}
         self.chain = chain
         self.keys = list(chain.keys)
         self.names = [k.removesuffix(".pos") for k in self.keys]
@@ -97,19 +98,19 @@ class Arm:
     def handlers(self):
         """The sandbox's handler table."""
         methods = ("joint_names", "cameras", "state", "limits", "velocity", "torque", "camera", "depth_cameras", "depth", "points",
-                   "calibrated_cameras", "camera_pose", "camera_matrix", "project", "pixel_to_plane", "fk", "ik",
-                   "ik_line", "move_joints", "set_gripper", "wait")
+                   "camera_matrix", "fk", "ik",
+                   "ik_line", "move_joints", "move_ee", "set_gripper", "wait")
         return {**{f"arm.{m}": getattr(self, m) for m in methods}, "show": self.show, "done": self.done}
 
     def begin_episode(self):
         self.begin_call()
 
     def begin_call(self):
-        self.shown, self.shown_refs, self.finished = [], [], None
+        self.shown, self.finished = [], None
 
     def end_call(self):
-        """(images, show references, (success, summary) or None) of the call just run."""
-        out = (self.shown, self.shown_refs, self.finished)
+        """(shown images [{label, image}], (success, summary) or None) of the call just run."""
+        out = (self.shown, self.finished)
         self.begin_call()
         return out
 
@@ -141,19 +142,19 @@ class Arm:
         return list(self.camera_names)
 
     def state(self):
-        """{"joints": {name: deg}, "gripper": 0..1 (1 open), "tcp": fingertip pose}."""
+        """{"joints": {name: deg}, "gripper": 0..1 (1 open), "end_effector": pose}."""
         obs = self._observation()[0]
         q = self._joints(obs)
         gripper = self._opening(obs[self.gripper_key]) if self.gripper_key in obs else None
         return plain({
             "joints": {n: round(float(v), 2) for n, v in zip(self.names, q)},
             "gripper": None if gripper is None else round(gripper, 3) + 0.0,
-            "tcp": self._pose(q),
+            "end_effector": self._pose(q),
         })
 
     def limits(self):
         """{"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m} (the box the
-        fingertip must stay in), "speed_deg_s": the joint speed of a move at speed=1}."""
+        end effector must stay in), "speed_deg_s": the joint speed of a move at speed=1}."""
         return plain({"joints": {n: [round(float(a), 2), round(float(b), 2)] for n, (a, b) in zip(self.names, self.limits_deg)},
                       "workspace": {axis: list(box) for axis, box in self.workspace.items()},
                       "speed_deg_s": self.max_speed})
@@ -197,68 +198,19 @@ class Arm:
         left edge, which the right camera does not see)."""
         return self._stereo(name)[0]
 
-    def points(self, name, frame="camera"):
-        """3D point per pixel, float32 HxWx3 metres, on the same grid as arm.camera(name); NaN
-        where unknown. frame="camera" is the camera's own frame (x right, y down, z forward);
-        frame="base" is the arm's base frame, for a calibrated camera."""
-        if frame not in ("camera", "base"):
-            raise ValueError(f"frame must be 'camera' or 'base', got {frame!r}")
-        points = self._stereo(name)[1]
-        if frame == "camera":
-            return points
-        T = self._camera_T(name)
-        return (points @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
-
-    def calibrated_cameras(self):
-        """Cameras whose pose and intrinsics are known."""
-        return [n for n in self.camera_names if n in self.calibration]
-
-    def _calibrated(self, name):
-        self._check_camera(name)
-        if name not in self.calibration:
-            raise ValueError(f"camera {name!r} is not calibrated; calibrated cameras: {self.calibrated_cameras()}")
-        return self.calibration[name]
-
-    def _camera_T(self, name):
-        cal = self._calibrated(name)
-        pose = np.asarray(cal["pose"], dtype=float)
-        return self.chain.forward(self._joints()) @ pose if cal.get("link") else pose
-
-    def camera_pose(self, name):
-        """4x4 camera-to-base transform T, as nested lists: p_base = T[:3,:3] @ p_cam + T[:3,3].
-        Camera axes are x right, y down, z forward. A camera on the gripper moves with it:
-        this is its pose at the current joints."""
-        return plain(np.round(self._camera_T(name), 6))
+    def points(self, name):
+        """3D point per pixel, float32 HxWx3 metres in the camera's own frame (x right, y down,
+        z forward), on the same grid as arm.camera(name); NaN where unknown."""
+        return self._stereo(name)[1]
 
     def camera_matrix(self, name):
         """3x3 pinhole intrinsics K, as nested lists: a camera-frame point (x, y, z) is at
         pixel u = K[0][0] * x / z + K[0][2], v = K[1][1] * y / z + K[1][2]."""
-        return plain(np.round(np.asarray(self._calibrated(name)["K"], dtype=float), 4))
-
-    def project(self, name, xyz):
-        """Pixel [u, v] of a base-frame point in camera `name` (a list of points gives a list
-        of pixels). The pixel may lie outside the image; a point behind the camera raises."""
-        T, K = self._camera_T(name), np.asarray(self._calibrated(name)["K"], dtype=float)
-        try:
-            points = np.asarray(xyz, dtype=float)
-            single = points.ndim == 1
-            points = points.reshape(-1, 3)
-        except (TypeError, ValueError) as err:
-            raise ValueError(f"xyz must be [x, y, z] or a list of them, got {xyz!r}") from err
-        cam = (points - T[:3, 3]) @ T[:3, :3]
-        if (cam[:, 2] <= 1e-6).any():
-            raise ValueError("a point is behind the camera")
-        uv = cam[:, :2] / cam[:, 2:3] * [K[0, 0], K[1, 1]] + [K[0, 2], K[1, 2]]
-        return plain(np.round(uv[0] if single else uv, 2))
-
-    def pixel_to_plane(self, name, u, v, z=0.0):
-        """Base-frame [x, y, z] where the ray through pixel (u, v) of camera `name` meets the
-        horizontal plane at height z (0 is the table top). Raises if the ray never does."""
-        T, K = self._camera_T(name), np.asarray(self._calibrated(name)["K"], dtype=float)
-        ray = T[:3, :3] @ np.array([(float(u) - K[0, 2]) / K[0, 0], (float(v) - K[1, 2]) / K[1, 1], 1.0])
-        if abs(ray[2]) < 1e-9 or (float(z) - T[2, 3]) / ray[2] <= 0:
-            raise ValueError(f"the ray through pixel ({u}, {v}) does not meet the plane z = {z}")
-        return plain(np.round(T[:3, 3] + (float(z) - T[2, 3]) / ray[2] * ray, 4))
+        self._check_camera(name)
+        known = [n for n in self.camera_names if n in self.intrinsics]
+        if name not in self.intrinsics:
+            raise ValueError(f"the intrinsics of camera {name!r} are unknown; known for: {known}")
+        return plain(np.round(self.intrinsics[name], 4))
 
     def _check_camera(self, name):
         if name not in self.camera_names:
@@ -301,7 +253,7 @@ class Arm:
         return _vector3(pose["xyz"], "pose 'xyz'"), self._rotation(pose)
 
     def fk(self, q=None):
-        """Fingertip pose {"xyz": [m], "rpy": [deg]} for joint vector q (default: the
+        """End effector pose {"xyz": [m], "rpy": [deg]} for joint vector q (default: the
         current joints)."""
         q = self._joints() if q is None else self._vector(q)
         return plain(self._pose(q))
@@ -329,15 +281,16 @@ class Arm:
         `end`, endpoints included: positions interpolated linearly, orientation by slerp,
         each solved seeded from the one before (the first from the current joints). Raises
         if any point is unreachable. Does not move the arm."""
-        from scipy.spatial.transform import Rotation, Slerp
-
         if isinstance(n, bool) or int(n) != n or n < 2:
             raise ValueError(f"n must be an integer >= 2, got {n!r}")
-        n = int(n)
         p0, r0 = self._parse_pose(start)
         p1, r1 = self._parse_pose(end)
+        return plain(self._line(p0, r0, p1, r1, int(n), self._joints()))
+
+    def _line(self, p0, r0, p1, r1, n, seed):
+        from scipy.spatial.transform import Rotation, Slerp
+
         slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([r0, r1])))
-        seed = self._joints()
         out = []
         for i, s in enumerate(np.linspace(0.0, 1.0, n)):
             try:
@@ -345,7 +298,7 @@ class Arm:
             except ValueError as err:
                 raise ValueError(f"point {i} of {n} on the line: {err}") from None
             out.append(np.round(seed, 3))
-        return plain(out)
+        return out
 
     # motion
 
@@ -387,8 +340,8 @@ class Arm:
             if axis in self.workspace:
                 lo, hi = self.workspace[axis]
                 if not lo <= value <= hi:
-                    raise ValueError(f"{what}: the fingertip would reach {axis}={value:.3f} m, outside the "
-                                     f"workspace {axis} in [{lo}, {hi}] (fingertip {np.round(xyz, 3).tolist()})")
+                    raise ValueError(f"{what}: the end effector would reach {axis}={value:.3f} m, outside the "
+                                     f"workspace {axis} in [{lo}, {hi}] (end effector {np.round(xyz, 3).tolist()})")
 
     def _steps(self, seconds):
         return max(1, int(round(seconds * self.fps)))
@@ -402,7 +355,7 @@ class Arm:
         arm arrives; returns arm.state(). Vectors are lists in arm.joint_names() order or
         {name: deg} dicts (a dict may name some joints only). With relative=True every
         vector is an offset from where the arm is when the call starts. `speed` scales the
-        default joint speed, in (0, 1]. Joint limits and the workspace box on the fingertip
+        default joint speed, in (0, 1]. Joint limits and the workspace box on the end effector
         are checked along the whole path first: a violation raises and nothing moves."""
         if speed is None:
             speed = 1.0
@@ -427,6 +380,24 @@ class Arm:
             ticks.append({**base, **dict(zip(self.keys, map(float, sample)))})
         ticks += [ticks[-1]] * int(round(self.settle_s * self.fps))
         return self._execute(ticks)
+
+    def move_ee(self, dxyz=(0.0, 0.0, 0.0), drpy=(0.0, 0.0, 0.0), frame="gripper", speed=None):
+        """Step the end effector from where it is now, in a straight line by `dxyz` (m) while
+        turning it by `drpy` (deg; roll, pitch, yaw about the frame's x, y, z), blocking until it
+        arrives; returns arm.state(). Frame "gripper" is the gripper's own (x along the fingers
+        toward their tips, y the way they close, z = x cross y) and turns with it; frame "base"
+        is the base frame, the turn about the end effector point. One waypoint per cm or 5 deg."""
+        if frame not in ("gripper", "base"):
+            raise ValueError(f'frame must be "gripper" or "base", got {frame!r}')
+        d = _vector3(dxyz, "dxyz")
+        turn = rpy_matrix(*np.radians(_vector3(drpy, "drpy")))
+        start = self._commanded_joints()
+        T = self.chain.forward(start)
+        p0, r0 = T[:3, 3], T[:3, :3]
+        p1, r1 = (p0 + r0 @ d, r0 @ turn) if frame == "gripper" else (p0 + d, turn @ r0)
+        angle = np.degrees(np.arccos(np.clip((np.trace(turn) - 1) / 2, -1.0, 1.0)))
+        n = 1 + max(1, int(np.ceil(np.linalg.norm(d) / 0.01)), int(np.ceil(angle / 5.0)))
+        return self.move_joints(self._line(p0, r0, p1, r1, n, start)[1:], speed=speed)
 
     def set_gripper(self, opening):
         """Open or close the gripper: 0 closed, 1 open, anything between. Blocks until done;
@@ -456,16 +427,20 @@ class Arm:
 
     # the model's view and the episode's end
 
-    def show(self, camera, crop=None):
-        """Attach a view of `camera` to this call's result so you can see it. crop = [x0, y0,
-        x1, y1] in pixels of the full frame zooms in. A few views per call at most."""
+    def show(self, view, crop=None, label=None):
+        """Attach an image to this call's result so you can see it: a camera name (its latest
+        frame) or any image array the code made (see to_rgb). crop = [x0, y0, x1, y1] in
+        pixels zooms in; `label` names it. A few per call at most. The server sends and
+        records the image exactly as the model gets it."""
         from PIL import Image
 
-        self._check_camera(camera)
         if len(self.shown) >= self.show_per_call:
             raise ValueError(f"at most {self.show_per_call} show() calls per execute_code call")
-        obs, frame_index = self._observation()
-        image = np.asarray(obs[camera], dtype=np.uint8)
+        if isinstance(view, str):
+            self._check_camera(view)
+            image, name = np.asarray(self._observation()[0][view], dtype=np.uint8), view
+        else:
+            image, name = to_rgb(view), "image"
         h, w = image.shape[:2]
         if crop is not None:
             try:
@@ -476,12 +451,11 @@ class Arm:
                 raise ValueError(f"crop must be [x0, y0, x1, y1] in pixels, got {crop!r}")
             x0, y0, x1, y1 = box
             if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
-                raise ValueError(f"crop {box} is not inside the {w}x{h} frame with x0 < x1, y0 < y1")
+                raise ValueError(f"crop {box} is not inside the {w}x{h} image with x0 < x1, y0 < y1")
             image, crop = image[y0:y1, x0:x1], box
-        self.shown.append({"label": camera if crop is None else f"{camera} {crop}",
-                           "image": downscale(image, self.show_max_side, Image)})
-        self.shown_refs.append({"frame": frame_index, "camera": camera, "crop": crop})
-        return f"shown {camera}" + ("" if crop is None else f" {crop}")
+        name = str(label) if label is not None else (name if crop is None else f"{name} {crop}")
+        self.shown.append({"label": name, "image": downscale(image, self.show_max_side, Image)})
+        return f"shown {name}"
 
     def done(self, success, summary=""):
         """End the episode when this call returns, saying whether the goal was reached."""
@@ -489,6 +463,37 @@ class Arm:
             raise ValueError(f"success must be True or False, got {success!r}")
         self.finished = (bool(success), str(summary))
         return "the episode ends when this call returns"
+
+
+def to_rgb(value):
+    """An image array as uint8 HxWx3 for show(): HxW (grey), HxWx1, HxWx3 (RGB) or HxWx4
+    (alpha dropped). uint8 is kept as it is and bool becomes 0/255; any other number is
+    scaled from its own min (0) to max (255), with NaN and inf black."""
+    try:
+        a = np.asarray(value)
+    except Exception as err:  # noqa: BLE001 - anything the code passes must give a clear error
+        raise ValueError(f"show() takes a camera name or an image array, got {type(value).__name__}") from err
+    if a.ndim == 3 and a.shape[-1] in (1, 4):
+        a = a[..., 0] if a.shape[-1] == 1 else a[..., :3]
+    if a.ndim not in (2, 3) or (a.ndim == 3 and a.shape[-1] != 3) or 0 in a.shape:
+        raise ValueError("show() takes a camera name or an image array HxW, HxWx1, HxWx3 or HxWx4, "
+                         f"got {type(value).__name__} of shape {a.shape}")
+    if a.dtype == bool:
+        a = a.astype(np.uint8) * 255
+    elif a.dtype != np.uint8:
+        if not np.issubdtype(a.dtype, np.number) or np.iscomplexobj(a):
+            raise ValueError(f"show() needs a numeric or bool image, got dtype {a.dtype}")
+        f = a.astype(np.float64)
+        ok = np.isfinite(f)
+        out = np.zeros(f.shape, np.uint8)
+        if ok.any():
+            lo, hi = f[ok].min(), f[ok].max()
+            if hi > lo:
+                out[ok] = np.round((f[ok] - lo) / (hi - lo) * 255).astype(np.uint8)
+        a = out
+    if a.ndim == 2:
+        a = np.repeat(a[..., None], 3, axis=-1)
+    return np.ascontiguousarray(a)
 
 
 def downscale(image, max_side, Image=None):

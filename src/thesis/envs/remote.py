@@ -59,10 +59,6 @@ class RobotSession(ObjectSession):
 
         self.robot = make_robot(body["robot"])
         super().__init__(self.robot, body.get("jpeg_quality"))
-        if getattr(getattr(self.robot, "config", None), "cameras", None):
-            from thesis.utils.stderr_filter import CORRUPT_JPEG, suppress_stderr_lines
-
-            suppress_stderr_lines([CORRUPT_JPEG])
         self.state_only = bool(body.get("state_only"))
         self.stream_port = body.get("stream_port")
         self.stream = None

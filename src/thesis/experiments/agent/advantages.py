@@ -1,9 +1,13 @@
 """Advantage estimators: one advantage per assistant turn of every episode in a round.
 
-Values are robot seconds to the goal, V(s, g), so lower is better. A turn whose call ran
-from frame s to frame s' costs c = time_cost * k + compute_cost * cost, with k = (s' - s) / fps
-its robot seconds and `cost` per `cost_kind` (constant: 1, tokens: the turn's generated
-tokens, think_s: the wall-clock thinking before it). Its TD error is
+Values are robot seconds to the goal, V(s, g), so lower is better. A turn starts at s, the
+frame its call fired on, and ends at s', the frame the next turn's call fires on (the
+episode's last frame for the last turn): its call and then the thinking after it, so what
+the scene does while the model thinks (a slipping grasp) counts against the turn before,
+and the deltas of consecutive turns chain. It costs c = time_cost * k + compute_cost * cost,
+with k its call's robot seconds (the frames from its call to its result, / fps) and `cost`
+per `cost_kind` (constant: 1, tokens: the turn's generated tokens, think_s: the wall-clock
+thinking before it). Its TD error is
 
     delta = V(s) - c - V(s')         V(s') of the last turn is 0 when `terminal` is false
 
@@ -17,7 +21,8 @@ The sources:
 
     critic     values from `values(episode, frames) -> seconds`, a callable the caller
                supplies (the round's critic)
-    success    +1 for every turn of a successful episode, -1 otherwise
+    success    +1 for every turn of an episode the judge marked successful (next.success), -1
+               otherwise: an oracle baseline, which needs judged episodes
     uniform    1 everywhere (SFT)
     random     standard normal draws (seeded), for exercising update rules
 
@@ -91,12 +96,17 @@ def compute_advantages(episodes, cfg, values=None, turn_tokens=None, seed=0):
             if values is None:
                 raise ValueError("advantages.source=critic needs a critic (values), and none was given; "
                                  "use source: success | uniform | random until the critic exists")
-            before = np.asarray(values(ep, [t["frame_before"] for t in ep["turns"]]), dtype=np.float64)
-            after = np.asarray(values(ep, [t["frame_after"] for t in ep["turns"]]), dtype=np.float64)
+            starts = [t["frame_before"] for t in ep["turns"]]
+            last = ep["frames"] - 1 if ep.get("frames") else ep["turns"][-1]["frame_after"] if n else 0
+            before = np.asarray(values(ep, starts), dtype=np.float64)
+            after = np.asarray(values(ep, starts[1:] + [last]), dtype=np.float64) if n else np.zeros(0)
             costs = turn_costs(ep, cfg, None if turn_tokens is None else turn_tokens[i])
             adv = estimate(td_errors(before, after, costs, bool(_get(cfg, "terminal", True))), cfg)
         elif source == "success":
-            adv = np.full(n, 1.0 if ep.get("success") else -1.0)
+            if ep.get("success") is None:
+                raise ValueError(f"advantages.source=success needs a judged outcome, and {ep.get('episode')} "
+                                 "has none (recorded without a judge)")
+            adv = np.full(n, 1.0 if ep["success"] else -1.0)
         elif source == "uniform":
             adv = np.ones(n)
         elif source == "random":

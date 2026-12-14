@@ -29,14 +29,14 @@ A long-lived **harness server**, one per robot: on zima for the real arm, on the
 - every client's sessions should be recorded the same way.
 
 **The server holds:**
-- the robot connection, and a control thread that executes the trajectories code queues. When idle, a real arm keeps being sent its hold target and a sim doesn't step;
+- the robot connection, and a control thread that executes the trajectories code queues. When idle, it keeps sending the hold target at fps, to a real arm and a sim alike;
 - the subprocess namespace (see Agent);
-- the recorder, which records the episode's motion ticks (robot time) from `start_episode` to its end.
+- the recorder, which records every control tick from `start_episode` to the episode's end, the model's thinking included.
 
 **API:**
 
 ```
-start_episode(task, goal_image?)  -> first observation (camera views, state)
+start_episode(directive, goal_image?) -> the system prompt and tool schema to send, then the first user message (directive, state, camera notes, goal image if any, camera views)
                                      sim: resets the scene; real: waits for the operator's reset
 execute_code(code)                -> {output, traceback, status, images}
 end_episode(success?)             -> saves the episode
@@ -62,27 +62,27 @@ Claude Code sessions are recorded like any other client's. Only the code and res
 - **The code runs in a namespace that persists across calls within an episode.** It contains:
 
   ```python
-  arm.state()                     # joints, gripper opening, fingertip pose (nothing about time)
+  arm.state()                     # joints, gripper opening, end effector pose (nothing about time)
   arm.velocity() / arm.torque()   # per-joint velocity and torque, when the motors report them
   arm.limits()                    # joint limits, workspace box, max joint speed
   arm.camera(name)                # latest frame as numpy, for the code to process
-  arm.depth(name) / arm.points(name, frame="base")   # stereo depth and a 3D point per pixel (ZED pair, real or Genesis)
-  arm.camera_pose(name) / arm.camera_matrix(name)    # calibrated cameras: camera-to-base transform, intrinsics
-  arm.project(name, xyz) / arm.pixel_to_plane(name, u, v, z=0)   # base-frame point <-> pixel
-  arm.fk(q=None)                  # fingertip pose for joints q (or current)
+  arm.depth(name) / arm.points(name)   # stereo depth and a 3D point per pixel in the camera's frame (ZED pair, real or Genesis)
+  arm.camera_matrix(name)         # intrinsics; where a camera sits relative to the arm is never given
+  arm.fk(q=None)                  # end effector pose for joints q (or current)
   arm.ik(pose, seed=None)         # joints, residual, at-limit flags; raises if unreachable
   arm.ik_line(start, end, n)      # n joint waypoints along a straight Cartesian line
   arm.move_joints(q_or_waypoints, relative=False)
+  arm.move_ee(dxyz, drpy, frame="gripper")   # a straight step from where the end effector is, in the gripper's or the base frame
   arm.set_gripper(opening)        # 0 closed, 1 open
   arm.wait(seconds)
-  show(camera, crop=None)         # put a camera view into the model's context
+  show(view, crop=None, label=None)   # put a camera view or any image array the code made into the model's context
   done(success, summary)          # end the episode
-  np
+  np, cv2, scipy                  # already imported
   ```
 
 - **What comes back after a call:**
   - whatever the code printed, plus any traceback;
-  - a short status line (gripper, fingertip pose);
+  - a short status line (gripper, end effector pose);
   - the images it `show()`ed, sent as a `user` message after the tool result. They're downscaled, with a fixed number allowed per call.
 
   Nothing else is attached automatically. The first message has the task, the goal image and one view from each camera.
@@ -97,17 +97,16 @@ Claude Code sessions are recorded like any other client's. Only the code and res
 
 ## Time
 
-- **Time is robot time:** the control ticks that execute a motion, gripper move or `wait`. Thinking costs nothing on this clock, and it doesn't depend on the hardware.
-- **Why not wall-clock time.** If thinking counted, a call that thinks for 20 s and moves for 3 s would spend most of its cost on thinking, and RL would mostly learn to emit fewer tokens, the same collapse as an overly strong length penalty. Compute cost is a separate, explicitly weighted term instead (see RL).
-- **Genesis freezes while the model thinks**, and steps as fast as it can during a motion, so how fast the sim computes never changes an episode.
-- **The real arm** keeps being sent its hold target while the model thinks, but those ticks aren't recorded.
+- **On the real arm every tick is recorded, thinking included (2026-12-12).** The scene doesn't stop while the model thinks: a weak grasp slips, a dynamic scene moves. So the dataset is the episode as it happened, one frame per control tick. `agent.record_thinking` sets it; by default it is on for the real arm and off for Genesis, which freezes while the model thinks and records only motion ticks (stepping it through the thinking kept the RTX 2060 41% busy per harness, for a proof of concept that doesn't need it). Either way of recording loads the same: without thinking frames a thinking span is just empty.
+- **Which clock the critic learns is a training choice.** The transcript rows mark both kinds of span: a call's frames run from its assistant row to its tool row, and the frames between a tool row and the next assistant row are thinking. Training on all frames measures time with thinking; keeping only the call spans gives robot time, the control ticks that execute a motion, gripper move or `wait`.
+- **Why robot time is the default for the cost.** If thinking counted, a call that thinks for 20 s and moves for 3 s would spend most of its cost on thinking, and RL would mostly learn to emit fewer tokens, the same collapse as an overly strong length penalty. Compute cost is a separate, explicitly weighted term instead (see RL).
 - **The model isn't told about time:** `arm.state()` and the status line carry none.
 
 ## Data: transcripts live in the LeRobot dataset
 
-- **Every episode is recorded as a LeRobot dataset in robot time:** only ticks that execute a motion become frames, so one frame is 1/fps of the arm acting, the same in sim and on the real arm.
-- **The transcript goes in the `language_events` column.** Each event is stored on the next recorded frame after it fired. Calls that don't move stack on the same frame, and rows after the last motion land on one final held frame. Robot time needs no logging: it's frames / fps, and a call's share is the frame gap between its assistant row (the model's call) and its tool row (the harness's result). Wall-clock time can't be recovered from frames, so each tool row logs the call's run time (`elapsed_s`) and the thinking time before it (`think_s`). The `execute_code` schema goes in `meta/info.json["tools"]`. The goal image is stored once per episode.
-- **A `show()` is stored as a reference** (frame, camera, crop), since the pixels are already in the video.
+- **Every episode is recorded as a LeRobot dataset,** from `start_episode` to its end: every control tick with `record_thinking` (the real arm), only motion ticks without it (Genesis).
+- **The transcript goes in the `language_events` column.** Each event is stored on the next frame after it fired, so its frame is when it happened. A call's robot time is the frame gap between its assistant row (the model's call) and its tool row (the harness's result); the thinking before it is the gap from the previous tool row. Each tool row also logs wall-clock `elapsed_s` and `think_s`, the only record of thinking time when thinking isn't recorded. The `execute_code` schema goes in `meta/info.json["tools"]`. The goal image is stored in `views/` with the first observation.
+- **Every image the model got is stored as the JPEG it was sent** (`views/<hash>.jpg`), and the transcript refers to it by path.
 - **The live recorder didn't accept `language_events`** (it dropped them), so our lerobot fork now keeps the rows at record time.
 
 ## Value model
@@ -192,6 +191,11 @@ Claude Code sessions are recorded like any other client's. Only the code and res
 - All 5 failures ran out of tokens. All 35 claims of success were correct.
 - The model locates objects with `arm.points` in its first few calls instead of back-projecting pixels by hand.
 - Results: `~/School/thesis/scratch/agent_eval/full5` on eryk-pc. Videos: `full5/streamed/` (`scripts/agent_video.py`).
+- This run is a privileged upper bound: the model got the sim's instruction sentence, notes on the scene (table height, cube size, calibrated cameras) and exact camera extrinsics.
+
+**Directive and goal image (2026-12-12, not yet run).** The system prompt is the same for every episode and says nothing about the task, scene or rig; clients get it from the harness with each `start_episode`, so the prompt sent and the prompt recorded can't drift. Everything task-specific is in the first user message: a required text directive (stored as the episode's LeRobot task) that says what to do and, with a goal image, what the image shows and what to do with it. No task notes, and no camera extrinsics (`arm.camera_pose`, `arm.project`, `arm.pixel_to_plane` and `points(frame="base")` are gone; intrinsics and camera-frame points remain). For autonomous practice there is no person to write an instruction, a knocked scene camera or a loose wrist mount would make extrinsics silently wrong, and the critic is V(s, g) with g an image. Each episode's outcome is LeRobot's own `next.success` on its last frame, set by a judge: the sim's check, or the operator at the harness console on the real arm.
+
+**Rough camera notes (2026-12-12).** So the model doesn't spend tokens working out the rig's layout, `agent.camera_notes` gives each camera one line of words, no numbers (e.g. zed_left: in front of the arm, facing it from above, tilted down). They go in each episode's first observation, not the system prompt, and `start_episode(..., camera_notes=)` can replace them for one episode, so a moved camera only needs new words. Words this coarse stay true when a camera is nudged, unlike measured extrinsics.
 
 ## Code layout
 

@@ -102,8 +102,9 @@ def _load_external() -> dict[str, tuple[bytes, str]]:
     files travel with the wheel."""
     assets = {}
     for path in files(__package__).joinpath("external").iterdir():
-        if path.name.endswith((".js", ".css")):
-            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        if path.name.endswith((".js", ".css", ".ttf")):
+            content_type = "font/ttf" if path.name.endswith(".ttf") else \
+                mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             assets[path.name] = (path.read_bytes(), content_type)
     return assets
 

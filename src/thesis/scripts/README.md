@@ -10,10 +10,14 @@ b601/              operator tools for the real arm
 serve.py / serve.sh            the remote server: policies (action chunks for on-robot rollouts), robots
                                (Genesis, the follower), teleoperators (the leader) and stereo matchers
                                (the agent harness's arm.depth()), built per client session
+agent/             run_evaluation_gui.sh: the agent evaluation GUI (servers, dataset, model, directive, goal
+                   images, episodes one at a time with their verdicts, the live view); prints its link
 agent_repl.py                  drive the agent harness server by typing Python (a person's client)
-agent_mcp.py                   the agent harness as MCP tools, for Claude Code (needs the `agent` extra)
+agent_mcp.py                   the agent harness as MCP tools, for Claude Code (needs the `agent` extra);
+                               --execute-only is the GUI's Claude Code player
 agent_video.py                 recorded agent episodes as videos: the cameras beside the model's streamed reasoning, code,
-                               results and the images it was shown (the same view live: debug/agent_live.py)
+                               results and the images it was shown (the same episode live: the evaluation GUI)
+agent_outcomes.py              success rates of recorded agent episodes, read and checked from next.success
 fetch_stereo_weights.py        Fast-FoundationStereo checkpoints into weights/ (the agent harness's arm.depth())
 data/              LeRobot dataset maintenance and one-time conversions of external data into LeRobot v3
   reencode_dataset.py          re-encode a dataset's videos to short-GOP h264, optionally resized
@@ -33,6 +37,7 @@ agent_train/       the Unsloth GGUF LoRA environment (`agent-train` extra): setu
 slurm/local/       eryk-pc jobs: train.sbatch, agent_finetune.sbatch (the agent's LoRA update in the
                    .venv-agent-train environment), agent_eval.sbatch (the base Qwen4-35B through
                    llama-server driving the Genesis pick-and-place benchmark, experiments/agent/runner.py),
+                   agent_servers.sbatch (a real-arm session's model server and stereo matcher),
                    Open-X download and re-encode, Push-T conversion;
                    watch_job.sh logs a job's GPU, memory and log lines
 slurm/sockeye/     UBC ARC Sockeye jobs: train.sbatch, train_pair.sbatch (two runs on one V100)
@@ -66,12 +71,16 @@ to force re-detection after a cable swap.
 The agent harness (docs/agent-rl-plan.md) is a server any client drives with Python:
 
 ```bash
-python main.py run=agent_genesis                                 # the harness server, on Genesis
+python main.py run=agent_real                                   # the harness server, on the real arm
+python main.py run=agent_genesis                                # the harness server, on Genesis
+./src/thesis/scripts/agent/run_evaluation_gui.sh                # the evaluation GUI: open the link it prints
 python -m thesis.scripts.agent_repl --server localhost:8765      # type code at it
 claude mcp add robot-harness -- $PWD/.venv/bin/python -m thesis.scripts.agent_mcp --server localhost:8765
-python -m thesis.experiments.agent.runner --harness localhost:8765 --endpoint http://127.0.0.1:8093/v1 \
-    --seeds 1000 1001 --out rollouts.jsonl                       # a model on an OpenAI-compatible endpoint
+python -m thesis.experiments.agent.runner --harness localhost:8765 --repo-id local/<name> \
+    --endpoint http://127.0.0.1:8093/v1 --directive "..." --episodes 3   # batches from the command line
+                                                                 # (--seeds 1000 1001 instead on Genesis)
 OUT=<dir> sbatch src/thesis/scripts/slurm/local/agent_eval.sbatch   # the Qwen4 benchmark on eryk-pc
+sbatch src/thesis/scripts/slurm/local/agent_servers.sbatch           # eryk-pc's side of a real-arm session
 ```
 
 Full operating reference, including the recording workflow:

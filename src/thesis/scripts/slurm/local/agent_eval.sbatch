@@ -1,6 +1,6 @@
 #!/bin/bash
 # The base Qwen4-35B-A3B driving the agent harness on the Genesis pick-and-place benchmark
-# (run=agent_genesis_bench) on eryk-pc: llama-server on the V100 (layers that don't fit in
+# (run=agent_genesis) on eryk-pc: llama-server on the V100 (layers that don't fit in
 # RAM), one Genesis harness per task on the RTX 2060, and one runner per task
 # (experiments/agent/runner.py), PAR tasks at a time (default 2: each Genesis takes ~3.3 GB of
 # the RAM that otherwise caches the model's CPU-side weights) on separate llama.cpp slots.
@@ -11,11 +11,12 @@
 # Env knobs: TASKS (place bin stack color), PAR (tasks at once), SEEDS (1000..1009), BUDGET (context tokens per
 # episode), MAX_TURNS, THINK (reasoning tokens per reply), PY (a python with Genesis and
 # lerobot), LLAMA (llama-server), GGUF, MMPROJ, LORA (a GGUF adapter from the fine-tune's export, applied at scale 1;
-# unset serves the base model), STREAM (1 by default: the runners stream replies to the harnesses' live view; 0 off).
-# Watch it live from the Mac: python -m thesis.debug.agent_live --ssh pc --out $OUT (reads $OUT/logs/harness_ports).
-# Each task records a LeRobot dataset under
-# $OUT/<task> (agent_episodes.jsonl holds the sim's task_success) and the runner's outcome
-# lines in $OUT/<task>/rollouts.jsonl; logs go to $OUT/logs.
+# unset serves the base model), STREAM (1 by default: the runners stream replies to the harnesses' live view; 0 off),
+# DIRECTIVE (the task in words the model gets with the sim's goal render).
+# Watch it live from the Mac: python -m thesis.experiments.agent.gui --ssh pc --out $OUT (reads $OUT/logs/harness_ports).
+# Each task records a LeRobot dataset $OUT/<task> (the harness's HF_LEROBOT_HOME is $OUT, the repo id the task): the transcript, every image the
+# model got (views/) and the sim's verdict as next.success on each episode's last frame.
+# The success rates at the end are read from the finalized datasets (scripts/agent_outcomes.py).
 #SBATCH --partition=main
 #SBATCH --gres=gpu:v100:1,gpu:rtx2060:1
 #SBATCH --cpus-per-task=12
@@ -31,8 +32,9 @@ OUT=${OUT:?set OUT to the output directory}
 TASKS=${TASKS:-place bin stack color}
 SEEDS=${SEEDS:-1000 1001 1002 1003 1004 1005 1006 1007 1008 1009}
 BUDGET=${BUDGET:-32768}
+DIRECTIVE=${DIRECTIVE:-"Make the scene look like the goal image, which shows zed_left's view of the scene as it should be when you are done."}
 MAX_TURNS=${MAX_TURNS:-40}
-THINK=${THINK:-4096}
+THINK=${THINK:-16384}
 PY=${PY:-$REPO/.venv/bin/python}
 LLAMA=${LLAMA:-$HOME/projects/DeformGuava/.cache/llama.cpp/build/bin/llama-server}
 SNAP=$HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad
@@ -93,8 +95,8 @@ run_group() {
     local ports=()
     for t in "$@"; do
         ports+=($(free_port))
-        CUDA_VISIBLE_DEVICES=$RTX "$PY" "$REPO/main.py" run=agent_genesis_bench eval.robot.scene.task=$t \
-            agent.port=${ports[$i]} agent.host=127.0.0.1 agent.record_root="$OUT/$t" \
+        HF_LEROBOT_HOME="$OUT" CUDA_VISIBLE_DEVICES=$RTX "$PY" "$REPO/main.py" run=agent_genesis eval.robot.scene.task=$t \
+            agent.port=${ports[$i]} agent.host=127.0.0.1 \
             hydra.run.dir="$OUT/logs/hydra_$t" > "$OUT/logs/harness_$t.log" 2>&1 &
         PIDS+=($!)
         i=$((i + 1))
@@ -119,9 +121,10 @@ run_group() {
     local runners=()
     i=0
     for t in "$@"; do
-        "$PY" -m thesis.experiments.agent.runner --harness 127.0.0.1:${ports[$i]} \
-            --endpoint http://127.0.0.1:$PORT/v1 --model qwen4 --seeds $SEEDS \
-            --token-budget "$BUDGET" --max-turns "$MAX_TURNS" --out "$OUT/$t/rollouts.jsonl" $([ "$STREAM" = 1 ] && echo --stream) \
+        "$PY" -m thesis.experiments.agent.runner --harness 127.0.0.1:${ports[$i]} --repo-id "$t" \
+            --endpoint http://127.0.0.1:$PORT/v1 --model qwen4 --seeds $SEEDS --directive "$DIRECTIVE" \
+            --goal "render:zed_left=the solved scene, rendered from zed_left" \
+            --token-budget "$BUDGET" --max-turns "$MAX_TURNS" $([ "$STREAM" = 1 ] && echo --stream) \
             > "$OUT/logs/runner_$t.log" 2>&1 &
         runners+=($!)
         i=$((i + 1))
@@ -131,7 +134,7 @@ run_group() {
         for p in "${runners[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
         [ $alive = 0 ] && break
         sleep 60
-        echo "$(( ($(date +%s) - T0) / 60 )) min: $(cat "$OUT"/*/rollouts.jsonl 2>/dev/null | wc -l) episodes done;" \
+        echo "$(( ($(date +%s) - T0) / 60 )) min: $(cat "$OUT"/*/meta/info.json 2>/dev/null | grep -o '"total_episodes": *[0-9]*' | awk '{s += $NF} END {print s + 0}') episodes saved;" \
             "$(free -m | awk '/Mem/{print $3 " MB used, " $6 " MB cache"}');" \
             "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader | tr '\n' ' ')"
     done
@@ -146,3 +149,4 @@ while [ $# -gt 0 ]; do
 done
 grep -h "prompt eval time\|       eval time" "$OUT/logs/llama-server.log" | tail -4
 echo "all tasks finished after $(( $(date +%s) - T0 )) s"
+"$PY" -m thesis.scripts.agent_outcomes $(for t in $TASKS; do echo "$OUT/$t"; done)

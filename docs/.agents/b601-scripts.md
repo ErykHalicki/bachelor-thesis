@@ -18,7 +18,13 @@ its target to make its own holding torque, which is 8° at this arm's elbow and
 13–19 cm at the end effector — a standing tracking error under teleoperation,
 and a pose-dependent gap between a recorded action and the state it produced.
 
-This script only takes the *position gains* away on top of that. The wrapper resolves ports (shared `common.sh`) and hands off to a
+This script only takes the *position gains* away on top of that, through the follower's own
+compliant mode, `RebotB601Follower.set_compliant` — the same call the agent harness's
+**Pose by hand** makes (`control.compliant`). It sets kp to `compliant_kp` (0; `hold=true` gives
+it `hold_kp`) and kd to `compliant_kd` (`kd`, or `hold_kd`) on every MIT joint, and restores the
+gains before when it is turned off. A FORCE_POS gripper (the default) keeps its gains and follows
+the hand through its goal, which the script keeps at the measured position while floating. The
+wrapper resolves ports (shared `common.sh`) and hands off to a
 Hydra app, and homing / Ctrl-C handling / disconnect are the shared helpers in
 `b601/common.py` rather than a second implementation.
 
@@ -45,7 +51,6 @@ fix those (`--recalibrate`) before going further.
 ./src/thesis/scripts/b601/gravity_compensation.sh
 ./src/thesis/scripts/b601/gravity_compensation.sh hold=true
 ./src/thesis/scripts/b601/gravity_compensation.sh gain=0.95 '++scale={elbow_flex: 1.2}'
-./src/thesis/scripts/b601/gravity_compensation.sh '++joints=[shoulder_lift]'
 ```
 
 Controls, via the same keyboard backend as the rollout session:
@@ -66,9 +71,10 @@ Controls, via the same keyboard backend as the rollout session:
   instead of drooping `g(q)/kp` below it.
 - Homing gets the same assist, at both ends of the session, so the arm no longer
   hangs behind the ramp on its way home.
-- Default is free-floating (`kp=0`); `hold=true` adds a light spring so the arm
-  drifts back to where it was released. `joints=[...]` floats a subset for
-  per-joint checks — the rest stay stiff rather than going limp.
+- Default is free-floating (`kp=0`); `hold=true` floats on `hold_kp`/`hold_kd`
+  instead. The goal tracks the measured pose while floating, so that spring pulls
+  only toward where the arm already is: it does not draw the arm back to where it
+  was released, and in practice `hold` mostly adds damping.
 - The trim knobs (`gain`, `scale`, `payload_kg`, `payload_com`, `max_torque`)
   are the follower's own `gravity_*` config fields — set them there to affect
   every session, or pass them here to override for one run. Left unset they

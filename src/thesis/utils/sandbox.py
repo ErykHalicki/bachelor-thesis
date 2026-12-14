@@ -196,6 +196,7 @@ class Sandbox:
         self.max_output_chars = max_output_chars
         self._specs = {n: _describe(n, fn) for n, fn in handlers.items()}
         self._lock = threading.Lock()
+        self._interrupted = threading.Event()
         self._proc = None
         self._conn = None
         self._finalizer = None
@@ -251,6 +252,7 @@ class Sandbox:
         """Run `code` in the persistent namespace; a wall-clock limit covers handler time too."""
         limit = self.timeout_s if timeout_s is None else timeout_s
         with self._lock:
+            self._interrupted.clear()
             if self._proc is None:
                 self._start()
             deadline = time.monotonic() + limit
@@ -258,10 +260,16 @@ class Sandbox:
                 self._send(("exec", code))
                 while True:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not self._conn.poll(remaining):
+                    if self._interrupted.is_set():
+                        self._kill()
+                        return RunResult("", "Interrupted: the call was stopped from outside; "
+                                             "the process was killed and the namespace was reset.", True)
+                    if remaining <= 0:
                         self._kill()
                         return RunResult("", f"TimeoutError: code exceeded the {limit:g} s limit; "
                                              "the process was killed and the namespace was reset.", True)
+                    if not self._conn.poll(min(remaining, 0.2)):
+                        continue
                     try:
                         msg = self._conn.recv()
                     except (EOFError, OSError):
@@ -281,6 +289,12 @@ class Sandbox:
             except BaseException:
                 self._kill()
                 raise
+
+    def interrupt(self) -> None:
+        """Kill the call `run()` is running, from another thread: it returns within a fraction
+        of a second (once a handler it is inside returns), with the namespace reset. No effect
+        when nothing runs."""
+        self._interrupted.set()
 
     def reset(self) -> None:
         """Discard the namespace; the next `run()` starts a fresh child and re-runs the preamble."""

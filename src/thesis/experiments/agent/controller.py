@@ -1,33 +1,47 @@
 """The control thread: the only code that touches the robot once the harness is up.
 
-Time is robot time: control ticks that execute a motion (a waypoint, a gripper move, a
-wait). Only those ticks are recorded, so a dataset frame is 1/fps of the arm acting and the
-model's thinking never shows up as frames. A tick reads an observation, keeps a copy as
-the latest, and sends the next queued waypoint, which then becomes the hold target, so a
-motion ends held where it was commanded to.
+A tick reads an observation, keeps a copy as the latest, and sends the next queued
+waypoint, or the hold target when nothing is queued. A waypoint becomes the hold target once
+sent, so a motion ends held where it was commanded to.
 
-Between motions the two kinds of robot differ. A real arm must keep being commanded, so
-the thread goes on sending the hold target at `fps` (paced with `precise_sleep`) without
-recording. A simulator (`sim=True`) does not tick at all: its world is frozen while the
-model thinks, and during a motion it steps as fast as it can, so sim speed never changes
-an episode.
+What happens while the model thinks is set by `record_idle`:
+
+    True    every tick is a frame, the thinking included: the scene keeps going meanwhile
+            (a weak grasp slips, a person reaches in) and the dataset shows it. The thread
+            ticks at `fps` (paced with `precise_sleep`); a simulator steps once per tick, so
+            its world runs on as the real one does (one that cannot keep up runs slower than
+            the wall clock, and its frames are sim time).
+    False   only ticks that execute a motion (a waypoint, a gripper move, a wait) are frames,
+            so the dataset is robot time and thinking leaves no frames. A real arm must keep
+            being commanded, so it goes on ticking at `fps` without recording; a robot whose
+            time stands still between ticks (`pausable`, a simulator's privileged.pause) does
+            not tick at all, its world frozen while the model thinks, and steps as fast as it
+            can during a motion.
 
 Other threads talk to it through a small API:
 
     execute(targets)        queue tick-by-tick targets, block until all are sent
     stop()                  drop the queue; if that cut a motion short, hold the measured joints
     hold(target)            replace the hold target
+    follow(on)              while on, the hold target is the measured joints, every tick (a
+                            compliant arm moved by hand keeps its goal where the hand put it)
     enqueue_events(rows)    transcript rows for the next recorded frame
     call(fn)                run fn(robot) on the control thread between ticks
-    reset_scene()           a sim's own reset, or homing a real arm
-    begin_recording / end_recording
+    reset_scene()           the robot's own reset, or homing for an operator's reset
+    set_recorder(recorder)  the dataset frames go to (between episodes)
+    begin_recording / end_recording, then save_recording(verdict) or discard_recording()
 
 `call` exists because a simulator is not thread-safe: anything else that reads the robot
 (a goal render, a reset) runs on this thread between ticks, and nothing else moves the
 arm meanwhile. A real arm homes the same way, so sending pauses while it ramps.
 
-Transcript rows ride on the next recorded frame. Rows queued after an episode's last motion
-are put on one extra held frame recorded when the episode ends.
+Transcript rows ride on the next recorded frame. Without idle frames, rows queued after an
+episode's last motion go on one extra held frame recorded when the episode ends.
+
+An ended episode stays in the recorder's buffer until it is saved or discarded, so its
+verdict can come later: with outcome columns every frame is recorded with next.done and
+next.success False, and save_recording(verdict) sets them on the last frame (True and the
+verdict). An episode saved without a verdict has no done frame.
 
 Errors on the control thread are logged, the motion is dropped and the arm held, and the
 thread keeps running unless the robot has disconnected. The error is kept for the next
@@ -51,12 +65,18 @@ class ControlError(RuntimeError):
 
 
 EVENTS_FEATURE = {"dtype": "language", "shape": (1,), "names": None}
+# LeRobot's own per-frame outcome columns (lerobot.utils.constants DONE, SUCCESS): False on
+# every frame but the episode's last, which carries the verdict (none: no done frame)
+OUTCOME_FEATURES = {"next.done": {"dtype": "bool", "shape": (1,), "names": None},
+                    "next.success": {"dtype": "bool", "shape": (1,), "names": None}}
 
 
 class Controller:
-    def __init__(self, robot, fps, obs_features, action_names, recorder=None, sim=False):
+    def __init__(self, robot, fps, obs_features, action_names, recorder=None, outcome=False,
+                 record_idle=True, pausable=False):
         self.robot = robot
-        self.sim = bool(sim)
+        self.record_idle = bool(record_idle)
+        self.frozen = bool(pausable) and not self.record_idle
         self.force_record = False
         self.fps = float(fps)
         self.obs_features = obs_features
@@ -68,11 +88,14 @@ class Controller:
         self.latest = None
         self.latest_frame = None
         self.generation = 0
+        self.halted = False
         self.sent = 0
         self.error = None
         self.alive = True
         self.requests = deque()
         self.events = []
+        self.outcome = bool(outcome)
+        self.following = False
         self.recording = False
         self.task = None
         self.frames = 0
@@ -97,7 +120,7 @@ class Controller:
         while not self._closing:
             t0 = time.perf_counter()
             with self.cond:
-                if self.sim and not (self.queue or self.requests or self.force_record):
+                if self.frozen and not (self.queue or self.requests or self.force_record):
                     self.cond.wait(0.1)
                     continue
                 request = self.requests.popleft() if self.requests else None
@@ -121,7 +144,7 @@ class Controller:
                         self.alive = False
                         self.cond.notify_all()
                     return
-            if not self.sim:
+            if not self.frozen:
                 precise_sleep(max(0.0, period - (time.perf_counter() - t0)))
         with self.cond:
             self.alive = False
@@ -140,9 +163,14 @@ class Controller:
         obs = self.robot.get_observation()
         with self.cond:
             popped = bool(self.queue)
-            target = self.queue.popleft() if popped else self.hold_target
+            if popped:
+                target = self.queue.popleft()
+            elif self.following:
+                target = self._measured(obs, self.hold_target)
+            else:
+                target = self.hold_target
             self.hold_target = target
-            record = self.recording and (popped or self.force_record)
+            record = self.recording and (self.record_idle or popped or self.force_record)
             self.force_record = False
             self.latest = dict(obs)
             self.latest_frame = self.frames if record else None
@@ -169,11 +197,22 @@ class Controller:
         frame["action"] = np.array([target[n] for n in self.action_names], dtype=np.float32)
         frame["task"] = self.task
         frame["language_events"] = list(events)
+        if self.outcome:
+            frame["next.done"] = np.array([False])
+            frame["next.success"] = np.array([False])
         return frame
 
     def _check_alive(self):
+        if self.halted:
+            raise ControlError("the harness is shutting down")
         if not self.alive:
             raise ControlError(f"the control thread has stopped ({self.error!r})")
+
+    def halt(self):
+        """stop(), and refuse every motion and request from now on (shutdown)."""
+        with self.cond:
+            self.halted = True
+        self.stop()
 
     def call(self, fn, timeout=None):
         """fn(robot) run on the control thread between ticks; its result, or its error raised."""
@@ -211,6 +250,7 @@ class Controller:
         it short, ControlError when the control thread failed meanwhile."""
         self._check_alive()
         with self.cond:
+            self._check_alive()
             generation = self.generation
             self.error = None
             goal = self.sent + len(targets)
@@ -242,6 +282,25 @@ class Controller:
         with self.cond:
             self.hold_target = {**self.hold_target, **{k: float(v) for k, v in target.items()}}
 
+    def follow(self, on):
+        """While on, every tick holds the measured joints (a compliant arm moved by hand).
+        Turning it off holds where the arm was last measured."""
+        with self.cond:
+            self.following = bool(on)
+            self.queue.clear()
+            self.generation += 1
+            if self.latest is not None:
+                self.hold_target = self._measured(self.latest, self.hold_target)
+            self.cond.notify_all()
+
+    def set_recorder(self, recorder, outcome):
+        """Record into `recorder` from the next episode on (`outcome`: it has next.done /
+        next.success). Only between episodes."""
+        with self.rec_lock:
+            if self.recording:
+                raise RuntimeError("cannot switch datasets while an episode is recording")
+            self.recorder, self.outcome = recorder, bool(outcome)
+
     def enqueue_events(self, rows):
         """Transcript rows stored on the next recorded frame (dropped when not recording)."""
         with self.cond:
@@ -249,8 +308,9 @@ class Controller:
                 self.events.extend(rows)
 
     def reset_scene(self, self_resetting):
-        """Put the scene back and hold the arm at home. A sim resets itself on its next
-        observation after go_home(); a real arm ramps home while sending pauses."""
+        """Put the scene back and hold the arm at home. A robot that resets its own scene
+        does so on its next observation after go_home(); otherwise the arm ramps home while
+        sending pauses, for the operator to reset the scene."""
         def reset(robot):
             if self_resetting:
                 robot.go_home()
@@ -282,17 +342,18 @@ class Controller:
                 self.latest_frame = None
             self.task, self.frames, self.recording = task, 0, True
 
-    def end_recording(self, save, flush_timeout=5.0):
-        """Stop appending frames; save the episode or drop it. Waits (briefly) for queued
-        transcript rows to land on a frame first (an extra held frame carries them), and
-        pads an episode to two frames. Returns (episode_index or None, frames)."""
+    def end_recording(self, flush_timeout=5.0):
+        """Stop appending frames, keeping the episode in the buffer for save_recording or
+        discard_recording. Waits (briefly) for queued transcript rows to land on a frame
+        (without idle frames, an extra held frame carries them), and pads an episode to two
+        frames. Returns the frames recorded."""
         if self.recorder is None:
-            return None, 0
+            return 0
         deadline = time.monotonic() + flush_timeout
         with self.cond:
             # at least two frames: lerobot cannot append a one-frame video to a chunk file
-            while self.recording and self.alive and (self.events or self.frames < 2) \
-                    and time.monotonic() < deadline:
+            while (self.recording and self.alive and (self.events or self.frames < 2)
+                   and time.monotonic() < deadline):
                 self.force_record = True
                 self.cond.notify_all()
                 self.cond.wait(0.1)
@@ -301,14 +362,26 @@ class Controller:
             frames = self.frames
         with self.cond:
             self.events = []
-        if not self.recorder.has_pending_frames():
-            return None, 0
-        if not save:
-            self.recorder.clear_episode_buffer()
-            return None, frames
+        return frames
+
+    def save_recording(self, verdict=None):
+        """Save the ended episode; with outcome columns its last frame is marked done with
+        next.success = `verdict`, or left undone when `verdict` is None. Returns its
+        episode index, None when nothing was recorded."""
+        if self.recorder is None or not self.recorder.has_pending_frames():
+            return None
+        if self.outcome and verdict is not None:
+            buffer = self.recorder.writer.episode_buffer
+            buffer["next.done"][-1] = np.array([True])
+            buffer["next.success"][-1] = np.array([bool(verdict)])
         index = self.recorder.num_episodes
         self.recorder.save_episode()
-        return index, frames
+        return index
+
+    def discard_recording(self):
+        """Drop the ended episode's frames."""
+        if self.recorder is not None and self.recorder.has_pending_frames():
+            self.recorder.clear_episode_buffer()
 
     def close(self, timeout=5.0):
         self._closing = True

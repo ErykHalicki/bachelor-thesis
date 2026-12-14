@@ -8,7 +8,7 @@ fps: 30
 steps_per_action: 3
 views: {}
 
-# the chains the agent harness steers by fingertip pose (thesis.utils.kinematics)
+# the chains the agent harness steers by end effector pose (thesis.utils.kinematics)
 effectors:
   arm:
     urdf: assets/rebot_urdf/urdf/ReBot_Arm_DM.urdf

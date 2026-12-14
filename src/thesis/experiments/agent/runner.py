@@ -1,13 +1,26 @@
-"""The agent runner: a model behind an OpenAI-compatible endpoint (llama-server) plays
-episodes on the harness server, through the same `agent` session the MCP client and the
-REPL use (api.py is the contract).
+"""The agent runner: a model behind an OpenAI-compatible endpoint (llama-server, or OpenRouter)
+plays episodes on the harness server, through the same `agent` session the MCP client and
+the REPL use (api.py is the contract). The GUI (gui.py, scripts/agent/run_evaluation_gui.sh)
+runs episodes through the same run_episode; this command line is for batches.
 
-    python -m thesis.experiments.agent.runner --harness localhost:8765 \
-        --endpoint http://127.0.0.1:8093/v1 --model qwen4 --seeds 0 1 2 --out rollouts.jsonl
+    python -m thesis.experiments.agent.runner --harness 100.66.100.89:8765 \
+        --endpoint http://100.102.68.50:8093/v1 --repo-id local/agent_real --episodes 3 \
+        --directive "Put the orange block in the bowl."
+    python -m thesis.experiments.agent.runner --harness localhost:8765 --repo-id local/genesis_stack \
+        --endpoint http://127.0.0.1:8093/v1 --model qwen4 --seeds 0 1 2 \
+        --directive "Make the scene look like the goal image." --goal render:zed_left
 
-Per episode: start_episode(seed) with the sim's own task and goal render, then per model turn
-log_message("assistant", content, reasoning) and, if the turn called the tool, execute_code.
-The turn rules (docs/agent-rl-plan.md, Agent):
+--episodes N (default 1) runs N episodes; --seeds runs one per seed instead, each redrawing
+the scene from it, on a robot that can (privileged.reseed, e.g. Genesis). Between episodes
+on a robot that does not reset itself, the runner waits for ENTER once the scene is reset.
+Each episode's verdict is the robot's own where it has one (privileged.task_success),
+otherwise asked here: success, failure, skip (saved without a verdict) or discard.
+
+Per episode: start_episode(directive, goals, seed, player), whose reply carries the system
+prompt and tool schema to send (the harness's, exactly as it records them), then per model
+turn log_message("assistant", content, reasoning) and, if the turn called the tool,
+execute_code with the budget line (turn and context against their limits). The turn rules
+(docs/agent-rl-plan.md, Agent):
   - a call that does not run done(): its result goes back (a tool message, then the show()n
     views as a user message) and the model continues;
   - a text-only reply: the nudge goes back as a user message; `max_text_only` in a row end
@@ -16,20 +29,21 @@ The turn rules (docs/agent-rl-plan.md, Agent):
   - the context is append-only, reasoning included (sent back as `reasoning_content`, which
     llama.cpp's template keeps), and an episode whose context reaches `token_budget` ends
     as a timeout.
-The request shape (native tool calling, one tool, parallel calls off, sampling overrides,
-retries on 429/5xx) follows DeformGuava's NativeTools / OpenAICompatProvider.
+The reasoning effort is always REASONING_EFFORT (xhigh). The request shape (native tool
+calling, one tool, parallel calls off, sampling overrides, retries on 429/5xx) follows
+DeformGuava's NativeTools / OpenAICompatProvider.
 
 With `--stream` the reply is requested as a stream and its pieces (reasoning, text, the code
 as it is written) are passed to the harness's `live()` a few times a second, for a watcher
-(debug/agent_live.py); the reply the model gets back and the transcript are the same.
+(the GUI); the reply the model gets back and the transcript are the same.
 
-Each episode's outcome goes to `--out` as one JSON line: how it ended, the sim's privileged
-verdict, calls, tokens, robot seconds and wall-clock per turn.
+Everything about an episode is in the harness's dataset: the transcript, every image the
+model got, and its verdict (next.success). The runner only prints a line per episode to its
+log: how it ended, the verdict, calls, context tokens and wall-clock.
 """
 
 import argparse
 import base64
-import io
 import json
 import random
 import re
@@ -38,27 +52,17 @@ import time
 import urllib.error
 import urllib.request
 
-import numpy as np
-
-from .api import EXECUTE_CODE_SCHEMA, SYSTEM_PROMPT
-
 NUDGE = "The task isn't marked complete. Call `done()` when finished, otherwise continue."
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 
-def jpeg_url(image, quality=90):
-    from PIL import Image
-
-    buf = io.BytesIO()
-    Image.fromarray(np.asarray(image, dtype=np.uint8)).save(buf, format="JPEG", quality=quality)
-    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
-
-
-def image_parts(items, quality=90):
+def image_parts(items):
+    """The harness's images as chat content, each a label then the harness's own JPEG bytes,
+    unchanged: the model gets exactly the bytes the harness recorded."""
     parts = []
     for item in items or []:
-        parts += [{"type": "text", "text": f"[{item['label']}]"},
-                  {"type": "image_url", "image_url": {"url": jpeg_url(item["image"], quality)}}]
+        url = "data:image/jpeg;base64," + base64.b64encode(bytes(item["jpeg"])).decode()
+        parts += [{"type": "text", "text": f"[{item['label']}]"}, {"type": "image_url", "image_url": {"url": url}}]
     return parts
 
 
@@ -129,9 +133,10 @@ def read_stream(resp, on_delta):
         for choice in chunk.get("choices") or []:
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
-            if delta.get("reasoning_content"):
-                reasoning.append(delta["reasoning_content"])
-                on_delta("reasoning", delta["reasoning_content"])
+            thought = delta.get("reasoning_content") or delta.get("reasoning")
+            if thought:
+                reasoning.append(thought)
+                on_delta("reasoning", thought)
             if delta.get("content"):
                 content.append(delta["content"])
                 on_delta("content", delta["content"])
@@ -155,28 +160,75 @@ def read_stream(resp, on_delta):
     return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage or {}, "timings": timings or {}}
 
 
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+REASONING_EFFORT = "xhigh"
+
+
+def openrouter_key():
+    """The OpenRouter API key: env OPENROUTER_API_KEY, else ~/.config/thesis/openrouter_key."""
+    import os
+    from pathlib import Path
+
+    key = os.environ.get("OPENROUTER_API_KEY")
+    path = Path.home() / ".config" / "thesis" / "openrouter_key"
+    if not key and path.is_file():
+        key = path.read_text().strip()
+    if not key:
+        raise RuntimeError("no OpenRouter key: set OPENROUTER_API_KEY or write it to ~/.config/thesis/openrouter_key")
+    return key
+
+
+class Aborted(Exception):
+    """The client stopped the episode (run_episode's `should_stop`)."""
+
+
 class ChatClient:
     """POST /chat/completions with the one tool, retrying transient HTTP errors. With
-    `on_delta` the reply is streamed and its pieces passed on as they come."""
+    `on_delta` the reply is streamed and its pieces passed on as they come.
 
-    def __init__(self, endpoint, model, sampling=None, timeout=1800, tries=8):
+    `backend` "llama" is a llama-server (the Qwen4 GGUF): the reasoning effort goes in as its
+    chat template's own kwarg, always REASONING_EFFORT. "openrouter" is OpenRouter's
+    OpenAI-compatible API (`endpoint` defaults to it), with the key from openrouter_key() and
+    the effort as its `reasoning` field; its reasoning comes back as `reasoning` and is kept
+    as `reasoning_content` like llama-server's."""
+
+    def __init__(self, endpoint, model, sampling=None, timeout=1800, tries=8, backend="llama", api_key=None):
+        if backend not in ("llama", "openrouter"):
+            raise ValueError(f"backend must be llama or openrouter, got {backend!r}")
+        endpoint = endpoint or (OPENROUTER_URL if backend == "openrouter" else None)
         self.url = endpoint.rstrip("/") + "/chat/completions"
         self.model, self.sampling, self.timeout, self.tries = model, dict(sampling or {}), timeout, tries
+        self.backend = backend
+        self.api_key = api_key if api_key or backend != "openrouter" else openrouter_key()
 
-    def __call__(self, messages, max_tokens, on_delta=None, on_retry=None):
-        body = {"model": self.model, "messages": messages, "tools": [EXECUTE_CODE_SCHEMA], "tool_choice": "auto",
+    def __call__(self, messages, max_tokens, tools, on_delta=None, on_retry=None):
+        body = {"model": self.model, "messages": messages, "tools": tools, "tool_choice": "auto",
                 "parallel_tool_calls": False, "max_tokens": int(max_tokens), **self.sampling}
+        if self.backend == "llama":
+            body["chat_template_kwargs"] = {"reasoning_effort": REASONING_EFFORT}
+        else:
+            body["reasoning"] = {"effort": REASONING_EFFORT}
         if on_delta is not None:
             body.update(stream=True, stream_options={"include_usage": True})
         data = json.dumps(body).encode()
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         delay = 5.0
         for attempt in range(self.tries):
             if attempt and on_retry is not None:
                 on_retry()
-            request = urllib.request.Request(self.url, data=data, headers={"Content-Type": "application/json"})
+            request = urllib.request.Request(self.url, data=data, headers=headers)
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                    return json.loads(resp.read()) if on_delta is None else read_stream(resp, on_delta)
+                    if on_delta is not None:
+                        return read_stream(resp, on_delta)
+                    out = json.loads(resp.read())
+                    for choice in out.get("choices") or []:
+                        message = choice.get("message") or {}
+                        if message.get("reasoning") and not message.get("reasoning_content"):
+                            message["reasoning_content"] = message["reasoning"]
+                    return out
             except urllib.error.HTTPError as err:
                 if err.code not in RETRY_STATUSES or attempt == self.tries - 1:
                     raise RuntimeError(f"HTTP {err.code}: {err.read()[:2000]!r}") from err
@@ -190,12 +242,25 @@ class ChatClient:
             delay = min(2 * delay, 120)
 
 
-def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_turns=60, max_text_only=3,
-                max_reply_tokens=8192, jpeg_quality=90, log=print, stream=False, flush_s=0.25):
-    """One episode. `harness.call(method, *args)` is an `agent` session (or a fake), `chat(messages,
-    max_tokens)` an OpenAI chat completion. With `stream`, the reply's pieces go to the
-    harness's live() every `flush_s`. Returns the episode's record."""
+def budget_line(turn, max_turns, context, token_budget):
+    """The line the model sees after each call: its use against the limits (ceilings, not targets)."""
+    return f"turn {turn} of at most {max_turns} | context {context:,} of at most {token_budget:,} tokens"
+
+
+def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=32768, max_turns=60,
+                max_text_only=3, max_reply_tokens=8192, log=print, stream=False, flush_s=0.25, player=None,
+                should_stop=None):
+    """One episode, up to its end; the verdict is the caller's (finish_episode). `harness.call(method,
+    *args)` is an `agent` session (or a fake), `chat(messages, max_tokens, tools)` an OpenAI chat
+    completion. `goals` and `player` go to start_episode as they are. With `stream`, the reply's
+    pieces go to the harness's live() every `flush_s`. `should_stop()`, when given, is checked
+    between turns and while a reply streams; true ends the episode as "aborted" (whoever sets
+    it also interrupts a running call). Returns the episode's record, its `ended` the harness's
+    ENDED (api.py)."""
     pending, flushed = [], [time.monotonic()]
+
+    def stopping():
+        return should_stop is not None and should_stop()
 
     def flush():
         if pending:
@@ -204,6 +269,8 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
         flushed[0] = time.monotonic()
 
     def on_delta(style, text):
+        if stopping():
+            raise Aborted
         if pending and pending[-1].get("style") == style:
             pending[-1]["text"] += text
         else:
@@ -215,18 +282,21 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
         pending.append({"kind": "restart"})
         flush()
 
-    obs = harness.call("start_episode", task, None, seed)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+    obs = harness.call("start_episode", directive, goals, seed, None, player)
+    tools = obs["tools"]
+    messages = [{"role": "system", "content": obs["system"]},
                 {"role": "user", "content": [{"type": "text", "text": obs["text"]},
-                                             *image_parts(obs.get("images"), jpeg_quality)]}]
-    rec = {"seed": seed, "episode_index": obs.get("episode_index"), "task": obs["text"].splitlines()[0],
-           "end": None, "success_claimed": None, "task_success": None, "calls": 0, "turns": [],
+                                             *image_parts(obs.get("images"))]}]
+    rec = {"seed": seed, "episode_index": obs.get("episode_index"),
+           "end": None, "success_claimed": None, "verdict": None, "calls": 0, "turns": [],
            "text_only": 0, "context_tokens": 0, "completion_tokens": 0}
     t_start = time.monotonic()
     text_only = 0
     ended = None
     try:
         for turn in range(max_turns):
+            if stopping():
+                raise Aborted
             room = token_budget - rec["context_tokens"]
             if room <= 256:
                 rec["end"] = "token_budget"
@@ -235,10 +305,10 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
             if stream:
                 pending.append({"kind": "turn"})
                 flush()
-                response = chat(messages, min(max_reply_tokens, room), on_delta=on_delta, on_retry=on_retry)
+                response = chat(messages, min(max_reply_tokens, room), tools, on_delta=on_delta, on_retry=on_retry)
                 flush()
             else:
-                response = chat(messages, min(max_reply_tokens, room))
+                response = chat(messages, min(max_reply_tokens, room), tools)
             gen_s = time.monotonic() - t0
             choice = response["choices"][0]
             msg = choice["message"]
@@ -288,7 +358,8 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
                 rec["turns"].append(info)
                 continue
             t1 = time.monotonic()
-            result = harness.call("execute_code", code if len(code) <= 3000 else pieces(code))
+            budget = budget_line(turn + 1, max_turns, rec["context_tokens"], token_budget)
+            result = harness.call("execute_code", code if len(code) <= 3000 else pieces(code), budget)
             rec["calls"] += 1
             info.update(exec_s=round(time.monotonic() - t1, 2), error=bool(result.get("error")),
                         shown=len(result.get("images") or []))
@@ -303,20 +374,25 @@ def run_episode(harness, chat, seed=None, task=None, token_budget=32768, max_tur
                 rec["summary"] = result.get("summary")
                 break
             if result.get("images"):
-                messages.append({"role": "user", "content": image_parts(result["images"], jpeg_quality)})
+                messages.append({"role": "user", "content": image_parts(result["images"])})
+            if stopping():
+                raise Aborted
         else:
             rec["end"] = "turn_limit"
+    except Aborted:
+        rec["end"] = "aborted"
     except Exception as err:  # noqa: BLE001 - the episode is saved and the run goes on
-        rec["end"] = "error"
-        rec["error"] = repr(err)[:2000]
+        rec["end"] = "aborted" if stopping() else "error"
+        if rec["end"] == "error":
+            rec["error"] = repr(err)[:2000]
     if ended is None:
         try:
-            ended = harness.call("end_episode", False if rec["end"] != "error" else None, rec["end"]) or {}
+            ended = harness.call("end_episode", None, rec["end"]) or {}
         except Exception as err:  # noqa: BLE001
             rec["end_error"] = repr(err)[:500]
             ended = {}
-    rec["task_success"] = ended.get("task_success")
-    rec["report"] = ended.get("report")
+    rec["ended"] = ended
+    rec["robot_verdict"] = ended.get("robot_verdict")
     rec["frames"] = ended.get("frames")
     rec["wall_s"] = round(time.monotonic() - t_start, 1)
     return rec
@@ -332,36 +408,110 @@ class _Harness:
         from thesis.utils.wire import Session
 
         if self.session is None or not self.session.alive:
-            self.session = Session(self.address, "agent", {"client": "runner", "jpeg_quality": 90}, timeout=1800)
+            self.session = Session(self.address, "agent", {"client": "runner"}, timeout=1800)
         return self.session.call(method, *args)
+
+
+def parse_goal(spec, cameras=None):
+    """A --goal as start_episode's GOAL: `render:<camera>`, `camera:<camera>` (captured when the
+    episode starts) or an image file, each optionally followed by `=<tag>`."""
+    source, _, tag = spec.partition("=")
+    kind, _, camera = source.partition(":")
+    if kind in ("render", "camera") and camera:
+        return {"tag": tag or f"goal, seen from {camera}", kind: camera}
+    from pathlib import Path
+
+    path = Path(source).expanduser()
+    if not path.is_file():
+        raise SystemExit(f"--goal {spec!r}: not render:<camera>, camera:<camera> or an image file")
+    return {"tag": tag or f"goal image {path.name}", "file": str(path)}
+
+
+def resolve_goals(harness, goals):
+    """GOALs as the harness takes them: `camera` goals captured now, files sent as JPEG."""
+    import io
+
+    from PIL import Image
+
+    out = []
+    for goal in goals:
+        goal = dict(goal)
+        if "camera" in goal:
+            goal["capture"] = harness.call("capture", goal.pop("camera"))["id"]
+        elif "file" in goal:
+            with Image.open(goal.pop("file")) as img:
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="JPEG", quality=95)
+            goal["jpeg"] = buf.getvalue()
+        out.append(goal)
+    return out
+
+
+def ask_verdict(index):
+    """Success / fail / skip / discard at the terminal: True, False, None, or "discard"."""
+    while True:
+        answer = input(f"episode {index}: did the scene reach the goal? [y]es / [n]o / [s]kip / [d]iscard ").strip().lower()
+        if answer in ("y", "yes", "n", "no", "s", "skip", "d", "discard"):
+            return {"y": True, "n": False, "s": None, "d": "discard"}[answer[0]]
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--harness", default="localhost:8765")
-    p.add_argument("--endpoint", default="http://127.0.0.1:8093/v1")
+    p.add_argument("--repo-id", help="the dataset the harness records into (in its LeRobot cache); "
+                                     "required unless it records nothing")
+    p.add_argument("--backend", choices=("llama", "openrouter"), default="llama")
+    p.add_argument("--endpoint", default=None, help="the model's OpenAI-compatible base URL "
+                                                    "(default: http://127.0.0.1:8093/v1, or OpenRouter's)")
     p.add_argument("--model", default="qwen4")
-    p.add_argument("--seeds", type=int, nargs="+", required=True)
-    p.add_argument("--task", default=None, help="instruction; default the sim's own")
+    count = p.add_mutually_exclusive_group()
+    count.add_argument("--episodes", type=int, default=1, help="episodes to run (default 1)")
+    count.add_argument("--seeds", type=int, nargs="+",
+                       help="one episode per seed, the scene redrawn from it (robots with privileged.reseed)")
+    p.add_argument("--directive", required=True, help="the task in words, and what the goals show")
+    p.add_argument("--goal", action="append", default=[],
+                   help="a goal image, repeatable, in order: render:<camera>, camera:<camera> (captured at "
+                        "each start) or a file, each optionally =<tag>")
     p.add_argument("--token-budget", type=int, default=32768, help="context tokens per episode")
     p.add_argument("--max-turns", type=int, default=60)
     p.add_argument("--max-text-only", type=int, default=3)
     p.add_argument("--max-reply-tokens", type=int, default=8192)
     p.add_argument("--sampling", default='{"temperature": 0.6, "top_p": 0.95, "top_k": 20}')
-    p.add_argument("--out", required=True, help="append one JSON line per episode")
     p.add_argument("--stream", action="store_true", help="stream replies and pass them to the harness's live()")
     a = p.parse_args(argv)
+    if a.episodes < 1:
+        p.error("--episodes must be at least 1")
     harness = _Harness(a.harness)
-    chat = ChatClient(a.endpoint, a.model, json.loads(a.sampling))
-    for seed in a.seeds:
-        print(f"episode seed {seed}", flush=True)
-        rec = run_episode(harness, chat, seed=seed, task=a.task, token_budget=a.token_budget, max_turns=a.max_turns,
+    about = harness.call("describe")
+    if a.repo_id:
+        harness.call("open_dataset", a.repo_id)
+    elif about.get("record") and not about.get("repo_id"):
+        p.error("the harness records episodes: name the dataset with --repo-id")
+    endpoint = a.endpoint or ("http://127.0.0.1:8093/v1" if a.backend == "llama" else None)
+    chat = ChatClient(endpoint, a.model, json.loads(a.sampling), backend=a.backend)
+    goals = [parse_goal(g) for g in a.goal]
+    self_resetting = "privileged.reset_scene" in (about.get("provides") or [])
+    seeds = a.seeds or [None] * a.episodes
+    for i, seed in enumerate(seeds):
+        name = f"episode {i + 1}/{len(seeds)}" + ("" if seed is None else f" (seed {seed})")
+        if i and not self_resetting:
+            input(f"reset the scene, then press ENTER for {name} ")
+        print(name, flush=True)
+        rec = run_episode(harness, chat, a.directive, resolve_goals(harness, goals), seed=seed,
+                          token_budget=a.token_budget, max_turns=a.max_turns,
                           max_text_only=a.max_text_only, max_reply_tokens=a.max_reply_tokens,
-                          log=lambda s: print(s, flush=True), stream=a.stream)
-        print(f"seed {seed}: {rec['end']} task_success={rec['task_success']} calls={rec['calls']} "
+                          log=lambda s: print(s, flush=True), stream=a.stream,
+                          player={"backend": a.backend, "model": a.model})
+        verdict = rec["robot_verdict"]
+        if verdict is None and about.get("judge") and rec["ended"].get("pending"):
+            verdict = ask_verdict(rec.get("episode_index"))
+        if verdict == "discard":
+            harness.call("discard_episode")
+            saved = {"episode_index": None}
+        else:
+            saved = harness.call("finish_episode", verdict)
+        print(f"{name}: {rec['end']} verdict={verdict} saved_as={saved.get('episode_index')} calls={rec['calls']} "
               f"context={rec['context_tokens']} wall={rec['wall_s']} s", flush=True)
-        with open(a.out, "a") as f:
-            f.write(json.dumps(rec) + "\n")
 
 
 if __name__ == "__main__":

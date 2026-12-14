@@ -1,51 +1,104 @@
 """The agent harness contract: what code sees, the one tool, and the server's session API.
 
-Every client (the agent runner, the Claude Code MCP server, the REPL) opens a session of
-kind `agent` on the harness server (`thesis.utils.wire.Session(address, "agent", body)`)
-and calls these methods with `session.call(name, *args)`:
+Every client (the agent runner and its GUI, the Claude Code MCP server, the REPL) opens a
+session of kind `agent` on the harness server (`thesis.utils.wire.Session(address, "agent",
+body)`) and calls these methods with `session.call(name, *args)`. The harness never asks
+anything at its own console: the client picks the dataset and judges every episode. One
+client holds each kind at a time. A `control` session serves the same methods but
+start_episode and execute_code, so a second client can interrupt, capture, pose, judge and
+log while the `agent` session is held (the GUI does); `watch` serves only watch().
 
-    start_episode(task: str | None, goal_image: ndarray | None, seed: int | None) -> OBSERVATION
-        Resets the scene (a sim resets itself; a real arm homes and waits for the operator
-        at the server's console) and starts recording. With no goal image given, a sim's
-        own goal render is used when the server is configured with `goal_camera`. A sim
-        draws its scene from `seed`; with `task` None it supplies the instruction itself.
-    execute_code(code: str) -> RESULT
+    describe() -> {"robot", "cameras", "fps", "state_names", "provides", "judge", "record",
+                   "repo_id", "episode_active", "pending", "robot_verdict", "pending_frames",
+                   "compliant"}
+        What the robot is and can do, and the harness's state (also the ACCEPTED body).
+        robot_verdict and pending_frames describe the episode waiting for its verdict.
+    datasets() -> [repo_id]
+        The LeRobot datasets in the harness machine's cache (HF_LEROBOT_HOME).
+    open_dataset(repo_id: str) -> DATASET
+        Record into HF_LEROBOT_HOME/<repo_id> from the next episode on, between episodes only.
+        An existing dataset is appended to if its features and control settings match the
+        robot's (it raises naming the differences otherwise); a new repo id is created.
+    dataset_info() -> DATASET | None
+    capture(camera: str) -> {"id", "camera", "jpeg"}
+        The camera's latest frame, kept by the harness for a goal: those exact bytes reach the
+        model.
+    pose_by_hand(on: bool) -> {"compliant"}
+        On a robot that provides control.compliant, between episodes: the arm (gripper too)
+        goes limp to be moved by hand; off holds it where it was let go.
+    start_episode(directive: str, goals: [GOAL] | None, seed: int | None,
+                  camera_notes: dict[str, str] | None, player: dict | None) -> OBSERVATION
+        Resets the scene (a robot that resets itself does; otherwise the arm homes) and starts
+        recording. Refused while an episode runs or waits for its verdict, and, when the
+        harness records, before a dataset is open. `seed` redraws the scene, only on a robot
+        that can (privileged.reseed). The system prompt is the same for every episode;
+        everything about the task, the scene and the rig is in the first user message.
+        `directive` (required) says what to do in words, and with goals what they show and
+        what to do with them; it is stored as the episode's LeRobot task. `camera_notes`
+        ({camera: words}, no numbers; by default the server's `agent.camera_notes`) say
+        roughly where each camera sits and points. `player` ({"backend", "model"}) is
+        recorded with the transcript and never shown to the model.
+    execute_code(code: str, budget: str | None) -> RESULT
         Runs `code` in the episode's namespace (NAMESPACE_DOC). Raises when no episode is
-        active. A call that runs `done(...)` ends and saves the episode. Output and
-        traceback are each cut to `agent.max_output_chars`.
+        active. `budget` (one line: the turn and context used against their limits) is
+        appended to the status line. A call that runs `done(...)` ends the episode. Output
+        and traceback are each cut to `agent.max_output_chars`.
     log_message(role: str, content: str, reasoning: str | None) -> None
         Adds a transcript row the server cannot see itself: the model's own text and its
         reasoning (stored as a leading <think>...</think> block in the content), a nudge.
         Either text may be a list of strings, joined: the wire caps one string at 16 KB.
-    end_episode(success: bool | None, summary: str | None) -> {"episode_index", "root", "frames",
-                                                               "task_success"?, "report"?}
-        Saves the episode without `done` (an operator abort). A no-op with none active.
+    end_episode(success: bool | None, summary: str | None) -> ENDED
+        Ends the active episode without done() (a limit, an abort). `success` is a claim.
+    finish_episode(verdict: bool | None) -> {"episode_index", "frames", "verdict"}
+        Saves the ended episode: next.success = verdict on its last frame, or no done frame
+        with None. Never show the verdict to the model.
+    discard_episode() -> {"discarded": bool}
+        Drops the running or ended episode unsaved.
     live(entries: list[dict]) -> None
         Streamed pieces of the reply being generated, for watchers only (never recorded):
         {"kind": "turn"}, {"kind": "delta", "style": "reasoning"|"content"|"code", "text"},
         {"kind": "restart"}.
     stop() -> str
         Halts motion now: queued waypoints are dropped and the arm holds where it is.
+    interrupt() -> str
+        Aborts the running call: motion stops, its code is killed (the namespace is reset) and
+        it returns at once. Like stop(), it works while a call runs.
     status() -> str
-        One line: episode, gripper, fingertip pose.
+        One line: gripper and end effector pose (never the episode: any client may be a model).
+
+An episode that ends (done(), end_episode) has stopped recording, its arm homed, and waits
+unsaved for finish_episode or discard_episode; nothing else starts until then.
 
 A session of kind `watch` serves one method, watch(generation, cursor), without the episode
-lock: the latest frames of the model's first two cameras and the episode's live log since
-`cursor` (server.py, Harness.watch).
+lock: the latest frame of every camera, the latest state ({name: value}), the episode's live
+log since `cursor` and the harness's state (server.py, Harness.watch).
 
-OBSERVATION = {"text": str, "images": [{"label": str, "image": uint8 HxWx3}], "episode_index": int}
-    `images` holds the goal (label "goal") first, then one view per camera (label = camera).
+GOAL = {"tag": str, and one of "capture": id (from capture()) | "jpeg": bytes (an upload) |
+        "render": camera (the robot's privileged.goal_image.<camera>)}
+OBSERVATION = {"system": str, "tools": [dict], "text": str, "images": [{"label": str, "jpeg": bytes}],
+               "episode_index": int}
+    `system` is the system prompt and `tools` the tool schema, exactly as recorded: a client
+    sends these, never its own copy. `text` and `images` are the first user message: the
+    directive, the status line and any camera notes; the goals in order (labels
+    "goal 1: <tag>", ...), then one view per camera (label = camera). Every image is the
+    harness's JPEG, the exact bytes it recorded: pass them on unchanged.
 RESULT = {"output": str, "error": str | None, "status": str,
           "elapsed_s": float, "think_s": float,
-          "images": [{"label": str, "image": uint8 HxWx3}], "done": bool,
-          "success": bool | None, "summary": str | None, "episode_active": bool}
+          "images": [{"label": str, "jpeg": bytes}], "done": bool,
+          "success": bool | None, "summary": str | None, "episode_active": bool, "ended": ENDED}
     elapsed_s is the call's wall-clock run time, think_s the wall-clock gap since the previous
     result (the client's thinking). Robot time is not reported: the recorded frames are it.
     These are for logging and cost terms; clients should not show them to the model.
+    `ended` only when done() ended the episode.
+ENDED = {"pending": bool, "frames": int, "robot_verdict": bool | None}
+    `robot_verdict` is a robot's own check (privileged.task_success), for the client to pass
+    to finish_episode; None without one.
+DATASET = {"repo_id", "root", "fps", "episodes", "frames", "features": {key: {dtype, shape}},
+           "episode_list": [{"index", "frames", "task", "verdict", "player", "session"}]}
+    `session` marks the episodes this harness run recorded.
 
-The session's ACCEPTED body is {"robot": str, "cameras": [str], "fps": float,
-"namespace": NAMESPACE_DOC, "tool": EXECUTE_CODE_SCHEMA, "episode_active": bool}. The OPEN
-body may carry {"client": str, "jpeg_quality": int | None}; images cross as JPEG.
+The session's ACCEPTED body is describe() plus {"namespace": NAMESPACE_DOC, "tool":
+EXECUTE_CODE_SCHEMA}. The OPEN body may carry {"client": str}.
 """
 
 # the limits on one execute_code call, as the namespace doc states them (the harness's defaults)
@@ -56,63 +109,76 @@ Python runs in a namespace that persists across calls within an episode. It hold
 
 arm.joint_names()                 joint names, in the order joint vectors use
 arm.cameras()                     camera names
-arm.state()                       {"joints": {name: deg}, "gripper": 0..1 (1 open), "tcp": pose}
+arm.state()                       {"joints": {name: deg}, "gripper": 0..1 (1 open), "end_effector": pose}
 arm.limits()                      {"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m}, the box
-                                  the fingertip must stay in, "speed_deg_s": the joint speed of a move at speed=1}
+                                  the end effector must stay in, "speed_deg_s": the joint speed of a move at speed=1}
 arm.velocity()                    {name: deg/s} for the joints and the gripper, as the motors report it
 arm.torque()                      {name: N.m} for the joints and the gripper, as the motors report it;
                                   the gripper's rises when it squeezes something
 arm.camera(name)                  latest frame of that camera, numpy uint8 HxWx3, for your code to process
 arm.depth_cameras()               cameras with stereo depth (may be empty)
 arm.depth(name)                   depth in metres, float32 HxW aligned with arm.camera(name); NaN = unknown
-arm.points(name, frame="camera")  3D points, float32 HxWx3 metres, aligned with arm.camera(name); NaN = unknown.
-                                  frame="camera": that camera's frame (x right, y down, z forward);
-                                  frame="base": the arm's base frame (a calibrated camera only)
-arm.calibrated_cameras()          cameras whose pose and intrinsics are known (may be empty)
-arm.camera_pose(name)             4x4 camera-to-base transform T: p_base = T[:3,:3] @ p_cam + T[:3,3]
-                                  (camera axes x right, y down, z forward); a gripper camera's is at the current joints
-arm.camera_matrix(name)           3x3 pinhole intrinsics K: u = K[0][0]*x/z + K[0][2], v = K[1][1]*y/z + K[1][2]
-arm.project(name, xyz)            pixel [u, v] of a base-frame point (or a list of points) in that camera
-arm.pixel_to_plane(name, u, v, z=0.0)
-                                  base-frame [x, y, z] where that pixel's ray meets the horizontal plane at height z
-arm.fk(q=None)                    fingertip pose for joint vector q (default: current joints)
+arm.points(name)                  3D points, float32 HxWx3 metres, aligned with arm.camera(name); NaN = unknown.
+                                  In that camera's own frame: x right, y down, z forward
+arm.camera_matrix(name)           3x3 pinhole intrinsics K: u = K[0][0]*x/z + K[0][2], v = K[1][1]*y/z + K[1][2];
+                                  raises for a camera whose intrinsics are unknown
+arm.fk(q=None)                    end effector pose for joint vector q (default: current joints)
 arm.ik(pose, seed=None)           {"q": [deg], "residual_m": float, "at_limit": [joint names]};
                                   raises if the pose is unreachable. Does not move the arm
 arm.ik_line(start, end, n=20)     n joint vectors along the straight line between two poses
 arm.move_joints(q, relative=False, speed=None)
                                   move through one joint vector or a list of them (waypoints);
                                   blocks until the arm arrives. `speed` scales the default (<= 1)
+arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None)
+                                  step the end effector from where it is: straight by dxyz (m), turning by
+                                  drpy (deg, about the frame's x, y, z); blocks until it arrives. The gripper
+                                  frame moves with it: x along the fingers toward their tips, y the way they
+                                  close, z = x cross y. frame="base" steps in the base frame instead
 arm.set_gripper(opening)          0 closed, 1 open; blocks until done
 arm.wait(seconds)                 hold still for that long, e.g. to let something settle
-show(camera, crop=None)           attach a view of `camera` to this call's result so you can see it;
-                                  crop = [x0, y0, x1, y1] in pixels zooms in
-done(success, summary="")         end the episode, saying whether the goal was reached
-np                                numpy
+show(view, crop=None, label=None) attach an image to this call's result so you can see it: a camera name
+                                  (its latest frame) or any image array your code made, e.g. a colour map
+                                  of arm.depth() or a mask. Arrays are HxW or HxWx3 in RGB order (cv2 gives
+                                  BGR); uint8 is shown as it is, other numbers scaled from their min to their
+                                  max, NaN black. crop = [x0, y0, x1, y1] in pixels zooms in; label names it
+done(success, summary="")         end the episode, saying whether the directive was carried out
+np, cv2, scipy                    numpy, OpenCV and SciPy, already imported
+
+Where the cameras sit is not measured, and you do not need it: do not try to work out camera
+poses or calibrate anything. Instead, check what you do against the images as you go: move,
+look, correct (arm.move_ee steps from where the end effector is). Take a large move when you are
+sure where it should go, and smaller ones as you get close or when you are unsure. The first
+message may say roughly, in words, where each camera is and which way it points.
 
 Joint vectors are lists of degrees in arm.joint_names() order, or {name: deg} dicts.
 A pose is {"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}: metres in the arm's base frame
-(x forward, y left, z up, origin at the base on the table) and degrees. The fingertips are
-the tool point. A top-down grasp is rpy [0, 90, yaw], fingers closing along the yawed y axis.
+(x forward, y left, z up, origin at the base) and degrees. The end effector is the
+point midway between the two fingers, at their tips. A top-down grasp is rpy [0, 90, yaw], fingers closing along the yawed y axis.
 
 Every motion is checked before anything moves: joint limits, joint speed, and a workspace
-box on the fingertip at every waypoint. A violation raises and the arm stays put.
+box on the end effector at every waypoint. A violation raises and the arm stays put.
 print() output and the value of a final bare expression come back to you; images only
-when you call show(). Between calls the arm holds still.
+when you call show(). Between calls the arm holds still. The status line after each call may
+also show the turn and context you have used against their limits: those are ceilings, not
+targets. Finishing in fewer turns is better.
 
-The code is ordinary Python. Besides np, OpenCV (cv2) and SciPy are installed, and you may
-import them and the standard library.
+The code is ordinary Python: np, cv2 and scipy are already imported (scipy's submodules load on
+first use, e.g. scipy.spatial.transform.Rotation), and you may import the standard library.
 """ + (f"One call may run for up to {CALL_LIMITS['exec_timeout_s']:g} s; past that it is killed, the arm stops and the\n"
          f"namespace is lost. Printed output past {CALL_LIMITS['max_output_chars']:,} characters is cut, and one call can\n"
          f"show() at most {CALL_LIMITS['show_per_call']} views.\n")
 
 ROLE = """\
-You control a robot arm. The user gives you a task and, usually, a goal image: the scene as it
-should look when the task is done. Move the arm so that the real scene reaches that state.
+You control a robot arm. Each episode starts with a message that gives your directive: what to
+do, in words. Some directives come with a goal image (labelled goal), and the directive says
+what it shows and what to do with it. The message also has the arm's state and the current
+view of each camera (labelled with the camera's name), and may say roughly where the cameras
+are.
 
 You act only by calling the execute_code tool with Python source. Each call runs your code on
-the robot and returns what it printed, any error, and the camera views it showed you. Keep
-calling it until the scene matches the goal, then end the episode from your code with
-done(True, summary), or with done(False, summary) if you cannot get there."""
+the robot and returns what it printed, any error, and the images it showed you. Keep
+calling it until the directive is carried out, then end the episode from your code with
+done(True, summary), or with done(False, summary) if you cannot."""
 
 # the system message of a model driving the harness (the runner sends it, the recorder stores it)
 SYSTEM_PROMPT = ROLE + "\n\n" + NAMESPACE_DOC
@@ -122,7 +188,7 @@ EXECUTE_CODE_SCHEMA = {
     "function": {
         "name": "execute_code",
         "description": "Run Python on the robot harness and get back its printed output, any "
-                       "traceback, a status line, and the camera views it show()ed.\n\n" + NAMESPACE_DOC,
+                       "traceback, a status line, and the images it show()ed.\n\n" + NAMESPACE_DOC,
         "parameters": {
             "type": "object",
             "properties": {"code": {"type": "string", "description": "Python source to run."}},

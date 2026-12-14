@@ -3,18 +3,23 @@
 hand. Invoked by src/thesis/scripts/b601/gravity_compensation.sh, which resolves
 the arm port and resets the follower's control mode first.
 
-The follower already carries the arm's own weight on every session -- see
-RebotB601FollowerConfig.gravity_compensation, which adds tau = g(q) to every MIT
-command. All this script does is take the position gains away: with kp at zero
-the arm is left holding itself up on that torque plus kd damping, so it feels
-weightless and can be pushed anywhere. Raise kp (or use `hold=true`) to have it
-spring back to wherever it was let go.
+Floating is the follower's own compliant mode, RebotB601Follower.set_compliant: the
+same call the agent harness's pose_by_hand makes (control.compliant). The follower
+carries the arm's weight on every session (RebotB601FollowerConfig.gravity_compensation
+adds tau = g(q) to every MIT command); set_compliant(True) takes the position gains away
+(kp `compliant_kp`, 0 unless `hold=true` gives it `hold_kp`; kd `compliant_kd`, here
+`kd` or `hold_kd`), so the arm holds itself up on that torque plus damping and can be
+pushed anywhere, and set_compliant(False) puts the gains back. The
+gripper does what set_compliant gives it: a MIT gripper goes limp with the arm, the
+default FORCE_POS one follows the hand through its goal at its low force cap. This loop
+keeps sending the measured pose as the goal while floating, so nothing springs back and
+locking holds the arm where it was let go.
 
 Everything hardware-side goes through lerobot's RebotB601Follower, the same
 driver the rollout session teleoperates: its follower process keeps commanding the motors
 at a fixed rate whatever this loop does, so a stall here holds the arm rather
 than dropping it, and homing / Ctrl-C handling / disconnect are the shared
-helpers in b601/common.py rather than a second implementation.
+helpers in b601/common.py rather than a second implementation. The leader is not needed.
 
 Joint angles are raw motor angles, so the model assumes the motor zeros were set
 at the URDF zero pose -- the pose lerobot-calibrate homes to. Check with
@@ -34,18 +39,15 @@ a laggy SSH link, where escape sequences get split):
   Down / Left / f -> unlock: float again
   Esc / q         -> stop and ramp the arm home
 
-Only the gains ever move here; the follower carries the weight throughout,
-locked or floating or homing. That is the difference between locking and
-sagging: a position loop with no feedforward has to sit g(q)/kp below its target
-to generate the holding torque, 8deg at this arm's elbow and 10deg at the wrist.
-Feed the weight forward and the error needed is nothing, so a locked joint holds
-where it actually is.
+Because the follower feeds the weight forward at every gain setting, a locked joint holds
+where it actually is: a position loop with no feedforward would sit g(q)/kp below its
+target, 8deg at this arm's elbow and 10deg at the wrist.
 """
 
 import logging
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import hydra
@@ -80,10 +82,9 @@ class GravityCompConfig:
     """Schema + defaults for gravity_compensation.py, registered with Hydra as
     `gravity_schema`. follower_port is filled in by gravity_compensation.sh."""
 
-    # kp=0 is what makes the arm free to push around: with no position spring, only
-    # the gravity feedforward and kd damping act on it
-    kp: float = 0.0
-    kd: float = 0.8
+    # the damping a floating joint keeps (the follower's compliant_kd); unset defers to it
+    kd: float | None = None
+    # float on a weak spring instead of none (the follower's compliant_kp/compliant_kd)
     hold: bool = False
     hold_kp: float = 2.0
     hold_kd: float = 1.0
@@ -96,7 +97,6 @@ class GravityCompConfig:
     payload_com: tuple[float, float, float] | None = None
     max_torque: float | None = None
 
-    joints: list[str] = field(default_factory=list)  # subset to float; empty = all
     dry_run: bool = False  # print the torques the model asks for, then stop
 
     max_vel_deg_s: float = 180.0  # runaway cutoff
@@ -146,9 +146,6 @@ def start_live_page(cfg: GravityCompConfig):
     from thesis.utils.cameras import build_cameras
     from thesis.utils.stream import CameraPanel, LeRobotObservationPanel, start_stream
 
-    from thesis.utils.stderr_filter import CORRUPT_JPEG, LIBAV_TAGGED, suppress_stderr_lines
-
-    suppress_stderr_lines([CORRUPT_JPEG, LIBAV_TAGGED])
     specs = embodiment_cameras(cfg.embodiment)
     # every device is resolved before any is opened: finding a ZED or a free webcam scans
     # the video nodes, and a node already opened here reads as busy (both ZED eyes share
@@ -180,29 +177,13 @@ def start_live_page(cfg: GravityCompConfig):
     return stream, observations, cameras
 
 
-def resolve_active(cfg: GravityCompConfig) -> list[str]:
-    """Which joints get floated. The rest keep the follower's configured gains,
-    so they hold position rather than going limp."""
-    if not cfg.joints:
-        return list(JOINT_NAMES)
-    unknown = set(cfg.joints) - set(JOINT_NAMES)
-    if unknown:
-        raise ValueError(
-            f"joints {sorted(unknown)} are not arm joints; pick from {list(JOINT_NAMES)}"
-        )
-    return [name for name in JOINT_NAMES if name in cfg.joints]
-
-
-def read_arm_state(
-    robot: RebotB601Follower,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def read_arm_state(obs: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Arm joint positions (radians), velocities (deg/s) and measured torques
-    (N.m), in JOINT_NAMES order, from the follower process's latest reading.
+    (N.m), in JOINT_NAMES order, from one follower observation.
 
     The follower reports raw motor angles in degrees; the gravity model wants
     the same angles in radians, which is what makes the URDF zero pose and the
     motor zero pose the same thing."""
-    obs = robot.get_observation()
     pos = np.array([math.radians(obs[f"{name}.pos"]) for name in JOINT_NAMES])
     vel = np.array([obs[f"{name}.vel"] for name in JOINT_NAMES])
     torq = np.array([obs[f"{name}.torq"] for name in JOINT_NAMES])
@@ -260,22 +241,6 @@ def resting_on_stops(
     return resting
 
 
-def apply_gains(robot: RebotB601Follower, kp: np.ndarray, kd: np.ndarray) -> None:
-    """Set the arm's position gains outright.
-
-    Nothing is faded, because there is nothing to fade: the follower carries the
-    arm's weight at every gain setting, so removing the position spring leaves a
-    balanced arm and restoring it engages against a goal already at the current
-    pose. A joint only lurches when the two hand over unevenly, and they never do
-    here. It is also why a locked joint holds its angle *at* its angle -- an
-    unassisted position loop would sit g(q)/kp below target, 8deg at this elbow.
-    """
-    robot.set_mit_gains(
-        kp={name: float(kp[i]) for i, name in enumerate(JOINT_NAMES)},
-        kd={name: float(kd[i]) for i, name in enumerate(JOINT_NAMES)},
-    )
-
-
 def print_torque_table(pos: np.ndarray, tau: np.ndarray, measured: np.ndarray) -> None:
     """What the follower is applying next to what the motors report, so a bad
     zero or a mis-set payload is visible before the arm carries itself."""
@@ -292,10 +257,6 @@ def main(cfg: GravityCompConfig) -> None:
     quiet_console_logging()
     play_sounds = cfg.speak
 
-    active = resolve_active(cfg)
-    active_mask = np.array([name in active for name in JOINT_NAMES])
-    kp = cfg.hold_kp if cfg.hold else cfg.kp
-    kd = cfg.hold_kd if cfg.hold else cfg.kd
     gravity_overrides = {
         key: value
         for key, value in (
@@ -304,6 +265,8 @@ def main(cfg: GravityCompConfig) -> None:
             ("gravity_payload_kg", cfg.payload_kg),
             ("gravity_payload_com", tuple(cfg.payload_com) if cfg.payload_com else None),
             ("gravity_max_torque", cfg.max_torque),
+            ("compliant_kp", cfg.hold_kp if cfg.hold else None),
+            ("compliant_kd", cfg.hold_kd if cfg.hold else cfg.kd),
         )
         if value is not None
     }
@@ -327,7 +290,6 @@ def main(cfg: GravityCompConfig) -> None:
     )
 
     listener = None
-    softened = False
     stream, observations, cameras = None, None, {}
     try:
         robot.connect()
@@ -340,7 +302,7 @@ def main(cfg: GravityCompConfig) -> None:
         }
         listener = make_key_listener(events)
         install_graceful_sigint_handler(events)
-        pos, _, measured = read_arm_state(robot)
+        pos, _, measured = read_arm_state(robot.get_observation())
         # straight from the follower, so this is what it is actually applying
         applied = robot.gravity_torques()
         tau = np.array([applied[name] for name in JOINT_NAMES])
@@ -364,23 +326,12 @@ def main(cfg: GravityCompConfig) -> None:
                 )
             return
 
-        configured_kp, configured_kd = robot.get_mit_gains()
-        held_kp = np.array([configured_kp[name] for name in JOINT_NAMES])
-        held_kd = np.array([configured_kd[name] for name in JOINT_NAMES])
-        float_kp = np.array(
-            [kp if name in active else held_kp[i] for i, name in enumerate(JOINT_NAMES)]
-        )
-        float_kd = np.array(
-            [kd if name in active else held_kd[i] for i, name in enumerate(JOINT_NAMES)]
-        )
-        softened = False
-
         # the follower keeps carrying the arm through the ramp, so homing does not
-        # have to be waited out before the gains can move
+        # have to be waited out before it can float
         homing = start_homing(robot, play_sounds) if cfg.home_on_start else None
 
         announce(
-            f"{len(active)} joint(s) under gravity compensation (float: kp={kp}, kd={kd}).",
+            f"Gravity compensation on (floating: kp={robot.config.compliant_kp}, kd={robot.config.compliant_kd}).",
             CYAN,
             speak="Gravity compensation on",
             play_sounds=play_sounds,
@@ -401,13 +352,14 @@ def main(cfg: GravityCompConfig) -> None:
         started = time.perf_counter()
         next_temp_print = started
         ticks = 0
-        pos, _, _ = read_arm_state(robot)
-        lock_pose = pos.copy()
+        lock_goal = None
         was_locked = None
 
         pushed = 0.0
         while not events["stop_recording"]:
-            pos, vel, measured = read_arm_state(robot)
+            obs = robot.get_observation()
+            pos, vel, measured = read_arm_state(obs)
+            here = {f"{n}.pos": float(obs[f"{n}.pos"]) for n in robot.motor_names}
             if observations is not None and time.perf_counter() - pushed >= 1 / 30:
                 pushed = time.perf_counter()
                 observations.push_raw(
@@ -416,7 +368,7 @@ def main(cfg: GravityCompConfig) -> None:
                      for i, name in enumerate(JOINT_NAMES)},
                     {},
                 )
-            if np.abs(vel[active_mask]).max(initial=0.0) > cfg.max_vel_deg_s:
+            if np.abs(vel).max(initial=0.0) > cfg.max_vel_deg_s:
                 announce(
                     f"\nJoint velocity exceeded {cfg.max_vel_deg_s:.0f} deg/s; stopping.",
                     YELLOW,
@@ -425,39 +377,28 @@ def main(cfg: GravityCompConfig) -> None:
 
             if homing is not None and not homing.done:
                 # the home ramp owns the goal and needs the position gains it started with
-                lock_pose = pos.copy()
+                pass
             else:
                 if homing is not None:
                     homing()
                     homing = None
 
                 locked = events["locked"]
-                if locked and locked != was_locked:
-                    lock_pose = pos.copy()
-
-                # a locked joint still has its spring, so the goal must be the pose it holds;
-                # floating it is inert (kp=0) but keeps tracking, so homing cannot snap to a stale goal
-                goal = lock_pose if locked else pos
-                robot.send_action(
-                    {
-                        f"{n}.pos": math.degrees(goal[i])
-                        for i, n in enumerate(JOINT_NAMES)
-                    }
-                )
+                if locked and (locked != was_locked or lock_goal is None):
+                    lock_goal = here
+                # floating, the goal tracks the arm, so nothing springs back and locking
+                # (or disconnect's home ramp) starts from where the arm is
+                goal = lock_goal if locked else here
+                robot.send_action(goal)
 
                 if locked != was_locked:
                     # after the goal, never before: a spring that engages first pulls toward
                     # whatever the last goal happened to be
-                    apply_gains(
-                        robot,
-                        held_kp if locked else float_kp,
-                        held_kd if locked else float_kd,
-                    )
-                    softened = not locked
+                    robot.set_compliant(not locked)
                     was_locked = locked
                     announce(
                         f"\n{'Locked' if locked else 'Floating'} at "
-                        + ", ".join(f"{v:.1f}" for v in np.degrees(goal))
+                        + ", ".join(f"{goal[f'{n}.pos']:.1f}" for n in JOINT_NAMES)
                         + " deg",
                         YELLOW if locked else GREEN,
                     )
@@ -495,11 +436,10 @@ def main(cfg: GravityCompConfig) -> None:
         print()
         announce("Stopping.", YELLOW)
         log_say("Stopping gravity compensation", play_sounds, blocking=True)
-        if softened and robot.is_connected:
-            # a kp=0 joint ignores its goal, so disconnect()'s home ramp would do nothing
-            # to it: restore the configured gains before handing the arm over
-            apply_gains(robot, held_kp, held_kd)
         if robot.is_connected:
+            # a kp=0 joint ignores its goal, so disconnect()'s home ramp would do nothing
+            # to it: hold the arm again before handing it over (a no-op if it never floated)
+            robot.set_compliant(False)
             robot.disconnect()
         if stream is not None:
             stream.close()

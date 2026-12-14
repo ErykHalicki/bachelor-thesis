@@ -2,14 +2,14 @@
 
     python -m thesis.scripts.agent_video OUT_DIR ROOT [ROOT ...] [--speed 2] [--episodes 0 4] [--jobs 8] [--encoder x264|nvenc|videotoolbox]
 
-Each ROOT is a dataset recorded by the harness plus the runner's rollouts.jsonl (its per-turn
-timings). One mp4 per episode: two cameras stacked on the left (the first two recorded, skipping
+Each ROOT is a dataset recorded by the harness; everything comes from it (the transcript, the
+images the model got under views/, the judged outcome in next.success). One mp4 per episode: two cameras stacked on the left (the first two recorded, skipping
 the right image of a stereo pair), a text panel on the right. The
-timeline is wall-clock: while the model generates, the cameras hold their last frame and the
-reasoning, reply and code appear at the recorded token rate; the call's frames then play at the
-robot's rate and the tool result is printed when they end. The images the model was given sit
-in the text where it got them: the goal and the first frames under the task, and every show()
-view (crops included) under its call's result. Needs ffmpeg on PATH.
+timeline is the episode's: the cameras play the frames (holding for the logged think_s where
+thinking was not recorded), the reasoning, reply and code are written out while the model
+thinks, and each tool result is printed on the frame it came back. The images the model was given sit
+in the text where it got them: the goal and the first camera views at the top, and every
+show()n image under its call's result. Needs ffmpeg on PATH.
 """
 
 import argparse
@@ -22,9 +22,23 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from thesis.datasets.agent_transcripts import _shown_frame
-from thesis.utils.agent_view import (CAM_H, CAM_W, FONT_SIZE, HEADER_LINES, LINE_H, MARGIN, PANEL_W, Glyphs, Views,
-                                     call_code, load_font, parse_result, result_chunks, split_reasoning)
+from thesis.datasets.agent_transcripts import episode_outcomes, user_row
+from thesis.utils.agent_view import (
+    CAM_H,
+    CAM_W,
+    FONT_SIZE,
+    HEADER_LINES,
+    LINE_H,
+    MARGIN,
+    PANEL_W,
+    Glyphs,
+    Views,
+    call_code,
+    load_font,
+    parse_result,
+    result_chunks,
+    split_reasoning,
+)
 
 HOLD_S = 6.0
 ENCODERS = {"x264": ["-c:v", "libx264", "-crf", "26", "-preset", "veryfast"],
@@ -32,15 +46,20 @@ ENCODERS = {"x264": ["-c:v", "libx264", "-crf", "26", "-preset", "veryfast"],
             "videotoolbox": ["-c:v", "h264_videotoolbox", "-b:v", "1500k"]}
 
 
+def stored_view(root, ref):
+    """(label, loader, size) of an image the harness saved as the model got it."""
+    with Image.open(root / ref["path"]) as img:
+        pixels = np.asarray(img.convert("RGB"))
+    return ref["label"], lambda: pixels, pixels.shape[1::-1]
+
+
 def episode_turns(rows):
     """[(frame of the reply, reasoning, content, code, frame of the result, result content)]"""
     events = [(frame, ev) for frame, evs in rows for ev in evs]
-    turns, task, i = [], "", 0
+    turns, i = [], 0
     while i < len(events):
         frame, ev = events[i]
         role = ev.get("role")
-        if role == "user" and not task:
-            task = (ev.get("content") or "").split("\n")[0]
         if role == "assistant":
             content, calls = ev.get("content"), ev.get("tool_calls")
             if not calls and i + 1 < len(events) and events[i + 1][1].get("role") == "assistant" \
@@ -55,41 +74,47 @@ def episode_turns(rows):
                 turn["result_frame"], turn["result"] = events[i][0], parse_result(events[i][1].get("content"))
             turns.append(turn)
         i += 1
-    return task, turns
+    return turns
 
 
-def build_timeline(turns, timings, fps, views):
-    """Text chunks (style, text, t0, t1) and camera segments (t0, t1, frame0, frame1).
-    `views(refs, frame)` is the image row for a result's `shown` list, or None."""
-    chunks, cams, t = [], [], 0.0
+def build_timeline(turns, fps, count, views):
+    """Text chunks (style, text, t0, t1) and segments (t0, t1, frame0, frame1, executing). A
+    turn's thinking plays the frames from the previous result to its call; recorded without
+    thinking frames (record_thinking off), the camera holds for the turn's think_s instead
+    (150 characters a second without one). The reasoning, reply and code are written out over
+    it, the call's frames play, and the result is printed on the frame it came back.
+    `views(refs)` is the image row for a result's `shown` list, or None."""
+    chunks, segments, t, last = [], [], 0.0, 0
     for n, turn in enumerate(turns):
-        timing = timings[n] if n < len(timings) else {}
         streamed = [(s, turn[k]) for s, k in (("reasoning", "reasoning"), ("content", "content"), ("code", "code"))
                     if turn[k]]
         chars = sum(len(text) for _, text in streamed)
-        gen = float(timing.get("gen_s") or chars / 150.0)
-        rate, tokens = timing.get("gen_tok_s"), timing.get("completion_tokens")
-        writing = min(gen, tokens / rate) if rate and tokens else gen
+        gap = turn["frame"] - last
+        think = gap / fps if gap > 0 else float((turn["result"] or {}).get("think_s") or chars / 150.0)
         chunks.append(("rule", f"-- turn {n + 1} " + "-" * 60, t, t))
-        cams.append((t, t + gen, turn["frame"], turn["frame"]))
-        t += gen - writing
+        segments.append((t, t + think, last, turn["frame"], False))
+        at = t
         for style, text in streamed:
-            span = writing * len(text) / max(chars, 1)
+            span = think * len(text) / max(chars, 1)
             if style == "code":
-                chunks.append(("rule", "> execute_code", t, t))
-            chunks.append((style, text, t, t + span))
-            t += span
-        moved = (turn["result_frame"] - turn["frame"]) / fps
-        if moved > 0:
-            cams.append((t, t + moved, turn["frame"], turn["result_frame"]))
-            t += moved
+                chunks.append(("rule", "> execute_code", at, at))
+            chunks.append((style, text, at, at + span))
+            at += span
+        t += think
+        last = turn["frame"]
         if turn["result"] is not None:
+            moved = (turn["result_frame"] - turn["frame"]) / fps
+            segments.append((t, t + moved, turn["frame"], turn["result_frame"], True))
+            t += moved
+            last = turn["result_frame"]
             for style, text in result_chunks(turn["result"]):
                 chunks.append((style, text, t, t))
-            row = views(turn["result"].get("shown") or [], turn["result_frame"])
+            row = views(turn["result"].get("shown") or [])
             if row is not None:
                 chunks.append(("image", row, t, t))
-    return chunks, cams, t
+    tail = (count - 1 - last) / fps
+    segments.append((t, t + tail, last, count - 1, False))
+    return chunks, segments, t + tail
 
 
 class Panel:
@@ -160,8 +185,7 @@ class Panel:
 class Camera:
     """Frames of one episode from the dataset's video, read forwards."""
 
-    def __init__(self, path, first, count, size, keep=()):
-        self.size, self.keep, self.kept = size, set(keep), {}
+    def __init__(self, path, first, count):
         self.proc = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-i", str(path), "-vf",
              f"select='between(n,{first},{first + count - 1})',scale={CAM_W}:{CAM_H}", "-fps_mode", "passthrough",
@@ -175,19 +199,7 @@ class Camera:
                 break
             self.frame = np.frombuffer(data, np.uint8).reshape(CAM_H, CAM_W, 3)
             self.index += 1
-            if self.index in self.keep:
-                self.kept[self.index] = self.frame
         return self.frame
-
-    def view(self, frame, crop=None):
-        """Frame `frame` (one of `keep`, already read), cut to `crop` = [x0, y0, x1, y1] in the
-        camera's own pixels."""
-        image = self.kept.get(frame, self.frame)
-        if crop is None:
-            return image
-        sx, sy = CAM_W / self.size[0], CAM_H / self.size[1]
-        x0, y0, x1, y1 = crop
-        return image[int(y0 * sy):max(int(y1 * sy), int(y0 * sy) + 1), int(x0 * sx):max(int(x1 * sx), int(x0 * sx) + 1)]
 
     def close(self):
         self.proc.stdout.close()
@@ -210,60 +222,42 @@ def render_episode(job):
     rows = sorted((f, i, ev or []) for i, e, f, ev in zip(table["index"], table["episode_index"],
                                                            table["frame_index"], table["language_events"]) if e == episode)
     first, count = rows[0][1], len(rows)
-    record = next(r for r in (json.loads(l) for l in (root / "rollouts.jsonl").read_text().splitlines() if l.strip())
-                  if r["episode_index"] == episode)
-    task, turns = episode_turns([(f, ev) for f, _, ev in rows])
+    outcome = (episode_outcomes(root) or {}).get(episode)
+    turns = episode_turns([(f, ev) for f, _, ev in rows])
+    claimed = next((t["result"]["done"].get("success") for t in turns
+                    if t["result"] and isinstance(t["result"].get("done"), dict)), None)
     font = load_font(FONT_SIZE)
-    sizes = {c: tuple(info["features"][f"observation.images.{c}"]["shape"][1::-1]) for c in cams}
-    keep = {c: {0} for c in cams}
-    readers = {}
 
-    def views(refs, row_frame):
-        row = []
-        for ref in refs:
-            cam, crop = ref.get("camera"), ref.get("crop")
-            if cam not in keep:
-                continue
-            frame = _shown_frame(ref.get("frame"), row_frame)
-            keep[cam].add(frame)
-            size = sizes[cam] if crop is None else (crop[2] - crop[0], crop[3] - crop[1])
-            row.append((cam if crop is None else f"{cam} {list(crop)}",
-                        lambda cam=cam, frame=frame, crop=crop: readers[cam].view(frame, crop), size))
-        return Views(row, font) if row else None
+    def views(refs):
+        return Views([stored_view(root, ref) for ref in refs], font) if refs else None
 
-    chunks, segments, total = build_timeline(turns, record.get("turns") or [], fps, views)
-    first_views = [(c, lambda c=c: readers[c].view(0), sizes[c]) for c in cams]
-    goal = root / f"goals/episode_{episode:06d}.png"
-    if goal.is_file():
-        goal = np.asarray(Image.open(goal).convert("RGB"))
-        first_views.insert(0, ("goal", lambda: goal, goal.shape[1::-1]))
-    chunks.insert(0, ("image", Views(first_views, font), 0.0, 0.0))
-    verdict = "SUCCESS" if record.get("task_success") else "FAIL"
+    chunks, segments, total = build_timeline(turns, fps, count, views)
+    opening, images = user_row(next(ev for _, _, evs in rows for ev in evs if ev.get("role") == "user"))
+    chunks[:0] = [("content", opening, 0.0, 0.0), *([("image", views(images), 0.0, 0.0)] if images else [])]
+    verdict = "UNJUDGED" if outcome is None else ("SUCCESS" if outcome else "FAIL")
+    ending = "ended without done()" if claimed is None else f"the model called done({claimed})"
     chunks.append(("rule", "-" * 72, total, total))
-    chunks.append(("content" if record.get("task_success") else "error",
-                   f"{verdict}: episode ended by {record['end']}", total, total))
+    chunks.append(("content" if outcome else "error", f"{verdict}: {ending}", total, total))
     height = CAM_H * len(cams)
-    panel = Panel(chunks, f"{root.name} · seed {record.get('seed')} · {task}"[:92], height, font)
-    for c in cams:
-        readers[c] = Camera(root / f"videos/observation.images.{c}/chunk-000/file-000.mp4", first, count, sizes[c], keep[c])
-    name = f"{root.name}_seed{record.get('seed')}_{verdict.lower()}.mp4"
+    panel = Panel(chunks, f"{root.name} · episode {episode}"[:92], height, font)
+    readers = {c: Camera(root / f"videos/observation.images.{c}/chunk-000/file-000.mp4", first, count) for c in cams}
+    name = f"{root.name}_ep{episode:04d}_{verdict.lower()}.mp4"
     width = CAM_W + PANEL_W
     encoder = subprocess.Popen(
         ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps_out),
          "-i", "-", *ENCODERS[encoder], "-pix_fmt", "yuv420p", "-movflags",
          "+faststart", str(Path(out) / name)], stdin=subprocess.PIPE)
     canvas = np.zeros((height, width, 3), np.uint8)
-    starts = [s[0] for s in segments]
+    starts = [seg[0] for seg in segments]
     turn_starts = [c[2] for c in chunks if c[0] == "rule" and c[1].startswith("-- turn")]
     step, t = speed / fps_out, 0.0
     while t < total + HOLD_S:
-        s = max(0, bisect.bisect_right(starts, min(t, total)) - 1)
-        t0, t1, f0, f1 = segments[s]
+        t0, t1, f0, f1, executing = segments[max(0, bisect.bisect_right(starts, min(t, total)) - 1)]
         frame = f1 if t >= t1 or t1 <= t0 else f0 + int((f1 - f0) * (t - t0) / (t1 - t0))
-        moving = f1 > f0 and t < t1
+        moving = executing and t < t1
         turn = bisect.bisect_right(turn_starts, min(t, total))
         clock = min(t, total)
-        state = verdict if t >= total else ("executing" if moving else "generating")
+        state = verdict if t >= total else ("executing" if moving else "thinking")
         status = f"turn {turn}/{len(turns)} · {int(clock // 60)}:{int(clock % 60):02d} of " \
                  f"{int(total // 60)}:{int(total % 60):02d} · {speed:g}x · {state}"
         for n, reader in enumerate(readers.values()):
@@ -288,13 +282,16 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--encoder", choices=sorted(ENCODERS), default="x264")
     args = parser.parse_args()
+    import pyarrow.dataset as pads
+
     Path(args.out).mkdir(parents=True, exist_ok=True)
     jobs = []
     for root in args.roots:
-        records = [json.loads(l) for l in (Path(root) / "rollouts.jsonl").read_text().splitlines() if l.strip()]
-        for record in records:
-            if args.episodes is None or record["episode_index"] in args.episodes:
-                jobs.append((root, record["episode_index"], args.out, args.speed, args.fps, args.encoder))
+        episodes = sorted(set(pads.dataset(str(Path(root) / "data"), format="parquet")
+                              .to_table(columns=["episode_index"]).column("episode_index").to_pylist()))
+        for episode in episodes:
+            if args.episodes is None or episode in args.episodes:
+                jobs.append((root, episode, args.out, args.speed, args.fps, args.encoder))
     with ProcessPoolExecutor(args.jobs) as pool:
         for name, seconds, turns in pool.map(render_episode, jobs):
             print(f"{name}: {turns} turns, {seconds} s of wall-clock at {args.speed:g}x", flush=True)

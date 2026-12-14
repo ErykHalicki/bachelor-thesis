@@ -1,6 +1,6 @@
 """Drawing an agent episode as the cameras beside a scrolling transcript: the text styles,
-the font, the image rows set into the text, and the glyph cache. Shared by the recorded
-videos (scripts/agent_video.py) and the live viewer (debug/agent_live.py)."""
+the font, the image rows set into the text, and the glyph cache, for the recorded videos
+(scripts/agent_video.py)."""
 
 import json
 import textwrap

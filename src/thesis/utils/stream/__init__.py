@@ -24,7 +24,14 @@ renderer in page.py.
 from .camera import CameraPanel, merge
 from .chart import PALETTE, ChartPanel, line_chart
 from .metrics import LeRobotObservationPanel, TimeSeriesPanel, group_key
-from .server import DEFAULT_PORT, PanelWriter, StreamPanel, StreamServer, local_ip, start_stream
+from .server import (
+    DEFAULT_PORT,
+    PanelWriter,
+    StreamPanel,
+    StreamServer,
+    local_ip,
+    start_stream,
+)
 
 __all__ = [
     "DEFAULT_PORT",

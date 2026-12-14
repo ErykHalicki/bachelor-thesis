@@ -41,9 +41,8 @@ source "$REPO_ROOT/src/thesis/scripts/b601/common.sh"
 
 FOLLOWER_ID="${FOLLOWER_ID:-b601_follower}"
 
-# shared with gravity_compensation.sh, so it resolves the leader too; only the
-# follower is used here
-resolve_ports
+# only the follower is read here, so the leader need not be plugged in
+resolve_ports follower
 
 echo
 echo "Follower: $FOLLOWER_PORT (id=$FOLLOWER_ID)"

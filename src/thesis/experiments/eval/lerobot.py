@@ -198,7 +198,7 @@ class LeRobotEval:
         `run`) is reseeded, so every run scores the same scenes."""
         kept, self._kept = getattr(self, "_kept", None), None
         if kept is not None:
-            if hasattr(kept, "reseed"):
+            if "privileged.reseed" in provides(kept):
                 kept.reseed()
             return kept
         robot = self._make_robot()
@@ -226,10 +226,6 @@ class LeRobotEval:
                 f"cameras {too_slow} run below the control fps={fps}. "
                 "Raise their fps in the embodiment config, or lower fps."
             )
-        if cameras:
-            from ...utils.stderr_filter import (CORRUPT_JPEG, LIBAV_TAGGED, SVT_INFO,
-                                                suppress_stderr_lines)
-            suppress_stderr_lines([CORRUPT_JPEG, LIBAV_TAGGED, SVT_INFO])
 
         # imported here so this module stays importable without lerobot installed
         from ...utils.stream import (
@@ -541,6 +537,12 @@ class LeRobotEval:
         play_sounds = bool(cfg.get("speak", False))
         # a simulator advances by exactly one control period per action, whatever the wall
         # clock did, so pacing it to real time only waits; `realtime` forces either way
+        # TODO: mirror experiments/agent/controller.py: tick and record every frame at fps on a
+        # control thread while the policy infers, so a sim keeps stepping (arm holding) and a
+        # real arm's frames don't skip what happened during a slow prediction. Also store each
+        # episode's outcome as LeRobot's native next.done / next.success on its last frame (as
+        # the agent harness does, with its sim / operator judge) instead of the SESSION_LOG
+        # sidecar, and read success rates back from the dataset.
         realtime = cfg.get("realtime")
         if realtime is None:
             realtime = not any(k.startswith("privileged.") for k in provides(robot))

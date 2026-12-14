@@ -25,6 +25,14 @@ SVT_INFO = rb"^Svt\[info\]"
 _matchers = None
 
 
+def quiet_camera_noise() -> None:
+    """Install the filter for everything a rig prints per frame: libjpeg's warnings on the
+    C270's MJPG stream and the video encoders' chatter. Called wherever the project opens
+    cameras or builds a robot (utils/cameras.py, envs/robots.make_robot), so no entry point
+    has to remember it."""
+    suppress_stderr_lines([CORRUPT_JPEG, LIBAV_TAGGED, SVT_INFO])
+
+
 def suppress_stderr_lines(patterns) -> None:
     """Call as early as possible (before any camera connects or any video is
     encoded). `patterns` are bytes regexes matched against each line. A second call

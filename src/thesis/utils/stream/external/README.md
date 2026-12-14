@@ -9,8 +9,9 @@ worse than no preview.
 | --- | --- | --- | --- |
 | `uplot.js` | 1.6.32 | `https://unpkg.com/uplot@1.6.32/dist/uPlot.iife.min.js` | MIT (`uplot.LICENSE`) |
 | `uplot.css` | 1.6.32 | `https://unpkg.com/uplot@1.6.32/dist/uPlot.min.css` | MIT (`uplot.LICENSE`) |
+| `RobotoMono-Regular.ttf`, `RobotoMono-Medium.ttf` | as in paper-figures | `~/projects/paper-figures/fonts` (Google Fonts) | OFL (`RobotoMono.OFL.txt`) |
 
 The IIFE build, so the page needs no module loader: it defines a global `uPlot`.
 
 To update, refetch both files at the new version and change the version here.
-Nothing generates these, and nothing but the stream page reads them.
+Nothing generates these; the stream page and the agent GUI read them (style.py names the fonts).

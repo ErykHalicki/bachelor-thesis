@@ -69,12 +69,12 @@ The loop starts `llama-server` as a subprocess, with the base GGUF, `--lora <rou
 
 One sample is one episode, with:
 - **Messages** in OpenAI format, rebuilt from `language_events`:
-  - the system prompt and the task;
-  - the first observation: the goal image, then each camera's first frame, downscaled to `show_max_side`;
+  - the system prompt;
+  - the first observation: its text, then the goal image and each camera's first frame, exactly as the model got them (`views/<hash>.jpg`);
   - each assistant turn: an assistant text row directly followed by an assistant tool-call row, with no tool result between them, came from one model turn and is merged into one message (`reasoning`, `content`, `tool_calls`). The chat template then reproduces the exact sequence the model generated: reasoning, text, then the call;
-  - each tool result, with its `show()` references resolved to the frame and crop.
+  - each tool result, with its `show()` images loaded from `views/`.
 - **Call frames:** for each assistant turn with a call, the frame index before the call ran and after it returned. These are the s and s′ of that call.
-- **The goal image,** and the episode's outcome from `agent_episodes.jsonl`.
+- **The outcome:** the model's own `done(success)` claim from the transcript, and the judged outcome from LeRobot's `next.success` on the episode's last frame (none for practice episodes recorded without a judge).
 - **Selection:** which datasets (a list of roots: rounds, demos), and a split by episode.
 - **Token budget:** training always backprops through the whole episode, so `max_tokens` defaults to no limit; an episode over a set `max_tokens`, or one that runs out of memory, stops the run with its name and length. Cutting at the last call boundary that fits (`over_budget: cut`) or skipping (`over_budget: skip`) is an explicit opt-in.
 

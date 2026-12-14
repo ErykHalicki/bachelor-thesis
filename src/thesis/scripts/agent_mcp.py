@@ -6,17 +6,21 @@ the session method of the same name (`thesis.experiments.agent.api` is the contr
 
 Setup:
     1. Start the harness server on the robot or sim box, e.g. on eryk-pc:
-           python main.py run=agent_genesis
+           python main.py run=agent_real    (or run=agent_genesis)
     2. Install the MCP SDK into this repo's venv (the `agent` extra, `mcp>=1.2,<2`: 2.x
        renamed FastMCP to MCPServer and dropped `mcp.server.fastmcp`).
     3. Register with Claude Code:
            claude mcp add robot-harness -- <repo>/.venv/bin/python -m thesis.scripts.agent_mcp --server eryk-pc:8765
        The address can also come from env `AGENT_HARNESS` (default localhost:8765).
-       `--max-side` (default 768) caps the longest side of every image sent to Claude.
+       Images reach Claude as the harness's own JPEG bytes, unchanged.
 
-Tools: start_episode, execute_code, end_episode, stop, status. Harness errors come back as
-MCP tool errors (isError) carrying the server's message. stdout is the MCP channel, so
-everything this process logs goes to stderr.
+Tools: start_episode, execute_code, end_episode, finish_episode, discard_episode, stop,
+status. Harness errors come back as MCP tool errors (isError) carrying the server's message.
+stdout is the MCP channel, so everything this process logs goes to stderr.
+
+With --execute-only it serves execute_code alone: the evaluation GUI starts and ends the
+episode itself and runs a headless Claude Code as the player (experiments/agent/claude_code.py).
+--max-turns M then adds "turn N of at most M" to each call's status line.
 """
 
 import argparse
@@ -26,7 +30,6 @@ import os
 import sys
 
 import anyio
-import numpy as np
 from lerobot.transport.protocol import ProtocolError
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
@@ -40,19 +43,20 @@ log = logging.getLogger("agent_mcp")
 parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--server", default=os.environ.get("AGENT_HARNESS", "localhost:8765"),
                     help="harness address host:port (default: env AGENT_HARNESS or localhost:8765)")
-parser.add_argument("--max-side", type=int, default=768, help="longest image side sent to Claude, pixels")
-parser.add_argument("--jpeg-quality", type=int, default=85)
+parser.add_argument("--execute-only", action="store_true", help="serve execute_code alone (the GUI holds the episode)")
+parser.add_argument("--max-turns", type=int, default=None, help="with --execute-only: the turn limit shown each call")
 args, _ = parser.parse_known_args()
 
 mcp = FastMCP("robot-harness")
 _session: Session | None = None
+_turns = 0
 
 
 def _open() -> Session:
     global _session
     if _session is None or not _session.alive:
         log.info("opening agent session on %s", args.server)
-        _session = Session(args.server, "agent", {"client": "claude-code", "jpeg_quality": args.jpeg_quality},
+        _session = Session(args.server, "agent", {"client": "claude-code"},
                            timeout=900)
     return _session
 
@@ -88,38 +92,48 @@ async def _run(method, *call_args):
     return await anyio.to_thread.run_sync(lambda: _call(method, *call_args))
 
 
-def _jpeg(frame) -> Image:
-    img = PILImage.fromarray(np.asarray(frame, dtype=np.uint8))
-    if max(img.size) > args.max_side:
-        img.thumbnail((args.max_side, args.max_side), PILImage.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=args.jpeg_quality)
-    return Image(data=buf.getvalue(), format="jpeg")
+def _jpeg(data) -> Image:
+    """The harness's JPEG bytes, passed on unchanged: Claude gets exactly what was recorded."""
+    return Image(data=bytes(data), format="jpeg")
 
 
 def _images(items):
     content = []
     for item in items or []:
-        content += [f"[{item['label']}]", _jpeg(item["image"])]
+        content += [f"[{item['label']}]", _jpeg(item["jpeg"])]
     return content
 
 
-@mcp.tool()
-async def start_episode(task: str, goal_image_path: str | None = None):
-    """Reset the scene and start a recorded episode for `task`. Optionally give a goal image
-    file; with none, a sim renders its own goal. Returns the observation text and images
-    (goal first, then one per camera)."""
-    goal = None
-    if goal_image_path:
-        with PILImage.open(os.path.expanduser(goal_image_path)) as img:
-            goal = np.asarray(img.convert("RGB"), dtype=np.uint8)
-    obs = await _run("start_episode", task, goal)
-    return [obs["text"], *_images(obs.get("images"))]
+def _goal(spec):
+    """A goal as start_episode takes it: render:<camera>, or an image file sent as JPEG."""
+    path, _, tag = spec.partition("=")
+    if path.startswith("render:"):
+        return {"tag": tag or f"goal, rendered from {path[7:]}", "render": path[7:]}
+    with PILImage.open(os.path.expanduser(path)) as img:
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=95)
+    return {"tag": tag or f"goal image {os.path.basename(path)}", "jpeg": buf.getvalue()}
 
 
-@mcp.tool(description=EXECUTE_CODE_SCHEMA["function"]["description"])
+async def start_episode(directive: str, goals: list[str] | None = None,
+                        camera_notes: dict[str, str] | None = None):
+    """Reset the scene and start a recorded episode. `directive` is the task in words (with
+    goal images, what they show and what to do with them). `goals` are goal images in order,
+    each an image file or "render:<camera>" for a sim's own render, optionally followed by
+    "=<tag>" naming what it shows. `camera_notes` ({camera: words}) replace the server's
+    rough description of where each camera sits, for this episode. Returns the harness's
+    instructions (the system prompt it records), then the first message: its text and
+    images (the goals, then one per camera)."""
+    obs = await _run("start_episode", directive, [_goal(g) for g in goals or []], None, camera_notes,
+                     {"backend": "claude-code-mcp"})
+    return [obs["system"], obs["text"], *_images(obs.get("images"))]
+
+
 async def execute_code(code: str):
-    result = await _run("execute_code", code)
+    global _turns
+    _turns += 1
+    budget = f"turn {_turns} of at most {args.max_turns}" if args.max_turns else None
+    result = await _run("execute_code", code, budget)
     content = []
     if result.get("output"):
         content.append(result["output"])
@@ -132,23 +146,37 @@ async def execute_code(code: str):
     return content + _images(result.get("images"))
 
 
-@mcp.tool()
 async def end_episode(success: bool | None = None, summary: str | None = None):
-    """Save the current episode without done() (an abort). A no-op with no episode active."""
-    saved = await _run("end_episode", success, summary)
-    return f"episode saved: {saved}" if saved else "no episode active"
+    """End the current episode without done() (an abort). It then waits for its verdict:
+    finish_episode or discard_episode. A no-op with no episode active."""
+    ended = await _run("end_episode", success, summary)
+    return f"episode ended, waiting for its verdict: {ended}" if ended.get("pending") else "no episode active"
 
 
-@mcp.tool()
+async def finish_episode(verdict: bool | None = None):
+    """Save the ended episode with its verdict: true (reached the goal), false, or null (none)."""
+    return str(await _run("finish_episode", verdict))
+
+
+async def discard_episode():
+    """Drop the ended episode: nothing of it is saved."""
+    return str(await _run("discard_episode"))
+
+
 async def stop():
     """Halt motion now: queued waypoints are dropped and the arm holds where it is."""
     return str(await _run("stop"))
 
 
-@mcp.tool()
 async def status():
-    """One line: episode, gripper, fingertip pose."""
+    """One line: gripper and end effector pose."""
     return str(await _run("status"))
+
+
+mcp.tool(description=EXECUTE_CODE_SCHEMA["function"]["description"])(execute_code)
+if not args.execute_only:
+    for _tool in (start_episode, end_episode, finish_episode, discard_episode, stop, status):
+        mcp.tool()(_tool)
 
 
 def main():

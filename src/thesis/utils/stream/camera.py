@@ -19,7 +19,6 @@ import threading
 import time
 
 import cv2
-
 from lerobot.cameras.configs import ColorMode
 from lerobot.utils.robot_utils import precise_sleep
 

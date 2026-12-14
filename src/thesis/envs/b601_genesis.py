@@ -7,15 +7,16 @@ one rendered image per configured camera, under the names the real rig records
 
 The task (`scene.task`): `place` puts the red cube on the green square, `bin` puts it in an
 open grey bin, `stack` puts it on a blue cube, and `color` puts the cube of a named colour
-(drawn per episode) on the green square among other-coloured cubes. task_instruction()
-says it in words for the drawn scene. What only the sim knows stays out of
+(drawn per episode) on the green square among other-coloured cubes. What only the sim knows stays out of
 the observation and is declared separately, so the environment contract
 (thesis.utils.spec) can keep it from anything that will meet a real robot:
 `privileged_features` (the cube's pose and the place target, in the arm's base
 frame, and `privileged.goal_image.<camera>`, each camera's view of the solved
 scene: the cube on the target, the arm at home; all read with
-privileged_observation()) and `privileged_capabilities` (it resets its own
-scene, and it judges success with task_success()).
+privileged_observation()) and `privileged_capabilities`: it resets its own
+scene (reset_scene), judges success with task_success() (task_success), redraws
+its scene from a seed with reseed() (reseed), and its time stands still between
+send_action calls, so a caller may stop stepping it (pause).
 
 Time is the control loop's, not the wall clock's: each send_action advances
 the sim by exactly 1/fps, however long rendering or inference took, so a slow
@@ -37,8 +38,8 @@ random stream of its own, so the object layouts a seed draws are the same with o
 it. Only the backdrop changes; the rasterizer's lights stay as they are. Each backdrop is
 exposed to the same median brightness, since the panoramas' own exposures differ widely.
 
-camera_calibration() gives each camera's pinhole intrinsics and pose, which a real rig
-has once they are measured, so it is not privileged.
+camera_calibration() gives each camera's pinhole intrinsics and pose. The agent harness
+passes on the intrinsics only: where a camera sits relative to the arm is not given to it.
 """
 
 from dataclasses import dataclass, field
@@ -171,7 +172,8 @@ class B601Genesis(Robot):
         "privileged.cube_pose": {"dtype": "float32", "shape": (7,), "names": ["x", "y", "z", "qw", "qx", "qy", "qz"]},
         "privileged.place_target": {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
     }
-    privileged_capabilities = {"privileged.reset_scene", "privileged.task_success"}
+    privileged_capabilities = {"privileged.reset_scene", "privileged.task_success", "privileged.reseed",
+                               "privileged.pause"}
 
     def __init__(self, config: B601GenesisConfig):
         super().__init__(config)
@@ -360,15 +362,6 @@ class B601Genesis(Robot):
             out[name] = {"K": K, "pose": _look_at(v.pos, v.lookat, v.up) @ np.diag([1.0, -1.0, -1.0, 1.0]),
                          "link": v.link}
         return out
-
-    def task_instruction(self) -> str:
-        """The task in words, for the scene drawn at the last reset."""
-        task = self.config.scene.task
-        if task == "bin":
-            return "Put the red cube in the grey bin."
-        if task == "stack":
-            return "Stack the red cube on top of the blue cube."
-        return f"Put the {self.goal_name} cube on the green square."
 
     def go_home(self) -> None:
         self._reset_pending = True

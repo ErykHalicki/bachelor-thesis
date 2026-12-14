@@ -1,0 +1,30 @@
+# @package _global_
+# What agent_real and agent_genesis share: the code-writing agent's robot harness
+# (src/thesis/experiments/agent/), a long-lived server that clients (the agent runner, the
+# Claude Code MCP server, the REPL) open `agent` sessions on, driving episodes through
+# execute_code. A client picks the dataset (open_dataset, a repo id in the LeRobot cache) and
+# judges each episode; the harness asks nothing at its console. Runs until Ctrl-C, which stops
+# the arm, saves an unfinished episode without a verdict and finalizes the dataset. Not run on
+# its own: each of those two picks its rig (`eval`) and cameras.
+experiment:
+  tasks: [agent_server]
+wandb:
+  mode: disabled
+agent:
+  host: 0.0.0.0
+  port: 8765
+  effector: arm                # which entry of the robot config's `effectors:` the arm API steers
+  cameras: ???                 # camera names the model may use
+  record: true                 # record every episode, with its transcript, into the dataset a client opens
+  exec_timeout_s: 120          # wall-clock cap on one execute_code call
+  max_joint_speed_deg_s: 45    # default joint speed of a move (speed=1)
+  min_move_s: 0.3              # shortest duration of one move leg
+  settle_s: 0.2                # hold after a move before it returns
+  gripper_s: 1.2               # duration of a full set_gripper motion (the real gripper needs ~1 s)
+  max_wait_s: 30               # arm.wait() is capped at this
+  show_max_side: 672           # show() and observation images are downscaled to this longest side (672 = the cameras' native width)
+  jpeg_quality: 90             # every image the model gets is this JPEG, sent and stored (views/) byte for byte
+  show_per_call: 4             # show() calls allowed per execute_code call
+  record_thinking: null        # record every tick while the model thinks (the scene goes on); false: only motion ticks, and a robot that can pause freezes meanwhile; null = on, off for a robot that can pause (privileged.pause)
+  camera_notes: {}             # {camera: words}: roughly where each camera sits and points, no numbers; shown with each episode's first observation
+  judge: auto                  # who gives each episode its verdict (next.success): robot (privileged.task_success, passed on by the client) or client; none records no outcome columns; auto = robot if it can check, else client

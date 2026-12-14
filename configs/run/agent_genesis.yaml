@@ -1,36 +1,18 @@
 # @package _global_
-# The code-writing agent's robot harness on the Genesis B601 (src/thesis/experiments/agent/):
-# a long-lived server that clients (the agent runner, the Claude Code MCP server, the REPL)
-# open `agent` sessions on, driving episodes through execute_code. Runs until Ctrl-C, which
-# stops the arm, saves an active episode and finalizes the dataset.
+# The agent harness on the Genesis pick-and-place benchmark (eval=b601_genesis_agent): the room
+# scene, the ZED pair (the model sees the left eye; the right one is for depth) and the wrist
+# camera, one task per server (`eval.robot.scene.task`). The sim draws the scene from each
+# episode's seed, renders goals when asked (a goal {"render": camera}), judges the episode (its
+# verdict, passed on by the runner, is next.success on its last frame) and is frozen while the
+# model thinks. Job file: src/thesis/scripts/slurm/local/agent_eval.sbatch.
 #
-#   python main.py run=agent_genesis                               # Genesis, served on :8765
-#   python main.py run=agent_genesis eval=b601_genesis_small       # the small two-camera sim rig
-#   python main.py run=agent_genesis eval=b601_zed_and_wrist       # the real arm (operator resets)
-#
-# `eval=` picks the rig: the robot (with its `effectors:` block), cameras and fps come from it.
+#   python main.py run=agent_genesis eval.robot.scene.task=stack
 defaults:
-  - override /eval: b601_genesis
-experiment:
-  tasks: [agent_server]
-wandb:
-  mode: disabled
+  - agent_base
+  - override /eval: b601_genesis_agent
+  - _self_
 agent:
-  host: 0.0.0.0
-  port: 8765
-  effector: arm                # which entry of the robot config's `effectors:` the arm API steers
-  cameras: null                # camera names the model may use; null = all of the robot's
-  record: true                 # record every episode, with its transcript, as a LeRobotDataset
-  record_root: null            # null = outputs/agent/<timestamp>; an existing dataset is resumed
-  repo_id: local/agent_sessions
-  exec_timeout_s: 120          # wall-clock cap on one execute_code call
-  max_joint_speed_deg_s: 45    # default joint speed of a move (speed=1)
-  min_move_s: 0.3              # shortest duration of one move leg
-  settle_s: 0.2                # hold after a move before it returns
-  gripper_s: 1.2               # duration of a full set_gripper motion (the real gripper needs ~1 s)
-  max_wait_s: 30               # arm.wait() is capped at this
-  show_max_side: 672           # show() and observation images are downscaled to this longest side (672 = the cameras' native width)
-  show_per_call: 4             # show() calls allowed per execute_code call
-  goal_camera: zed_left        # a sim's own goal render used when start_episode gets no goal image
-  operator_reset: null         # wait for ENTER at the console after each reset; null = only without a sim reset
-  save_aborted: true           # save an episode cut short by a new start_episode or shutdown
+  cameras: [zed_left, wrist_cam]
+  camera_notes:
+    zed_left: in front of the arm, facing it from above and tilted down at the table, so the arm's left (+y) is on the image's right and its forward (+x) points toward the camera
+    wrist_cam: on the gripper, behind the fingers and offset from them toward the gripper's +z, looking along the fingers toward their tips; it moves and turns with the gripper. Up in its image is roughly the gripper's +z, right its -y

@@ -20,13 +20,11 @@ into a formatter on the other side.
 import json
 
 from .server import StreamPanel
+from .style import SERIES
 
 # reused by every ChartPanel, so two charts on one page never disagree about
-# what colour a first series is
-PALETTE = [
-    "#4ea1ff", "#ff6b6b", "#4ecb71", "#ffd166", "#c792ea",
-    "#00c2c7", "#ff9f43", "#a0aec0", "#f78fb3", "#7bed9f",
-]
+# what colour a first series is (erykstyle: style.SERIES, with its dashes)
+PALETTE = [stroke for stroke, _ in SERIES]
 
 
 def line_chart(name: str, labels: list[str], columns: list[list], precision: int = 2) -> dict:
@@ -41,7 +39,8 @@ def line_chart(name: str, labels: list[str], columns: list[list], precision: int
             "title": name,
             "precision": precision,
             "series": [{}] + [
-                {"label": label, "stroke": PALETTE[i % len(PALETTE)], "width": 1.4}
+                {"label": label, "stroke": SERIES[i % len(SERIES)][0], "width": 1.6,
+                 **({"dash": SERIES[i % len(SERIES)][1]} if SERIES[i % len(SERIES)][1] else {})}
                 for i, label in enumerate(labels)
             ],
         },

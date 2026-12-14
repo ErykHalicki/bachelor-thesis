@@ -1,14 +1,15 @@
 """The robot agent harness: one long-lived server per robot that clients drive episode by
 episode through the `agent` session kind (api.py is the contract).
 
-    python main.py run=agent_genesis                      # Genesis, served on :8765
-    python main.py run=agent_genesis eval=b601_genesis_small
+    python main.py run=agent_real       # the real arm, served on :8765
+    python main.py run=agent_genesis    # Genesis
 
 It is a server rather than a library because three things must outlive any one client: the
 robot connection (the real follower homes whenever it connects), the code namespace (it
 persists across calls within an episode), and the recorder (every client's episodes are
 recorded the same way). A client that drops loses nothing: its motion stops, and the next
-client to connect resumes the same episode and namespace.
+client to connect resumes the same episode and namespace. It never asks anything at its own
+console: the client picks the dataset, resets the scene, and gives each episode its verdict.
 
 The pieces:
     Controller (controller.py)  the control thread, sole owner of the robot, holding still
@@ -17,29 +18,53 @@ The pieces:
     Sandbox (utils/sandbox.py)   the subprocess the model's code runs in
     Harness (here)               the episode lifecycle and the transcript
 
-Episodes are recorded as a LeRobotDataset at `agent.record_root`, in robot time: only the
-ticks that execute a motion become frames, so the model's thinking never does (a sim is
-frozen meanwhile; a real arm holds). The transcript rides in the `language_events` column,
-each row on the next recorded frame after it fired: the system prompt (SYSTEM_PROMPT) and
-the task first, then each call and its result; rows after the last motion land on one
-final held frame. Robot time is implicit: frames / fps, and a call's share is the frame gap
-between its assistant and tool rows. What the frames cannot show, wall-clock time, is logged
-per call: `elapsed_s` (its run time) and `think_s` (the gap since the previous result). A show() is stored as a reference
-(frame, camera, crop), since its pixels are already in the video. The tool schema goes in
-meta/info.json, the goal image once per episode under goals/, and each episode's outcome
-in agent_episodes.jsonl beside the dataset.
+Datasets: the harness starts with none open. A client opens one by repo id
+(`open_dataset`), at `HF_LEROBOT_HOME/<repo_id>`: an existing one is appended to once its
+features and control settings match this robot's, a new one is created. With
+`agent.record_thinking` (by default on, and off for a robot that can pause:
+`privileged.pause`), every control tick is a frame, the model's thinking included: the arm
+holds meanwhile and the scene goes on (a sim steps too). Without it only the ticks that
+execute a motion are frames, a robot that can pause is frozen while the model thinks, and
+the dataset is robot time. The
+transcript rides in the `language_events` column, each row on the next recorded frame after
+it fired: the system prompt (SYSTEM_PROMPT) and the first observation's text first, then
+each call and its result (the call that ran done() also records the model's `done:
+{success, summary}`). So a call's frames run from its assistant row to its tool row, and
+the frames from one tool row to the next assistant row are the model thinking (none without
+record_thinking). Each tool row also logs wall-clock `elapsed_s` (the call's run time) and
+`think_s` (the gap since the previous result). Every image the model is sent (the goals and
+first camera views, each show()) is JPEG-encoded once and those exact bytes go both to the
+client and to views/<hash>.jpg beside the dataset, and the transcript refers to them by
+path: the first user row is {"text", "images": [{label, path}], "player"} (the goals first),
+and a tool row lists its show()s the same way. A repeated image is stored once. The tool
+schema goes in meta/info.json.
+
+Ending: an episode ends when the model calls done(), or the client ends it (a limit, an
+abort). Recording stops, the arm homes (a robot that resets its own scene does so at the next
+start instead), and the episode waits, unsaved, for the client: `finish_episode(verdict)`
+saves it, `discard_episode()` drops it. A robot that judges itself
+(`privileged.task_success`) reports its own verdict when the episode ends, for the client to
+pass on. With `agent.judge` (auto: on), the dataset has LeRobot's own `next.done` and
+`next.success` columns, False on every frame but a judged episode's last, which is done and
+carries the verdict; an episode saved without a verdict has no done frame. `judge: none`
+(autonomous practice) records no outcome columns. The model never sees a verdict.
 
 Watching: a second session kind, `watch`, serves `watch(generation, cursor)` without taking
-the episode lock, so it answers while a call runs: the latest frames of the model's cameras
-and the episode's live log since `cursor` (the task and first views, the reply as the
-runner streams it in through `live()`, each call's code, result and show()n views, the
-outcome). Nothing in the live log is recorded; debug/agent_live.py draws it.
+the episode lock, so it answers while a call runs: the latest frames of every camera, the
+latest state, and the episode's live log since `cursor` (the goals and first views, the reply
+as the runner streams it in through `live()`, each call's code, result and show()n views, the
+end and the verdict). Nothing in the live log is recorded; the runner's GUI draws it.
 
-Resets: a simulator that resets its own scene (`privileged.reset_scene`) does so on
-go_home(); a real arm homes and the operator resets the scene, confirming with ENTER at
-the server's console (`agent.operator_reset`, by default on for robots without a reset).
+What differs between robots comes from what the robot declares, never from whether it is a
+simulator: a robot that resets its own scene (`privileged.reset_scene`) does so at each
+start; `privileged.task_success` judges episodes; `privileged.reseed` redraws the scene from
+start_episode's seed (a seed is refused without it); `privileged.pause` lets time stand still
+while the model thinks (see record_thinking); `privileged.goal_image.<cam>` renders goals;
+`control.compliant` lets the arm be posed by hand between episodes (`pose_by_hand`).
 """
 
+import hashlib
+import io
 import json
 import threading
 import time
@@ -54,7 +79,7 @@ from thesis.utils.kinematics import REPO_ROOT
 
 from .api import CALL_LIMITS, EXECUTE_CODE_SCHEMA, NAMESPACE_DOC, SYSTEM_PROMPT
 from .arm import Arm, downscale
-from .controller import EVENTS_FEATURE, Controller
+from .controller import EVENTS_FEATURE, OUTCOME_FEATURES, Controller
 
 DEFAULTS = {
     "host": "0.0.0.0",
@@ -62,23 +87,24 @@ DEFAULTS = {
     "effector": "arm",
     "cameras": None,
     "record": True,
-    "record_root": None,
-    "repo_id": "local/agent_sessions",
     "max_joint_speed_deg_s": 45.0,
     "min_move_s": 0.3,
     "settle_s": 0.2,
     "gripper_s": 1.2,
     "max_wait_s": 30.0,
     "show_max_side": 672,
-    "goal_camera": "zed_left",
-    "operator_reset": None,
-    "save_aborted": True,
-    "task_notes": None,
+    "jpeg_quality": 90,
+    "judge": "auto",
+    "camera_notes": {},
+    "record_thinking": None,
     **CALL_LIMITS,
 }
 
-EPISODE_LOG = "agent_episodes.jsonl"
+# every image the model is sent, as the JPEG bytes it got, named by their hash
+VIEWS_DIR = "views"
 THINK_OPEN, THINK_CLOSE = "<think>\n", "\n</think>\n\n"
+# LeRobot's own columns, which every dataset has whatever its robot
+LEROBOT_COLUMNS = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
 
 
 def _row(role, content=None, tool_calls=None):
@@ -120,6 +146,39 @@ def _writer_kwargs(eval_cfg, robot):
     )
 
 
+def feature_differences(stored, wanted):
+    """How a dataset's features differ from the ones this robot records, one line each
+    (LeRobot's own columns aside); empty when they match."""
+    def shape(f):
+        return [int(n) for n in (f.get("shape") or [])]
+
+    stored = {k: v for k, v in stored.items() if k not in LEROBOT_COLUMNS}
+    out = [f"{k}: in the dataset, not recorded by this robot" for k in sorted(set(stored) - set(wanted))]
+    out += [f"{k}: recorded by this robot, not in the dataset" for k in sorted(set(wanted) - set(stored))]
+    for k in sorted(set(stored) & set(wanted)):
+        a, b = stored[k], wanted[k]
+        if a.get("dtype") != b.get("dtype") or shape(a) != shape(b):
+            out.append(f"{k}: dataset {a.get('dtype')} {shape(a)}, robot {b.get('dtype')} {shape(b)}")
+        elif a.get("names") is not None and b.get("names") is not None and list(a["names"]) != list(b["names"]):
+            out.append(f"{k}: dataset names {list(a['names'])}, robot names {list(b['names'])}")
+    return out
+
+
+def lerobot_home():
+    from lerobot.utils.constants import HF_LEROBOT_HOME
+
+    return Path(HF_LEROBOT_HOME)
+
+
+def local_datasets(home):
+    """The repo ids of the LeRobot datasets under `home` (folders holding meta/info.json)."""
+    home = Path(home)
+    if not home.is_dir():
+        return []
+    return sorted(str(p.parent.parent.relative_to(home)) for p in home.glob("*/*/meta/info.json")) + \
+        sorted(str(p.parent.parent.relative_to(home)) for p in home.glob("*/meta/info.json"))
+
+
 class Harness:
     """The robot, its control thread, the sandbox and the recorder, and the episode they
     share. Its public methods are what the `agent` session serves (api.py)."""
@@ -131,32 +190,42 @@ class Harness:
         opts = dict(DEFAULTS)
         opts.update(OmegaConf.to_container(root_cfg.get("agent") or {}, resolve=True) or {})
         self.opts = opts
-        eval_cfg = root_cfg.eval
-        robot_raw = OmegaConf.to_container(eval_cfg.robot, resolve=True)
+        self.eval_cfg = root_cfg.eval
+        robot_raw = OmegaConf.to_container(self.eval_cfg.robot, resolve=True)
         effectors = robot_raw.get("effectors") or {}
         if opts["effector"] not in effectors:
             raise ValueError(f"agent.effector={opts['effector']!r} is not among the robot config's "
                              f"effectors {sorted(effectors)}")
         effector = effectors[opts["effector"]]
         self.chain = Chain.from_config(effector)
-        self.fps = float(eval_cfg.get("fps", 30))
+        self.fps = float(self.eval_cfg.get("fps", 30))
 
         self.robot = make_robot(robot_raw)
         self.robot.connect()
         try:
-            self._build(root_cfg, effector, robot_raw, Sandbox)
+            self._build(effector, robot_raw, Sandbox)
         except BaseException:
             self.robot.disconnect()
             raise
 
-    def _build(self, root_cfg, effector, robot_raw, Sandbox):
+    def _build(self, effector, robot_raw, Sandbox):
         from lerobot.utils.feature_utils import hw_to_dataset_features
 
         opts, robot = self.opts, self.robot
         self.provides = provides(robot)
         self.self_resetting = "privileged.reset_scene" in self.provides
-        operator = opts.get("operator_reset")
-        self.operator_reset = (not self.self_resetting) if operator is None else bool(operator)
+        self.pausable = "privileged.pause" in self.provides
+        self.can_pose = "control.compliant" in self.provides
+        judge = opts.get("judge", "auto")
+        if judge == "auto":
+            judge = "robot" if "privileged.task_success" in self.provides else "client"
+        if judge not in ("robot", "client", "none", None):
+            raise ValueError(f"agent.judge must be auto, robot, client or none, got {judge!r}")
+        if judge == "robot" and "privileged.task_success" not in self.provides:
+            raise ValueError("agent.judge=robot needs a robot that provides privileged.task_success")
+        self.judge = None if judge in ("none", None) else judge
+        thinking = opts.get("record_thinking")
+        self.record_thinking = (not self.pausable) if thinking is None else bool(thinking)
         obs_features = sensor_features(robot)
         all_cameras = [k.removeprefix("observation.images.") for k in obs_features
                        if k.startswith("observation.images.")]
@@ -166,32 +235,35 @@ class Harness:
             if missing:
                 raise ValueError(f"agent.cameras {missing} are not on the robot (it has {all_cameras})")
         self.cameras = list(cameras) if cameras else all_cameras
+        self.state_names = list((obs_features.get("observation.state") or {}).get("names") or [])
         action_features = hw_to_dataset_features(robot.action_features, "action")
         action_names = list(action_features["action"]["names"])
         missing = [k for k in [*self.chain.keys, (effector.get("gripper") or {}).get("key")]
                    if k is not None and k not in action_names]
         if missing:
             raise ValueError(f"effector keys {missing} are not actions of robot {robot.name} ({action_names})")
+        self.features = {**obs_features, **action_features, "language_events": EVENTS_FEATURE,
+                         **(OUTCOME_FEATURES if self.judge else {})}
 
-        self.record_root = None
-        self.recorder = None
-        if opts.get("record", True):
-            self.recorder, self.record_root = self._open_recorder(
-                root_cfg.eval, {**obs_features, **action_features, "language_events": EVENTS_FEATURE})
-
-        self.controller = Controller(robot, self.fps, obs_features, action_names, self.recorder,
-                                     sim=self.self_resetting)
+        self.recorder = self.record_root = self.repo_id = None
+        self.dataset_episodes = []
+        self.controller = Controller(robot, self.fps, obs_features, action_names, None,
+                                     outcome=bool(self.judge), record_idle=self.record_thinking,
+                                     pausable=self.pausable)
         shapes = {k.removeprefix("observation.images."): v["shape"] for k, v in obs_features.items()
                   if k.startswith("observation.images.")}
+        stereo = self._stereo(robot_raw, shapes)
         self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts,
-                       stereo=self._stereo(robot_raw, shapes), calibration=self._calibration(effector))
-        self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np",
+                       stereo=stereo, intrinsics=self._intrinsics(stereo))
+        self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np\nimport cv2\nimport scipy",
                                timeout_s=float(opts.get("exec_timeout_s", 120.0)))
         self.lock = threading.RLock()
         self.active = False
-        self.task = None
-        self.episode_index = self.recorder.num_episodes if self.recorder is not None else 0
-        self.goal_path = None
+        self.pending = None
+        self.compliant = False
+        self.captures = {}
+        self.episode_index = 0
+        self.directive = self.player = None
         self.started_at = None
         self.last_return = None
         self.calls = 0
@@ -199,16 +271,14 @@ class Harness:
         self.live_lock = threading.Lock()
         self.live_log, self.live_generation = [], 0
 
-    def _calibration(self, effector):
-        """{camera: {K, pose, link}} for the cameras whose intrinsics and pose the robot knows
-        (robot.camera_calibration(): a sim does, a real rig once they are measured), fixed in
-        the base frame or mounted on the effector's tool link. For arm.camera_pose() and the
-        functions built on it."""
+    def _intrinsics(self, stereo):
+        """{camera: 3x3 K} for arm.camera_matrix(): a depth camera's from its stereo
+        calibration (a ZED's factory file), others from robot.camera_calibration() where the
+        robot has one. Only intrinsics: where a camera sits relative to the arm is never
+        given, since a knocked camera or a loose mount would make it silently wrong."""
         get = getattr(self.robot, "camera_calibration", None)
-        if get is None:
-            return {}
-        return {name: cal for name, cal in get().items()
-                if name in self.cameras and cal.get("link") in (None, effector.get("tool_link"))}
+        out = {name: cal["K"] for name, cal in (get() if get else {}).items() if name in self.cameras}
+        return {**out, **{name: s.K for name, (_, s) in stereo.items()}}
 
     def _stereo(self, robot_raw, shapes):
         """The robot config's `stereo:` block ({left camera: {right, calibration or pinhole,
@@ -241,99 +311,244 @@ class Harness:
             out[left] = (right, stereo)
         return out
 
-    def _open_recorder(self, eval_cfg, features):
+    # datasets
+
+    def datasets(self):
+        """The repo ids of the datasets in this machine's LeRobot cache."""
+        return local_datasets(lerobot_home())
+
+    def open_dataset(self, repo_id):
+        """Record into `repo_id` (at HF_LEROBOT_HOME/<repo_id>) from the next episode on. An
+        existing dataset is appended to only if its features and control settings match this
+        robot's; otherwise this raises, naming the differences, and the open one stays open. A
+        new repo id creates the dataset. Only between episodes. Returns dataset_info()."""
         import os
 
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-        os.environ.setdefault("SVT_LOG", "1")
-        os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
-        repo_id = str(self.opts.get("repo_id") or "local/agent_sessions")
-        root = Path(self.opts.get("record_root") or Path("outputs/agent") / time.strftime("%Y%m%d_%H%M%S"))
-        writer = _writer_kwargs(eval_cfg, self.robot)
-        if (root / "meta").is_dir():
-            recorder = LeRobotDataset.resume(repo_id, root=str(root), **writer)
-        else:
-            recorder = LeRobotDataset.create(repo_id, int(round(self.fps)), root=root, robot_type=self.robot.name,
-                                             features=features, use_videos=True, **writer)
-        recorder.meta.tools = [EXECUTE_CODE_SCHEMA]
-        return recorder, root
+        from thesis.datasets.recording import control_differences, recording_settings
+
+        repo_id = str(repo_id or "").strip()
+        if not repo_id or repo_id.startswith("/") or ".." in repo_id.split("/") or repo_id.count("/") > 1:
+            raise ValueError(f"a repo id is 'name' or 'owner/name', got {repo_id!r}")
+        if not self.opts.get("record", True):
+            raise RuntimeError("this harness records nothing (agent.record=false)")
+        with self.lock:
+            if self.active or self.pending is not None:
+                raise RuntimeError("finish the current episode before switching datasets")
+            if repo_id == self.repo_id:
+                return self.dataset_info()
+            os.environ.setdefault("SVT_LOG", "1")
+            os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
+            root = lerobot_home() / repo_id
+            writer = _writer_kwargs(self.eval_cfg, self.robot)
+            settings = recording_settings(self.robot)
+            existing = (root / "meta" / "info.json").is_file()
+            if existing:
+                info = json.loads((root / "meta" / "info.json").read_text())
+                problems = feature_differences(info.get("features") or {}, self.features)
+                if round(float(info.get("fps", self.fps))) != round(self.fps):
+                    problems.append(f"fps: dataset {info.get('fps')}, robot {self.fps:g}")
+                if problems:
+                    raise ValueError(f"{repo_id} was recorded with different features; not appending:\n  "
+                                     + "\n  ".join(problems))
+                recorder = LeRobotDataset.resume(repo_id, root=str(root), **writer)
+                differences = control_differences(recorder.meta.robot_config, settings)
+                if differences:
+                    recorder.finalize()
+                    raise ValueError(f"{repo_id} was recorded with different {', '.join(differences)}: appending "
+                                     "would mix control regimes. Use another repo id.")
+            elif root.exists() and any(root.iterdir()):
+                raise ValueError(f"{root} exists but holds no LeRobot dataset; move it aside or use another repo id")
+            else:
+                recorder = LeRobotDataset.create(repo_id, int(round(self.fps)), root=root,
+                                                 robot_type=self.robot.name, features=self.features,
+                                                 use_videos=True, **writer)
+            if recorder.meta.robot_config is None:
+                recorder.meta.robot_config = settings
+            recorder.meta.tools = [EXECUTE_CODE_SCHEMA]
+            self._close_dataset()
+            self.recorder, self.record_root, self.repo_id = recorder, root, repo_id
+            self.controller.set_recorder(recorder, bool(self.judge))
+            self.episode_index = recorder.num_episodes
+            self.dataset_episodes = self._stored_episodes(root) if existing else []
+            print(f"recording {repo_id} at {root} ({recorder.num_episodes} episodes so far)", flush=True)
+            return self.dataset_info()
+
+    def _close_dataset(self):
+        if self.recorder is None:
+            return
+        try:
+            self.recorder.finalize()
+        except Exception as err:  # noqa: BLE001 - the next dataset must still open
+            print(f"dataset finalize failed: {err!r}", flush=True)
+        self.controller.set_recorder(None, bool(self.judge))
+        self.recorder = self.record_root = self.repo_id = None
+
+    def _stored_episodes(self, root):
+        """[{index, frames, task, verdict, player, session}] of a dataset's saved episodes, read
+        from disk; whatever cannot be read is left out."""
+        from thesis.datasets.agent_transcripts import episode_outcomes
+
+        try:
+            import pyarrow.dataset as pads
+
+            columns = ["episode_index", "frame_index", "task_index"] + (
+                ["language_events"] if "language_events" in self.features else [])
+            table = pads.dataset(str(root / "data"), format="parquet").to_table(columns=columns).to_pydict()
+            tasks = {}
+            try:
+                import pandas as pd
+
+                frame = pd.read_parquet(root / "meta" / "tasks.parquet")
+                tasks = {int(i): str(t) for t, i in zip(frame.index, frame["task_index"])}
+            except Exception:  # noqa: BLE001 - tasks are a nicety
+                pass
+            outcomes = episode_outcomes(root) or {}
+        except Exception as err:  # noqa: BLE001 - an unreadable history must not block recording
+            print(f"could not read {root}'s episodes: {err!r}", flush=True)
+            return []
+        out = {}
+        for i, ep in enumerate(table["episode_index"]):
+            row = out.setdefault(int(ep), {"index": int(ep), "frames": 0, "task": tasks.get(int(table["task_index"][i])),
+                                           "verdict": outcomes.get(int(ep)), "player": None, "session": False})
+            row["frames"] += 1
+            if int(table["frame_index"][i]) == 0 and "language_events" in table:
+                for event in table["language_events"][i] or []:
+                    if event and event.get("role") == "user":
+                        try:
+                            row["player"] = json.loads(event.get("content") or "{}").get("player")
+                        except (TypeError, ValueError):
+                            pass
+        return [out[k] for k in sorted(out)]
+
+    def dataset_info(self):
+        """The open dataset: repo id, where it is, its fps, features and every episode in it
+        (index, frames, task, verdict, player, and whether this harness session recorded it).
+        None when none is open."""
+        if self.recorder is None:
+            return None
+        return {"repo_id": self.repo_id, "root": str(self.record_root), "fps": self.fps,
+                "episodes": len(self.dataset_episodes),
+                "frames": sum(e["frames"] for e in self.dataset_episodes),
+                "features": {k: {"dtype": v.get("dtype"), "shape": list(v.get("shape") or [])}
+                             for k, v in self.features.items()},
+                "episode_list": list(self.dataset_episodes)}
 
     # helpers
 
     def _status_line(self):
+        """Gripper and end effector pose. Every client gets this same line and any client may be a
+        model (the runner, Claude Code over MCP), so it never says which episode this is."""
         try:
             s = self.arm.state()
         except Exception as err:  # noqa: BLE001 - a status line must always come back
             return f"status unavailable: {err}"
-        episode = f"episode {self.episode_index}" if self.active else "no active episode"
         gripper = "n/a" if s["gripper"] is None else f"{s['gripper']:.2f}"
-        return (f"{episode} | gripper {gripper} (1 open) | fingertip xyz "
-                f"{s['tcp']['xyz']} m rpy {s['tcp']['rpy']} deg")
+        line = f"gripper {gripper} (1 open) | end effector xyz {s['end_effector']['xyz']} m rpy {s['end_effector']['rpy']} deg"
+        return line
+
+    def _frame(self, camera):
+        obs, _ = self.controller.latest_observation()
+        return downscale(np.asarray(obs[camera], dtype=np.uint8), int(self.opts["show_max_side"]))
 
     def _views(self):
-        obs, _ = self.controller.latest_observation()
-        max_side = int(self.opts["show_max_side"])
-        return [{"label": cam, "image": downscale(np.asarray(obs[cam], dtype=np.uint8), max_side)}
-                for cam in self.cameras]
+        return [{"label": cam, "image": self._frame(cam)} for cam in self.cameras]
 
-    def _sim_goal(self):
-        camera = self.opts.get("goal_camera")
-        key = f"privileged.goal_image.{camera}"
-        if not camera or key not in self.provides:
-            return None
-        return self.controller.call(lambda robot: np.array(robot.privileged_observation()[key], copy=True))
-
-    def _save_goal(self, goal):
-        if goal is None or self.record_root is None:
-            return None
+    def _jpeg(self, image):
         from PIL import Image
 
-        rel = f"goals/episode_{self.episode_index:06d}.png"
-        path = Path(self.record_root) / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(goal).save(path)
-        return rel
+        buf = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(image, dtype=np.uint8)).save(
+            buf, format="JPEG", quality=int(self.opts.get("jpeg_quality", 90)))
+        return buf.getvalue()
+
+    def _encode(self, items):
+        """[{label, image or jpeg}] as the model gets them: [{label, jpeg}], each image encoded
+        once at `jpeg_quality` (an item that is already JPEG is kept as it is), and the same
+        bytes saved under views/ beside the dataset, named by their hash. Returns (the items to
+        send, [{label, path}] for the transcript)."""
+        sent, refs = [], []
+        for item in items:
+            data = bytes(item["jpeg"]) if "jpeg" in item else self._jpeg(item["image"])
+            ref = {"label": item["label"]}
+            if self.record_root is not None:
+                rel = f"{VIEWS_DIR}/{hashlib.sha256(data).hexdigest()[:32]}.jpg"
+                path = Path(self.record_root) / rel
+                if not path.is_file():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                ref["path"] = rel
+            sent.append({"label": item["label"], "jpeg": data})
+            refs.append(ref)
+        return sent, refs
+
+    def _goal(self, i, goal):
+        """One start_episode goal as {label, image or jpeg}: a capture, an uploaded JPEG (kept as
+        sent unless larger than show_max_side), or a robot's own render."""
+        from PIL import Image
+
+        if not isinstance(goal, dict) or not str(goal.get("tag") or "").strip():
+            raise ValueError(f"goal {i} must be a dict with a 'tag' (what it shows), got {goal!r}")
+        label = f"goal {i}: {str(goal['tag']).strip()}"
+        sources = [k for k in ("capture", "jpeg", "render") if goal.get(k) is not None]
+        if len(sources) != 1:
+            raise ValueError(f"goal {i} needs exactly one of 'capture', 'jpeg' or 'render', got {sorted(goal)}")
+        if "capture" in sources:
+            data = self.captures.get(str(goal["capture"]))
+            if data is None:
+                raise ValueError(f"goal {i}: no capture {goal['capture']!r} on this harness (capture() first)")
+            return {"label": label, "jpeg": data}
+        if "render" in sources:
+            key = f"privileged.goal_image.{goal['render']}"
+            if key not in self.provides:
+                raise ValueError(f"goal {i}: this robot does not provide {key}")
+            image = self.controller.call(lambda robot: np.array(robot.privileged_observation()[key], copy=True))
+            return {"label": label, "image": downscale(image, int(self.opts["show_max_side"]))}
+        data = bytes(goal["jpeg"])
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                img.load()
+                fmt, size, rgb = img.format, img.size, np.asarray(img.convert("RGB"))
+        except Exception as err:  # noqa: BLE001 - a bad upload is the caller's error
+            raise ValueError(f"goal {i}: not an image ({err})") from None
+        if fmt != "JPEG" or max(size) > int(self.opts["show_max_side"]):
+            return {"label": label, "image": downscale(rgb, int(self.opts["show_max_side"]))}
+        return {"label": label, "jpeg": data}
 
     def _surface_control_error(self):
         err = self.controller.take_error()
         return None if err is None else f"[harness] the control thread hit an error and stopped the arm: {err!r}"
 
-    def _privileged_outcome(self):
-        """The sim's own verdict and progress numbers, for evaluation only (never shown to the model)."""
-        out = {}
-        if "privileged.task_success" in self.provides:
-            try:
-                out["task_success"] = bool(self.controller.call(lambda robot: robot.task_success(), timeout=30))
-                report = getattr(self.robot, "episode_report", None)
-                if report is not None:
-                    out["report"] = self.controller.call(lambda robot: robot.episode_report(), timeout=30)
-            except Exception as err:  # noqa: BLE001 - the episode still has to be saved
-                out["task_success_error"] = repr(err)
-        return out
+    def _robot_verdict(self):
+        """The robot's own check (`privileged.task_success`), None when it has none. Never
+        shown to the model."""
+        if self.judge != "robot":
+            return None
+        try:
+            return bool(self.controller.call(lambda robot: robot.task_success(), timeout=30))
+        except Exception as err:  # noqa: BLE001 - the episode still has to end
+            print(f"the robot's success check failed: {err!r}", flush=True)
+            return None
 
-    def _end(self, success, summary, save):
+    def _end(self, claimed, summary, home=True):
+        """Stop the episode: recording stops, the robot's verdict is taken, the arm homes, and
+        the episode waits for finish_episode / discard_episode."""
         self.controller.stop()
-        privileged = self._privileged_outcome()
-        index, frames = self.controller.end_recording(save)
-        if self.recorder is None and save:
-            index = self.episode_index
-        record = {"episode_index": index, "task": self.task, "success": success, "summary": summary,
-                  "saved": bool(save and index is not None), "frames": frames, "calls": self.calls,
-                  "wall_seconds": round(time.monotonic() - self.started_at, 2), "goal": self.goal_path,
-                  "seed": self.seed, **privileged}
-        if self.record_root is not None:
-            with open(Path(self.record_root) / EPISODE_LOG, "a") as f:
-                f.write(json.dumps(record) + "\n")
-        print(f"episode {self.episode_index} ended: success={success} task_success={privileged.get('task_success')} "
-              f"saved={record['saved']} "
-              f"frames={frames} ({summary or 'no summary'})", flush=True)
-        self._live({"kind": "end", "success": success, "task_success": privileged.get("task_success"),
-                    "summary": summary})
+        frames = self.controller.end_recording()
+        robot_verdict = self._robot_verdict()
         self.active = False
-        self.episode_index = self.recorder.num_episodes if self.recorder is not None else self.episode_index + 1
-        return {"episode_index": index, "root": None if self.record_root is None else str(self.record_root),
-                "frames": frames, **privileged}
+        self.pending = {"claimed": claimed, "summary": summary, "frames": frames, "robot_verdict": robot_verdict,
+                        "directive": self.directive, "player": self.player, "calls": self.calls}
+        print(f"episode {self.episode_index} ended: claimed={claimed} robot_verdict={robot_verdict} "
+              f"frames={frames} calls={self.calls} ({summary or 'no summary'}); waiting for its verdict", flush=True)
+        self._live({"kind": "end", "success": claimed, "summary": summary, "robot_verdict": robot_verdict})
+        if home and not self.self_resetting:
+            try:
+                self.controller.reset_scene(False)
+            except Exception as err:  # noqa: BLE001 - the episode is over either way
+                print(f"homing after the episode failed: {err!r}", flush=True)
+        return {"pending": True, "frames": frames, "robot_verdict": robot_verdict}
 
     def _live(self, entry, new=False):
         with self.live_lock:
@@ -343,7 +558,8 @@ class Harness:
 
     def watch(self, generation=None, cursor=0, max_side=672):
         """The live log since `cursor` (all of it when `generation` is not the current
-        episode's), and the latest frames of the model's first two cameras."""
+        episode's), the latest frame of every camera, the latest state and the harness's
+        state (episode active or waiting for a verdict, posing by hand, the open dataset)."""
         with self.live_lock:
             fresh = generation != self.live_generation
             entries = self.live_log if fresh else self.live_log[int(cursor):]
@@ -352,10 +568,12 @@ class Harness:
         try:
             obs, _ = self.controller.latest_observation()
             out["frames"] = {cam: downscale(np.asarray(obs[cam], dtype=np.uint8), int(max_side))
-                             for cam in self.cameras[:2]}
+                             for cam in self.cameras}
+            out["state"] = {name: float(obs[name]) for name in self.state_names if name in obs}
         except Exception as err:  # noqa: BLE001 - a watcher must not take the harness down
-            out["frames"], out["frames_error"] = {}, repr(err)
-        out["active"], out["episode_index"] = self.active, self.episode_index
+            out["frames"], out["state"], out["frames_error"] = {}, {}, repr(err)
+        out.update(active=self.active, pending=self.pending is not None, compliant=self.compliant,
+                   repo_id=self.repo_id, episode_index=self.episode_index)
         return out
 
     def live(self, entries):
@@ -366,58 +584,103 @@ class Harness:
 
     # the session API (api.py)
 
-    def start_episode(self, task=None, goal_image=None, seed=None):
-        """Reset the scene, start recording, and return the first observation. A sim that
-        draws its scene (`reseed`) draws it from `seed`; with no `task`, a sim's own
-        instruction for the drawn scene (`task_instruction`) is used."""
+    def capture(self, camera):
+        """The latest frame of `camera`, kept here for a goal: {"id", "camera", "jpeg"}, the
+        JPEG being the exact bytes the model will get."""
+        if camera not in self.cameras:
+            raise ValueError(f"no camera {camera!r}; cameras: {self.cameras}")
+        data = self._jpeg(self._frame(camera))
+        key = hashlib.sha256(data).hexdigest()[:16]
+        self.captures[key] = data
+        return {"id": key, "camera": camera, "jpeg": data}
+
+    def pose_by_hand(self, on):
+        """On: the arm goes limp (gravity still carried) so it can be moved by hand, the gripper
+        too; off: it holds where it was let go. Only between episodes, on a robot that provides
+        control.compliant."""
+        if not self.can_pose:
+            raise RuntimeError(f"{self.robot.name} cannot be posed by hand (it does not provide control.compliant)")
         with self.lock:
             if self.active:
-                self._end(None, "aborted by a new start_episode", bool(self.opts.get("save_aborted", True)))
+                raise RuntimeError("the arm cannot be posed by hand during an episode")
+            on = bool(on)
+            if on == self.compliant:
+                return {"compliant": on}
+            if on:
+                self.controller.follow(True)
+                self.controller.call(lambda robot: robot.set_compliant(True))
+            else:
+                self.controller.follow(False)
+                self.controller.call(lambda robot: robot.set_compliant(False))
+            self.compliant = on
+            print(f"pose by hand {'on: the arm is limp' if on else 'off: holding'}", flush=True)
+            return {"compliant": on}
+
+    def start_episode(self, directive, goals=None, seed=None, camera_notes=None, player=None):
+        """Reset the scene, start recording, and return the first observation, with the system
+        prompt and tool schema the client must send (exactly what is recorded). Everything
+        about the task, the scene and the rig goes in that first user message, never in the
+        system prompt: the `directive` (required: what to do, and what the goals show and what
+        to do with them), stored as the episode's LeRobot task; the `goals`, an ordered list of
+        {"tag", and one of "capture": id | "jpeg": bytes | "render": camera}, shown first,
+        labelled "goal <n>: <tag>"; and `camera_notes` ({camera: words}, by default
+        `agent.camera_notes`), roughly where each camera sits and points. `seed` redraws the
+        scene from it, on a robot that provides privileged.reseed (refused on any other).
+        `player` ({"backend", "model"}) is recorded with the transcript, never shown."""
+        if not isinstance(directive, str) or not directive.strip():
+            raise ValueError("start_episode needs a directive: the task in words (with goals, what they "
+                             "show and what to do with them)")
+        directive = directive.strip()
+        goals = list(goals or [])
+        notes = dict(self.opts.get("camera_notes") or {}) if camera_notes is None else dict(camera_notes)
+        if seed is not None and "privileged.reseed" not in self.provides:
+            raise ValueError(f"{self.robot.name} cannot redraw its scene from a seed (it does not provide "
+                             "privileged.reseed); start the episode without one")
+        unknown = sorted(set(notes) - set(self.cameras))
+        if unknown:
+            raise ValueError(f"camera_notes name cameras the model does not have: {unknown} "
+                             f"(its cameras: {self.cameras})")
+        with self.lock:
+            if self.active:
+                raise RuntimeError("an episode is running: end it first (end_episode)")
+            if self.pending is not None:
+                raise RuntimeError("the last episode is waiting for its verdict: finish_episode or discard_episode")
+            if self.opts.get("record", True) and self.recorder is None:
+                raise RuntimeError("no dataset is open: open_dataset(repo_id) first")
+            if self.compliant:
+                self.pose_by_hand(False)
             note = self._surface_control_error()
             if note:
                 print(note, flush=True)
             self.controller.stop()
             self.sandbox.reset()
-            if seed is not None and self.self_resetting:
+            if seed is not None:
                 self.controller.call(lambda robot: robot.reseed(int(seed)))
             self.seed = None if seed is None else int(seed)
             self.controller.reset_scene(self.self_resetting)
-            if task is None:
-                instruction = getattr(self.robot, "task_instruction", None)
-                if instruction is None:
-                    raise ValueError("start_episode needs a task: this robot has no instruction of its own")
-                task = self.controller.call(lambda robot: robot.task_instruction())
-            task = str(task)
-            if self.opts.get("task_notes"):
-                task = f"{task}\n\n{str(self.opts['task_notes']).strip()}"
-            if self.operator_reset:
-                input("reset the scene, then press ENTER ")
-            if goal_image is not None:
-                goal = np.asarray(goal_image)
-                if goal.dtype != np.uint8 or goal.ndim != 3 or goal.shape[-1] != 3:
-                    raise ValueError(f"goal_image must be uint8 HxWx3, got {goal.dtype} {goal.shape}")
-            else:
-                goal = self._sim_goal()
-            self.goal_path = self._save_goal(goal)
-            self.task, self.calls = task, 0
-            user = task + (f"\ngoal image: {self.goal_path}" if self.goal_path else "")
-            self.controller.begin_recording(task, [_row("system", SYSTEM_PROMPT), _row("user", user)])
+            goal_items = [self._goal(i + 1, g) for i, g in enumerate(goals)]
+            self.calls = 0
+            text = f"Directive: {directive}\n{self._status_line()}"
+            if notes:
+                text += "\nCameras:\n" + "".join(f"- {cam}: {words}\n" for cam, words in notes.items()).rstrip()
+            sent, refs = self._encode([*goal_items, *self._views()])
+            first = {"text": text, "images": refs, **({"player": dict(player)} if player else {})}
+            self.controller.begin_recording(directive, [_row("system", SYSTEM_PROMPT), _row("user", json.dumps(first))])
             self.arm.begin_episode()
             self.started_at = self.last_return = time.monotonic()
-            self.active = True
-            print(f"episode {self.episode_index} started: {task}", flush=True)
-            images = ([{"label": "goal", "image": downscale(goal, int(self.opts["show_max_side"]))}]
-                      if goal is not None else [])
-            self._live({"kind": "start", "task": task, "seed": self.seed, "episode_index": int(self.episode_index),
-                        "images": images + self._views()}, new=True)
-            text = (f"{task}\n{self._status_line()}\n"
-                    + ("The first image is the goal; the others are the cameras now.\n" if goal is not None else "")
-                    + "Act by calling execute_code; call done(success, summary) in your code when finished.")
-            return {"text": text, "images": images + self._views(), "episode_index": int(self.episode_index)}
+            self.active, self.directive, self.player = True, directive, dict(player) if player else None
+            print(f"episode {self.episode_index} started", flush=True)
+            self._live({"kind": "start", "seed": self.seed, "episode_index": int(self.episode_index),
+                        "directive": directive, "player": player,
+                        "images": [{"label": s["label"], "jpeg": s["jpeg"]} for s in sent]}, new=True)
+            return {"system": SYSTEM_PROMPT, "tools": [EXECUTE_CODE_SCHEMA], "text": text, "images": sent,
+                    "episode_index": int(self.episode_index)}
 
-    def execute_code(self, code):
+    def execute_code(self, code, budget=None):
         """Run `code` in the episode's namespace and return what it printed, its error, a
-        status line and the views it showed. A call that ran done() ends the episode."""
+        status line and the views it showed. `budget` (the client's turn and context use
+        against their limits, one line) is appended to the status line, so the model sees it
+        and the transcript records it. A call that ran done() ends the episode."""
         with self.lock:
             if not self.active:
                 raise RuntimeError("no active episode: call start_episode first")
@@ -435,8 +698,9 @@ class Harness:
                 output, error, timed_out = result.output, result.error, result.timed_out
             finally:
                 elapsed = time.monotonic() - t0
-                shown, refs, finished = self.arm.end_call()
+                shown, finished = self.arm.end_call()
                 self.last_return = time.monotonic()
+            sent, refs = self._encode(shown)
             later = self._surface_control_error()
             notes = [n for n in (note, later) if n]
             if timed_out:
@@ -447,18 +711,20 @@ class Harness:
             if notes:
                 output = "\n".join([output, *notes]) if output else "\n".join(notes)
             status = self._status_line()
+            if budget:
+                status = f"{status}\n{str(budget).strip()}"
             self.controller.enqueue_events([_row("tool", json.dumps({
                 "output": output, "error": error, "status": status, "shown": refs, "elapsed_s": round(elapsed, 3),
-                "think_s": round(think, 3)}))])
-            self._live({"kind": "result", "output": output, "error": error, "images": shown})
+                "think_s": round(think, 3),
+                **({} if finished is None else {"done": {"success": finished[0], "summary": finished[1]}})}))])
+            self._live({"kind": "result", "output": output, "error": error, "status": status, "images": shown})
             out = {"output": output, "error": error, "status": status, "elapsed_s": round(elapsed, 3),
                    "think_s": round(think, 3),
-                   "images": shown, "done": False, "success": None, "summary": None, "episode_active": True}
+                   "images": sent, "done": False, "success": None, "summary": None, "episode_active": True}
             if finished is not None:
                 success, summary = finished
-                ended = self._end(success, summary, save=True)
-                out.update(done=True, success=success, summary=summary, episode_active=False,
-                           ended={k: v for k, v in ended.items() if k != "root"})
+                ended = self._end(success, summary)
+                out.update(done=True, success=success, summary=summary, episode_active=False, ended=ended)
             return out
 
     def log_message(self, role, content, reasoning=None):
@@ -476,49 +742,112 @@ class Harness:
             return None
 
     def end_episode(self, success=None, summary=None):
-        """Save the active episode without done() (an operator abort); a no-op without one."""
+        """End the active episode without done() (a limit, an abort): it then waits for
+        finish_episode or discard_episode. `success` is a claim, not a verdict. Returns
+        {"pending", "frames", "robot_verdict"}, or {"pending": False} with none active."""
         with self.lock:
             if not self.active:
-                return {"episode_index": None, "root": None if self.record_root is None else str(self.record_root),
-                        "frames": 0}
-            return self._end(None if success is None else bool(success), summary, save=True)
+                return {"pending": self.pending is not None, "frames": 0, "robot_verdict": None}
+            return self._end(None if success is None else bool(success), summary)
+
+    def finish_episode(self, verdict=None):
+        """Save the ended episode with its verdict (True, False, or None: no verdict). Returns
+        {"episode_index", "frames", "verdict"}."""
+        with self.lock:
+            if self.active:
+                raise RuntimeError("the episode is still running: end it first (end_episode)")
+            if self.pending is None:
+                raise RuntimeError("no ended episode is waiting for a verdict")
+            verdict = None if verdict is None else bool(verdict)
+            index = self.controller.save_recording(verdict)
+            ended, self.pending = self.pending, None
+            if index is not None:
+                self.dataset_episodes.append({"index": int(index), "frames": ended["frames"],
+                                              "task": ended["directive"], "verdict": verdict if self.judge else None,
+                                              "player": ended["player"], "session": True})
+            if self.recorder is not None:
+                self.episode_index = self.recorder.num_episodes
+            print(f"episode {index} saved: verdict={verdict}", flush=True)
+            self._live({"kind": "saved", "episode_index": index, "verdict": verdict})
+            return {"episode_index": index, "frames": ended["frames"], "verdict": verdict}
+
+    def discard_episode(self):
+        """Drop the running or ended episode without saving it."""
+        with self.lock:
+            if self.active:
+                self._end(None, "discarded")
+            if self.pending is None:
+                return {"discarded": False}
+            self.controller.discard_recording()
+            self.pending = None
+            print(f"episode {self.episode_index} discarded", flush=True)
+            self._live({"kind": "discarded"})
+            return {"discarded": True}
 
     def stop(self):
         """Halt motion now: queued waypoints are dropped and the arm holds where it is.
         Takes no lock, so it works while a call is running."""
         self.controller.stop()
-        return "stopped: " + self._status_line()
+        return "stopped: " + self.status()
+
+    def interrupt(self):
+        """Abort the running call: its motion stops, its code is killed (the namespace is
+        reset) and it returns at once. Takes no lock; the episode stays active."""
+        self.sandbox.interrupt()
+        self.controller.stop()
+        return "interrupted"
 
     def status(self):
-        """One line: episode, gripper, fingertip pose."""
-        return self._status_line()
+        """One line: gripper and end effector pose."""
+        return self._status_line() if self.active else "no active episode | " + self._status_line()
 
     def shutdown(self):
-        """Stop motion, save an active episode, finalize the dataset, disconnect the robot."""
-        self.controller.stop()
-        self.sandbox.close()
-        if self.lock.acquire(timeout=10):
-            try:
-                if self.active:
-                    self._end(None, "server shut down", save=bool(self.opts.get("save_aborted", True)))
-            except Exception as err:  # noqa: BLE001 - keep shutting down
-                print(f"could not save the active episode: {err!r}", flush=True)
-            finally:
-                self.lock.release()
-        else:
-            print("a call is still running; the active episode is not saved", flush=True)
-        if self.recorder is not None:
-            try:
-                if self.recorder.has_pending_frames():
-                    self.recorder.clear_episode_buffer()
-                self.recorder.finalize()
-            except Exception as err:  # noqa: BLE001 - keep shutting down
-                print(f"dataset finalize failed: {err!r}", flush=True)
-        self.controller.close()
+        """Stop motion, save an active or ended episode without a verdict, finalize the dataset,
+        home and disconnect the robot. Every wait is bounded and each step is printed; the robot
+        is disconnected (which homes a real arm) whatever an earlier step did."""
         try:
-            self.robot.disconnect()
-        except Exception as err:  # noqa: BLE001 - nothing left to protect
-            print(f"robot did not disconnect cleanly: {err!r}", flush=True)
+            print("stopping the arm and the running call...", flush=True)
+            self.controller.halt()
+            self.sandbox.close()
+            if self.lock.acquire(timeout=10):
+                try:
+                    if self.active:
+                        self._end(None, "server shut down", home=False)
+                    if self.pending is not None:
+                        print("saving the last episode without a verdict...", flush=True)
+                        self.finish_episode(None)
+                except Exception as err:  # noqa: BLE001 - keep shutting down
+                    print(f"could not save the last episode: {err!r}", flush=True)
+                finally:
+                    self.lock.release()
+            else:
+                print("a call did not stop within 10 s; the active episode is not saved", flush=True)
+            self.controller.close()
+            if self.recorder is not None:
+                print("finalizing the dataset...", flush=True)
+                try:
+                    if self.recorder.has_pending_frames():
+                        self.recorder.clear_episode_buffer()
+                    self.recorder.finalize()
+                except Exception as err:  # noqa: BLE001 - keep shutting down
+                    print(f"dataset finalize failed: {err!r}", flush=True)
+        finally:
+            print("disconnecting the robot (a real arm homes)...", flush=True)
+            try:
+                self.robot.disconnect()
+            except Exception as err:  # noqa: BLE001 - nothing left to protect
+                print(f"robot did not disconnect cleanly: {err!r}", flush=True)
+            print("harness stopped", flush=True)
+
+    def describe(self):
+        """What a client needs to build itself: the robot, its cameras, state names and
+        what it provides, who judges, and the harness's state."""
+        return {"robot": self.robot.name, "cameras": list(self.cameras), "fps": self.fps,
+                "state_names": list(self.state_names), "provides": sorted(self.provides),
+                "judge": self.judge, "record": bool(self.opts.get("record", True)),
+                "repo_id": self.repo_id, "episode_active": self.active, "pending": self.pending is not None,
+                "robot_verdict": self.pending["robot_verdict"] if self.pending else None,
+                "pending_frames": self.pending["frames"] if self.pending else None, "compliant": self.compliant}
 
 
 class AgentSession:
@@ -526,15 +855,15 @@ class AgentSession:
     Closing it (or the client dropping) stops motion but keeps the episode, so a client
     that reconnects carries on where it was."""
 
-    METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "stop", "status")
+    METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "finish_episode",
+               "discard_episode", "stop", "interrupt", "status", "describe", "datasets", "open_dataset", "dataset_info",
+               "capture", "pose_by_hand")
 
     def __init__(self, harness, body):
         self.harness = harness
         self.quality = body.get("jpeg_quality", 90)
         self.label = str(body.get("client") or "agent")
-        self.accepted = {"robot": harness.robot.name, "cameras": list(harness.cameras), "fps": harness.fps,
-                         "namespace": NAMESPACE_DOC, "tool": EXECUTE_CODE_SCHEMA,
-                         "episode_active": harness.active}
+        self.accepted = {**harness.describe(), "namespace": NAMESPACE_DOC, "tool": EXECUTE_CODE_SCHEMA}
 
     def call(self, method, args):
         if method not in self.METHODS:
@@ -546,15 +875,27 @@ class AgentSession:
         self.harness.controller.stop()
 
 
+class ControlSession(AgentSession):
+    """The `control` session kind: every `agent` method but start_episode and execute_code,
+    for a client that must act while another holds the episode (the GUI interrupting a call,
+    capturing, posing, judging, or logging a Claude Code player's turns). Closing it does not
+    stop the arm."""
+
+    METHODS = tuple(m for m in AgentSession.METHODS if m not in ("start_episode", "execute_code"))
+
+    def close(self):
+        pass
+
+
 class WatchSession:
-    """The `watch` session kind: the live log and camera frames (Harness.watch), as JPEG."""
+    """The `watch` session kind: the live log, camera frames and state (Harness.watch), as JPEG."""
 
     label = "watch"
 
     def __init__(self, harness, body):
         self.harness = harness
         self.quality = body.get("jpeg_quality", 85)
-        self.accepted = {"robot": harness.robot.name, "cameras": list(harness.cameras[:2]), "fps": harness.fps}
+        self.accepted = harness.describe()
 
     def call(self, method, args):
         if method != "watch":
@@ -580,14 +921,24 @@ def run(experiment):
     host, port = str(opts["host"]), int(opts["port"])
     print(f"agent harness serving on {host}:{port}\n"
           f"  robot    {harness.robot.name} at {harness.fps:g} fps "
-          f"({'resets itself' if harness.self_resetting else 'homes; operator resets the scene'})\n"
+          f"({'resets itself' if harness.self_resetting else 'homes after each episode; the operator resets the scene'})\n"
           f"  cameras  {', '.join(harness.cameras) or 'none'}\n"
-          f"  records  {harness.record_root or 'nothing (agent.record=false)'}", flush=True)
+          f"  judge    {harness.judge or 'none'}\n"
+          f"  records  {'the dataset a client opens' if opts.get('record', True) else 'nothing (agent.record=false)'}",
+          flush=True)
     server = wire.Server({"agent": lambda body, options: AgentSession(harness, body),
+                          "control": lambda body, options: ControlSession(harness, body),
                           "watch": lambda body, options: WatchSession(harness, body)})
     try:
         wire.serve(server, host=host, port=port)
     except KeyboardInterrupt:
         print("\nshutting down", flush=True)
     finally:
+        # a second Ctrl-C would land inside shutdown and skip the rest of it, disconnect
+        # included; every step is bounded, so let it finish
+        def busy(*_):
+            print("\nstill shutting down; wait for 'harness stopped'", flush=True)
+
+        signal.signal(signal.SIGINT, busy)
+        signal.signal(signal.SIGTERM, busy)
         harness.shutdown()

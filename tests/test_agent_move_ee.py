@@ -1,0 +1,74 @@
+"""arm.move_ee on the B601's own chain: a straight step in the gripper's frame or the base frame."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from thesis.experiments.agent.arm import Arm
+from thesis.utils.kinematics import Chain, rpy_matrix
+
+EFFECTOR = yaml.safe_load((Path(__file__).parents[1] / "configs/embodiment/b601.yaml").read_text())["effectors"]["arm"]
+
+
+class Controller:
+    fps = 30.0
+
+    def __init__(self, keys, q):
+        self.keys, self.q, self.played = keys, dict(zip(keys, map(float, q))), []
+
+    def commanded(self):
+        return dict(self.q)
+
+    def execute(self, ticks):
+        self.played += ticks
+        self.q = {k: ticks[-1][k] for k in self.keys}
+
+    def latest_observation(self):
+        return dict(self.q), 0
+
+
+@pytest.fixture
+def arm():
+    chain = Chain.from_config(EFFECTOR)
+    q0 = chain.inverse([0.3, 0.0, 0.15], rpy_matrix(0, np.pi / 2, 0), np.array([0, -60, -60, 30, 0, 0.0]))
+    return Arm(Controller(chain.keys, q0), chain, EFFECTOR, [], {})
+
+
+def pose(arm):
+    T = arm.chain.forward(arm._joints())
+    return T[:3, 3], T[:3, :3]
+
+
+def test_a_gripper_frame_step_follows_the_fingers(arm):
+    p0, r0 = pose(arm)
+    arm.move_ee([0.03, 0, 0])
+    p1, r1 = pose(arm)
+    np.testing.assert_allclose(p1 - p0, [0, 0, -0.03], atol=1e-3)
+    np.testing.assert_allclose(r1, r0, atol=1e-3)
+    arm.move_ee([0, 0, 0.02])
+    np.testing.assert_allclose(pose(arm)[0] - p1, [0.02, 0, 0], atol=1e-3)
+
+
+def test_a_base_frame_step_and_turn(arm):
+    p0, r0 = pose(arm)
+    arm.move_ee([0, 0.02, 0], drpy=[0, 0, 10], frame="base")
+    p1, r1 = pose(arm)
+    np.testing.assert_allclose(p1 - p0, [0, 0.02, 0], atol=1e-3)
+    np.testing.assert_allclose(r1, rpy_matrix(0, 0, np.radians(10)) @ r0, atol=1e-3)
+
+
+def test_the_step_is_a_straight_line(arm):
+    p0, _ = pose(arm)
+    arm.move_ee([0, 0.04, 0], frame="base")
+    path = np.array([arm.chain.forward([t[k] for k in arm.keys])[:3, 3] for t in arm.controller.played])
+    assert np.abs(path[:, [0, 2]] - p0[[0, 2]]).max() < 2e-3
+
+
+def test_a_step_out_of_the_workspace_raises_and_nothing_moves(arm):
+    with pytest.raises(ValueError, match="workspace"):
+        arm.move_ee([0.2, 0, 0])
+    assert arm.controller.played == []
+    with pytest.raises(ValueError, match="frame"):
+        arm.move_ee([0, 0, 0.01], frame="camera")

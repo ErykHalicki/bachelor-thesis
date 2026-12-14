@@ -24,37 +24,30 @@ def _call(code):
                                                         "arguments": json.dumps({"code": code})}})
 
 
-def _result(output, frame_ref=None, camera="zed_left", crop=None):
-    shown = [] if frame_ref is False else [{"frame": frame_ref, "camera": camera, "crop": crop}]
-    return json.dumps({"output": output, "error": None, "status": "status line", "shown": shown,
+def _result(output, shown=()):
+    return json.dumps({"output": output, "error": None, "status": "status line",
+                       "shown": [{"label": label, "path": f"views/{label}.jpg"} for label in shown],
                        "elapsed_s": 0.5, "think_s": 1.0})
 
 
 def synthetic_frames():
-    """Three turns: text+reasoning then a call (s=0, s'=10), a call with no text row and a
-    show() with a stale ref (s=10, s'=10), and a final text-only reply."""
+    """Three turns: text+reasoning then a call (s=0, s'=10), a call with no text row that
+    show()s an image (s=10, s'=10), and a final text-only reply."""
+    opening = json.dumps({"text": "status line", "images": [{"label": "goal", "path": "views/goal.jpg"},
+                                                            {"label": "zed_left", "path": "views/zed_left.jpg"}]})
     return [
-        (0, [_row("system", "namespace doc"), _row("user", "do the task\ngoal image: goals/episode_000000.png"),
+        (0, [_row("system", "namespace doc"), _row("user", opening),
              _row("assistant", "moving now", reasoning="I should move first"),
              _row("assistant", None, [_call("arm.move_joints([0]*6)")])]),
-        (10, [_row("tool", _result("moved", frame_ref=False)),
+        (10, [_row("tool", _result("moved")),
               _row("assistant", None, [_call("show('zed_left')")]),
-              _row("tool", _result("shown", frame_ref=999, crop=[0, 0, 4, 4]))]),
+              _row("tool", _result("shown", shown=["zed_left [0, 0, 4, 4]"]))]),
         (11, [_row("assistant", "all done")]),
     ]
 
 
-def _image_stub(calls):
-    def image(frame, camera, crop):
-        calls.append((frame, camera, crop))
-        return f"img:{camera}@{frame}"
-    return image
-
-
 def test_transcript_rows_become_turns_and_call_frames():
-    calls = []
-    ep = build_episode(synthetic_frames(), 12, image=_image_stub(calls), goal="goal-img",
-                       cameras=["zed_left", "zed_right"])
+    ep = build_episode(synthetic_frames(), 12, stored=lambda path: f"file:{path}")
     roles = [m["role"] for m in ep["messages"]]
     assert roles == ["system", "user", "assistant", "tool", "assistant", "tool", "user", "assistant"]
     first = ep["messages"][2]
@@ -62,8 +55,9 @@ def test_transcript_rows_become_turns_and_call_frames():
     assert first["tool_calls"][0]["function"]["name"] == "execute_code"
     assert ep["messages"][4]["reasoning"] is None and ep["messages"][4]["content"] is None
     user_images = [c["image"] for c in ep["messages"][1]["content"] if c["type"] == "image"]
-    assert user_images == ["goal-img", "img:zed_left@0", "img:zed_right@0"]
-    assert calls[-1] == (0, "zed_left", [0, 0, 4, 4])
+    assert user_images == ["file:views/goal.jpg", "file:views/zed_left.jpg"]
+    assert [c["image"] for c in ep["messages"][6]["content"] if c["type"] == "image"] == \
+        ["file:views/zed_left [0, 0, 4, 4].jpg"]
     turns = ep["turns"]
     assert [t["has_call"] for t in turns] == [True, True, False]
     assert [(t["frame_before"], t["frame_after"]) for t in turns] == [(0, 10), (10, 10), (11, 11)]
@@ -226,7 +220,7 @@ def test_advantage_sources():
     values = lambda episode, frames: np.array(frames, dtype=float) * -0.1 + 5  # noqa: E731
     adv = compute_advantages(eps, {**base, "source": "critic", "estimator": "one_step", "time_cost": 1.0,
                                    "compute_cost": 0.0, "terminal": True}, values=values)
-    np.testing.assert_allclose(adv[0], [0.0, 0.0, 0.0])
+    np.testing.assert_allclose(adv[0], [0.0, 0.1, 0.0])
     norm = compute_advantages(eps, {"source": "random", "normalize": "batch", "clip": 0.5})
     assert max(np.abs(np.concatenate(norm))) <= 0.5
 
@@ -270,3 +264,58 @@ def test_offload_plan_gives_ram_to_checkpoints_first():
     planned = placement_plan({"placement": {"plan": {"host_gib": 60}, "plan_seq_length": 24576}})
     assert planned["disk_layers"] == 0
 
+
+
+def test_a_shown_array_comes_back_from_its_saved_file():
+    tool = json.dumps({"output": "shown depth", "error": None, "status": "s", "elapsed_s": 0.1, "think_s": 0.1,
+                       "shown": [{"label": "depth", "path": "views/aa.jpg"}, {"label": "zed_left", "path": "views/bb.jpg"}]})
+    first = [{"label": "goal", "path": "views/cc.jpg"}, {"label": "zed_left", "path": "views/dd.jpg"}]
+    opening = json.dumps({"text": "go", "images": first})
+    frames = [(0, [_row("system", "doc"), _row("user", opening), _row("assistant", None, [_call("show(d)")])]),
+              (1, [_row("tool", tool)])]
+    ep = build_episode(frames, 2, stored=lambda path: f"file:{path}")
+    opening = ep["messages"][1]["content"]
+    assert opening[0]["text"] == "go" and [c.get("image") for c in opening[1:]] == [None, "file:views/cc.jpg", None,
+                                                                                    "file:views/dd.jpg"]
+    items = ep["messages"][-1]["content"]
+    assert [c.get("text") for c in items if c["type"] == "text"] == ["[depth]", "[zed_left]"]
+    assert [c["image"] for c in items if c["type"] == "image"] == ["file:views/aa.jpg", "file:views/bb.jpg"]
+
+
+def _outcome_dataset(tmp_path, done, success):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "meta" / "info.json").write_text(json.dumps(
+        {"fps": 30, "features": {"next.done": {"dtype": "bool"}, "next.success": {"dtype": "bool"}}}))
+    n = len(done)
+    pq.write_table(pa.table({"episode_index": [0] * n, "frame_index": list(range(n)),
+                             "next.done": done, "next.success": success}), tmp_path / "data" / "f.parquet")
+    return tmp_path
+
+
+def test_episode_outcomes_reads_the_last_frame(tmp_path):
+    from thesis.datasets.agent_transcripts import episode_outcomes
+
+    root = _outcome_dataset(tmp_path, [False, False, True], [False, False, True])
+    assert episode_outcomes(root) == {0: True}
+
+
+def test_an_episode_saved_without_a_verdict_has_no_outcome(tmp_path):
+    from thesis.datasets.agent_transcripts import episode_outcomes
+
+    assert episode_outcomes(_outcome_dataset(tmp_path, [False, False, False], [False, False, False])) == {}
+
+
+@pytest.mark.parametrize("done, success", [
+    ([False, True, True], [False, False, True]),
+    ([True, False, False], [True, False, False]),
+    ([False, False, True], [True, False, False]),
+])
+def test_episode_outcomes_rejects_a_broken_recording(tmp_path, done, success):
+    from thesis.datasets.agent_transcripts import episode_outcomes
+
+    with pytest.raises(ValueError):
+        episode_outcomes(_outcome_dataset(tmp_path, done, success))

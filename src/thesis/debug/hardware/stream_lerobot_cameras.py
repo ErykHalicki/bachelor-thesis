@@ -32,7 +32,6 @@ import cv2
 
 from lerobot_cameras import open_cameras
 from thesis.utils.stream import merge
-from thesis.utils.stderr_filter import CORRUPT_JPEG, suppress_stderr_lines
 
 PORT = 8090
 DEFAULT_HEIGHT = 480
@@ -152,7 +151,6 @@ def parse_args():
 
 def main():
     args = parse_args()
-    suppress_stderr_lines([CORRUPT_JPEG])
 
     webcam, zed = open_cameras(
         args.fps,

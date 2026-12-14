@@ -384,6 +384,34 @@ def test_gravity_torques_reports_what_the_follower_is_applying(monkeypatch):
     assert reported == dict(zip(MOTORS, expected, strict=True))
 
 
+@pytest.mark.parametrize("gripper_mode, limp", [("force_pos", gm.JOINT_NAMES), ("mit", MOTORS)])
+def test_set_compliant_swaps_in_its_gains_and_restores_the_ones_before(gripper_mode, limp):
+    """What pose_by_hand and gravity_compensation.py both float the arm with: kp to
+    compliant_kp, kd to compliant_kd, on the joints MIT drives (a FORCE_POS gripper
+    keeps its own), and back to whatever the gains were, idempotently both ways."""
+    bot = RebotB601Follower(RebotB601FollowerRobotConfig(
+        port="/dev/null", id="t", control_mode="mit", gripper_control_mode=gripper_mode,
+        compliant_kp=0.5, compliant_kd=0.9))
+    bot.set_mit_gains(kp={"elbow_flex": 33.0})
+    before = bot.get_mit_gains()
+    bot.set_compliant(True)
+    bot.set_compliant(True)
+    kp, kd = bot.get_mit_gains()
+    for name in MOTORS:
+        expected = (0.5, 0.9) if name in limp else (before[0][name], before[1][name])
+        assert (kp[name], kd[name]) == pytest.approx(expected), name
+    bot.set_compliant(False)
+    assert bot.get_mit_gains() == before
+    bot.set_compliant(False)
+    assert bot.get_mit_gains() == before
+
+
+def test_set_compliant_needs_mit_control():
+    bot = RebotB601Follower(RebotB601FollowerRobotConfig(port="/dev/null", id="t", control_mode="pos_vel"))
+    with pytest.raises(RuntimeError, match="needs control_mode='mit'"):
+        bot.set_compliant(True)
+
+
 def test_the_smoother_settles_within_the_gripper_hold():
     """The hold is only worth having if the smoothing filter can converge inside
     it. Worst case is a full-travel step, which the real close ramp never is."""

@@ -53,8 +53,8 @@ recalibrate_device() {
 }
 
 # populates FOLLOWER_PORT/LEADER_PORT, auto-detecting and persisting to ENV_FILE.
-# `resolve_ports follower` needs only the follower: the leader is neither checked nor
-# detected, and a saved leader port is kept as it was
+# `resolve_ports follower` (gravity_compensation.sh, temperatures.sh) needs only the follower:
+# the leader is neither checked nor detected, and a saved leader port is kept as it was
 resolve_ports() {
     local only="${1:-}"
     if [[ -f "$ENV_FILE" ]]; then

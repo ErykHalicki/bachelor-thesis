@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from thesis.utils.stderr_filter import quiet_camera_noise
+
 # an omitted serial_number / index_or_path means the same thing
 AUTO = "auto"
 
@@ -152,6 +154,7 @@ def resolve_devices(opencv_index_or_path=None, zed_serial=None):
 
     Returns (zed_serial, opencv_index_or_path).
     """
+    quiet_camera_noise()
     return resolve_zed_serial(zed_serial), resolve_webcam_path(opencv_index_or_path)
 
 
@@ -213,6 +216,7 @@ def build_cameras(cameras_cfg):
         cameras_cfg = OmegaConf.to_container(cameras_cfg, resolve=True)
     if not cameras_cfg:
         return {}
+    quiet_camera_noise()
 
     zed_serial = None
     claimed_paths = []

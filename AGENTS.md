@@ -30,7 +30,8 @@ So the same training code runs in any environment. To add one (the real arm, Gen
 Every environment declares the keys it provides, and every policy, scripted expert, teleoperator or training task declares the keys it requires. `thesis.utils.spec.check_requirements` compares them before anything is built or moves, and names what is missing.
 
 - Observations use the dataset keys: `observation.state`, `observation.images.<cam>`, `observation.depth.<cam>`.
-- Anything only a simulator can supply is `privileged.<name>`, such as `privileged.cube_pose`, `privileged.state` (snapshots), `privileged.set_state`, `privileged.reset_scene` and `privileged.task_success`. A real robot provides none of them.
+- Anything only a simulator can supply is `privileged.<name>`, such as `privileged.cube_pose`, `privileged.state` (snapshots), `privileged.set_state`, `privileged.reset_scene`, `privileged.task_success`, `privileged.reseed` (redraw the scene from a seed) and `privileged.pause` (time stands still between actions). A real robot provides none of them.
+- A control mode a robot offers is `control.<name>`, such as `control.compliant` (the arm goes limp to be posed by hand; the B601 follower's `set_compliant`).
 
 So a scripted expert that reads the cube pose from Genesis is refused on the real arm, and a policy that needs depth is refused by a rig without a depth camera. Privileged values reach the actor only; they are never recorded, so a simulated dataset has exactly the real rig's keys.
 
