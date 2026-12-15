@@ -80,6 +80,21 @@ def _free(free):
     return frozenset(out)
 
 
+POSE_KEYS = frozenset(("xyz", "rpy", "approach"))
+
+
+def _check_pose(pose):
+    """Refuse anything but a dict with "xyz" and optionally "rpy", naming any other key, so a
+    pose like {"xyz": ..., "pitch": 90} is not silently read as "keep the orientation"."""
+    if not isinstance(pose, dict) or "xyz" not in pose:
+        raise ValueError(f'a pose is {{"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}} (m, deg), got {pose!r}')
+    unknown = sorted(set(pose) - POSE_KEYS)
+    if unknown:
+        raise ValueError(f"a pose has only 'xyz' and 'rpy', not {unknown}: give all three angles in 'rpy' and "
+                         'name the ones that may change in free, e.g. {"xyz": [...], "rpy": [0, 90, 0]}, '
+                         'free=["roll", "yaw"] for the fingers pointing straight down')
+
+
 def _vector3(value, what):
     try:
         v = np.asarray(value, dtype=float).reshape(-1)
@@ -436,8 +451,7 @@ class Arm:
         return rpy_matrix(*np.radians(_vector3(pose["rpy"], "pose 'rpy'")))
 
     def _parse_pose(self, pose, free=frozenset()):
-        if not isinstance(pose, dict) or "xyz" not in pose:
-            raise ValueError(f'a pose is {{"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}} (m, deg), got {pose!r}')
+        _check_pose(pose)
         if "rpy" not in pose and free:
             return _vector3(pose["xyz"], "pose 'xyz'"), self.chain.forward(self._commanded_joints())[:3, :3]
         return _vector3(pose["xyz"], "pose 'xyz'"), self._rotation(pose)
@@ -642,8 +656,7 @@ class Arm:
         start = self._commanded_joints()
         T = self.chain.forward(start)
         p0, r0 = T[:3, 3], T[:3, :3]
-        if not isinstance(pose, dict) or "xyz" not in pose:
-            raise ValueError(f'a pose is {{"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}} (m, deg; rpy optional), got {pose!r}')
+        _check_pose(pose)
         goal = _vector3(pose["xyz"], "pose 'xyz'")
         rot = r0 if pose.get("rpy") is None else self._rotation(pose)
         free = _free(free)

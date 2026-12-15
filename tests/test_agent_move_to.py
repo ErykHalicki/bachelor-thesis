@@ -161,3 +161,16 @@ def test_free_names_are_checked(arm):
     for bad in ("height", ["x", "spin"], 3, ["xyz", "rpy"]):
         with pytest.raises(ValueError):
             arm.move_to({"xyz": [0.25, 0.0, 0.15]}, free=bad)
+
+
+def test_a_pose_with_an_unknown_key_is_refused_even_with_free(arm):
+    with pytest.raises(ValueError, match="pitch"):
+        arm.ik({"xyz": [0.25, 0.0, 0.2], "pitch": 90}, free=["roll", "yaw"])
+    with pytest.raises(ValueError, match="pitch"):
+        arm.move_to({"xyz": [0.25, 0.0, 0.2], "pitch": 90}, free=["roll", "yaw"])
+    assert arm.controller.calls == 0
+
+
+def test_pitch_plus_90_points_the_fingers_down(arm):
+    arm.move_to({"xyz": [0.25, 0.0, 0.15], "rpy": [0, 90, 0]}, free=["roll", "yaw"])
+    np.testing.assert_allclose(arm.fk()["approach"], [0, 0, -1], atol=0.02)

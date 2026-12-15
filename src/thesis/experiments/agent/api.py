@@ -214,8 +214,11 @@ way it points; for a calibrated camera, its measured pose takes precedence over 
 Joint vectors are lists of degrees in arm.joint_names() order, or {name: deg} dicts.
 A pose is {"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}: metres in the arm's base frame
 (x forward, y left, z up, origin at the base) and degrees, the rotation being
-Rz(yaw) @ Ry(pitch) @ Rx(roll) (drpy turns combine the same way). The end effector is the
-point midway between the two fingers, at their tips.
+Rz(yaw) @ Ry(pitch) @ Rx(roll) (drpy turns combine the same way). rpy [0, 0, 0] points the
+fingers straight forward (+x); pitch tips them down, so pitch +90 points them straight down
+(approach [0, 0, -1]) and pitch -90 straight up; yaw turns them about the vertical. The end
+effector is the point midway between the two fingers, at their tips. With free, the free
+angles in "rpy" are only where the search starts.
 A reported pose (arm.state(), arm.fk) also has "approach", the unit vector the fingers point
 along (the gripper's x) in the base frame. Near pitch +-90 (fingers vertical) roll and yaw are
 not separate: only yaw - roll (pitch +90) or yaw + roll (pitch -90) matters, so rpy that look
