@@ -198,6 +198,11 @@ def resolve_run_refs(cfg, arm=None):
 @hydra.main(version_base=None, config_path="configs", config_name="base")
 def run(cfg: DictConfig):
     from thesis.utils.ckpt_utils import download_latest_checkpoint, is_run_id, split_alias
+    from thesis.utils.cpus import keep_cpus_free
+
+    pinned = keep_cpus_free((cfg.get("eval") or {}).get("keep_cpus_free"))
+    if pinned:
+        print(f"running on CPUs {sorted(pinned)} (eval.keep_cpus_free)", flush=True)
 
     arm = hydra.core.hydra_config.HydraConfig.get().runtime.choices.get("run")
     if arm is None:

@@ -19,6 +19,7 @@ repo_id: ???               # <hf_username>/<dataset_name>
 episodes: 50               # how many the DATASET ends up with, not how many this session records
 max_episode_steps: null    # an episode runs until [n]
 control_fps: 60            # the leader is followed at 60 Hz, frames recorded at fps
+keep_cpus_free: [0]        # the Pi 5's USB interrupts run on CPU 0 (thesis.utils.cpus)
 task_picker: true          # choose the task before every episode
 repeat_task: false         # with record_task set: keep it without asking
 record_task: null

@@ -377,6 +377,7 @@ class LeRobotEval:
 
         cfg = self.cfg
         vcodec = cfg.get("record_vcodec")
+        preset = cfg.get("record_preset")
         writer_threads = cfg.get("record_image_writer_threads")
         if writer_threads is None:
             writer_threads = len(getattr(getattr(robot, "config", None), "cameras", None) or {})
@@ -385,7 +386,7 @@ class LeRobotEval:
             image_writer_processes=int(cfg.get("record_image_writer_processes") or 0),
             encoder_threads=cfg.get("record_encoder_threads"),
             streaming_encoding=bool(cfg.get("record_streaming_encoding", True)),
-            rgb_encoder=RGBEncoderConfig(vcodec=vcodec) if vcodec else None,
+            rgb_encoder=RGBEncoderConfig(vcodec=vcodec, preset=preset) if vcodec else None,
             image_suffix=f".{cfg.get('record_image_format', 'jpg')}",
             jpeg_quality=int(cfg.get("record_jpeg_quality", 90)),
         )

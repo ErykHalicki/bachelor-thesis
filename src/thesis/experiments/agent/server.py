@@ -144,6 +144,7 @@ def _writer_kwargs(eval_cfg, robot):
     from lerobot.configs.video import RGBEncoderConfig
 
     vcodec = eval_cfg.get("record_vcodec")
+    preset = eval_cfg.get("record_preset")
     threads = eval_cfg.get("record_image_writer_threads")
     if threads is None:
         threads = len(getattr(getattr(robot, "config", None), "cameras", None) or {})
@@ -152,7 +153,7 @@ def _writer_kwargs(eval_cfg, robot):
         image_writer_processes=int(eval_cfg.get("record_image_writer_processes") or 0),
         encoder_threads=eval_cfg.get("record_encoder_threads"),
         streaming_encoding=bool(eval_cfg.get("record_streaming_encoding", True)),
-        rgb_encoder=RGBEncoderConfig(vcodec=vcodec) if vcodec else None,
+        rgb_encoder=RGBEncoderConfig(vcodec=vcodec, preset=preset) if vcodec else None,
         image_suffix=f".{eval_cfg.get('record_image_format', 'jpg')}",
         jpeg_quality=int(eval_cfg.get("record_jpeg_quality", 90)),
     )

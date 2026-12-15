@@ -23,12 +23,17 @@ resume: null
 # lerobot's libsvtav1/AV1 default is far more CPU-expensive on the Pi; streaming h264
 # keeps save_episode near-instant
 record_vcodec: h264
+# x264's default preset leaves the Pi too busy for the ZED's 30 fps; ultrafast holds it
+# (about 0.5 MB/s for the three cameras at 640x360)
+record_preset: ultrafast
 record_streaming_encoding: true
 record_encoder_threads: null
 record_image_format: jpg          # unused while streaming encoding is on
 record_jpeg_quality: 90
 record_image_writer_threads: null
 record_image_writer_processes: 0
+# CPUs the whole run stays off (main.py, thesis.utils.cpus); the real rig's configs free CPU 0
+keep_cpus_free: []
 
 # runs in ChunkDriver alone: `loss/int_action` scores the RAW chunk while the robot
 # executes a smoothed one -- a distortion the metric cannot price. Enable only behind a

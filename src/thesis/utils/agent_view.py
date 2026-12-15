@@ -14,7 +14,7 @@ PANEL_W = 800
 FONT_SIZE = 14
 LINE_H = 19
 MARGIN = 12
-HEADER_LINES = 3
+TASK_LINES, GOAL_ROWS = 4, 6
 COLORS = {"reasoning": "#9A9A9A", "content": "#FFFFFF", "code": "#E2DFFE", "output": "#B5C2AC",
           "error": "#DC98AC", "rule": "#6B855A", "task": "#FFFFFF", "dim": "#6E6E6E"}
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
@@ -79,15 +79,16 @@ def result_chunks(result):
 
 
 class Views:
-    """A row of labelled images inside the text. Each view is (label, source, (width, height)):
-    `source()` gives the pixels, and is not called until the row is first drawn."""
+    """A row of labelled images inside the text, at most `rows` text lines tall. Each view is
+    (label, source, (width, height)): `source()` gives the pixels, and is not called until the
+    row is first drawn."""
 
-    def __init__(self, views, font):
+    def __init__(self, views, font, rows=VIEW_ROWS):
         self.views, self.font = views, font
         self.slot = min(VIEW_W, (PANEL_W - 2 * MARGIN - VIEW_GAP * (len(views) - 1)) // len(views))
         self.sizes = []
         for _, _, (w, h) in views:
-            scale = min(self.slot / w, VIEW_ROWS * LINE_H / h, VIEW_ZOOM)
+            scale = min(self.slot / w, rows * LINE_H / h, VIEW_ZOOM)
             self.sizes.append((max(1, round(w * scale)), max(1, round(h * scale))))
         self.rows = 2 + -(-max(h for _, h in self.sizes) // LINE_H)
         self.pixels = None

@@ -69,6 +69,8 @@ lerobot's own libsvtav1 default costs far more CPU on the Pi.
 | `record_task` | task string stored per frame (default "eval rollout") |
 | `resume` | a rollout dir to continue instead of starting a session: its scored episodes count toward `episodes`, new ones append to its dataset, and its wandb run is reopened. Overrides `record_root` |
 | `record_vcodec` | camera codec (default h264) |
+| `record_preset` | the codec's speed preset (default ultrafast). x264's own default keeps the Pi busy enough that the 1280x720 ZED drops to ~15-24 fps |
+| `keep_cpus_free` | CPUs the whole run stays off (`thesis.utils.cpus`, applied in `main.py`). The real rig's configs free CPU 0, which handles every USB interrupt on the Pi 5; recording threads there make the ZED drop half its frames (default `[]`) |
 | `record_streaming_encoding` | encode as frames arrive rather than at episode end, which keeps `save_episode` near-instant at the cost of CPU during the episode (default true) |
 | `record_encoder_threads` | threads per encoder; null lets the codec choose |
 | `record_image_format` | `png` or `jpg` intermediates (default jpg); unused while streaming encoding is on |

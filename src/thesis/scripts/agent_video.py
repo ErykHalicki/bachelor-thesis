@@ -7,9 +7,9 @@ images the model got under views/, the judged outcome in next.success). One mp4 
 the right image of a stereo pair), a text panel on the right. The
 timeline is the episode's: the cameras play the frames (holding for the logged think_s where
 thinking was not recorded), the reasoning, reply and code are written out while the model
-thinks, and each tool result is printed on the frame it came back. The images the model was given sit
-in the text where it got them: the goal and the first camera views at the top, and every
-show()n image under its call's result. Needs ffmpeg on PATH.
+thinks, and each tool result is printed on the frame it came back. The top of the text panel stays put: the task
+and the goal images. The other images the model was given sit in the text where it got them:
+the first camera views at the top, and every show()n image under its call's result. Needs ffmpeg on PATH.
 """
 
 import argparse
@@ -27,10 +27,11 @@ from thesis.utils.agent_view import (
     CAM_H,
     CAM_W,
     FONT_SIZE,
-    HEADER_LINES,
+    GOAL_ROWS,
     LINE_H,
     MARGIN,
     PANEL_W,
+    TASK_LINES,
     Glyphs,
     Views,
     call_code,
@@ -51,6 +52,31 @@ def stored_view(root, ref):
     with Image.open(root / ref["path"]) as img:
         pixels = np.asarray(img.convert("RGB"))
     return ref["label"], lambda: pixels, pixels.shape[1::-1]
+
+
+def episode_task(root, task_index):
+    """The episode's task (the harness records the directive as it) from meta/tasks.parquet."""
+    import pandas as pd
+
+    frame = pd.read_parquet(root / "meta/tasks.parquet")
+    return next(str(t) for t, i in zip(frame.index, frame["task_index"]) if int(i) == int(task_index))
+
+
+def episode_videos(root, info, episode, cams, fps):
+    """{camera: (mp4 path, the episode's first frame in it)}, from meta/episodes: a dataset may
+    keep each episode in its own file, or several in one."""
+    import pyarrow.dataset as pads
+
+    keys = [f"videos/observation.images.{c}/{k}" for c in cams for k in ("chunk_index", "file_index", "from_timestamp")]
+    rows = pads.dataset(str(root / "meta/episodes"), format="parquet").to_table(columns=["episode_index", *keys])
+    row = next(r for r in rows.to_pylist() if r["episode_index"] == episode)
+    out = {}
+    for c in cams:
+        key = f"observation.images.{c}"
+        path = root / info["video_path"].format(video_key=key, chunk_index=row[f"videos/{key}/chunk_index"],
+                                                file_index=row[f"videos/{key}/file_index"])
+        out[c] = (path, round(row[f"videos/{key}/from_timestamp"] * fps))
+    return out
 
 
 def episode_turns(rows):
@@ -118,11 +144,27 @@ def build_timeline(turns, fps, count, views):
 
 
 class Panel:
-    """The text panel, drawn one character at a time from a cache of glyphs."""
+    """The text panel, drawn one character at a time from a cache of glyphs. Its top stays put:
+    the title, the status line, the task (cut to TASK_LINES) and the goal images (`goals`, a
+    Views row, or None); the transcript scrolls beneath them."""
 
-    def __init__(self, chunks, header, height, font):
+    def __init__(self, chunks, title, task, goals, height, font):
         self.text = Glyphs(font)
-        self.top = MARGIN + HEADER_LINES * LINE_H
+        self.image = np.zeros((height, PANEL_W, 3), np.uint8)
+        self.write(MARGIN, 0, title, "task")
+        y = MARGIN + 2 * LINE_H
+        lines = self.text.wrap(f"task: {task}")
+        if len(lines) > TASK_LINES:
+            lines = lines[:TASK_LINES - 1] + [(lines[TASK_LINES - 1][0][:-1] + "…", 0)]
+        for piece, _ in lines:
+            self.write(y, 0, piece, "task")
+            y += LINE_H
+        for k in range(goals.rows if goals is not None else 0):
+            strip = goals.strip(k)
+            self.image[y:y + LINE_H, MARGIN:MARGIN + strip.shape[1]] = strip
+            y += LINE_H
+        self.write(y, 0, "=" * self.text.columns, "rule")
+        self.top = y + LINE_H
         self.rows = (height - self.top - MARGIN) // LINE_H
         self.starts = [c[2] for c in chunks]
         self.chunks, self.lines, self.first = chunks, [], []
@@ -133,9 +175,7 @@ class Panel:
             else:
                 self.lines += [(style, piece, offset) for piece, offset in self.text.wrap(text)]
         self.first.append(len(self.lines))
-        self.image = np.zeros((height, PANEL_W, 3), np.uint8)
         self.line, self.column, self.row, self.status = 0, 0, 0, None
-        self.write(0, 0, header, "task")
 
     def write(self, y, column, text, style):
         self.text.write(self.image, y, column, text, style)
@@ -218,10 +258,11 @@ def render_episode(job):
             if k.startswith("observation.images.") and v.get("dtype") == "video"]
     cams = [c for c in cams if not (c.endswith("_right") and c.removesuffix("_right") + "_left" in cams)][:2]
     table = pads.dataset(str(root / "data"), format="parquet").to_table(
-        columns=["index", "episode_index", "frame_index", "language_events"]).to_pydict()
+        columns=["index", "episode_index", "frame_index", "task_index", "language_events"]).to_pydict()
     rows = sorted((f, i, ev or []) for i, e, f, ev in zip(table["index"], table["episode_index"],
                                                            table["frame_index"], table["language_events"]) if e == episode)
     first, count = rows[0][1], len(rows)
+    task_index = table["task_index"][table["index"].index(first)]
     outcome = (episode_outcomes(root) or {}).get(episode)
     turns = episode_turns([(f, ev) for f, _, ev in rows])
     claimed = next((t["result"]["done"].get("success") for t in turns
@@ -233,14 +274,17 @@ def render_episode(job):
 
     chunks, segments, total = build_timeline(turns, fps, count, views)
     opening, images = user_row(next(ev for _, _, evs in rows for ev in evs if ev.get("role") == "user"))
-    chunks[:0] = [("content", opening, 0.0, 0.0), *([("image", views(images), 0.0, 0.0)] if images else [])]
+    goals = [ref for ref in images if ref["label"].startswith("goal ")]
+    cameras = [ref for ref in images if ref not in goals]
+    chunks[:0] = [("content", opening, 0.0, 0.0), *([("image", views(cameras), 0.0, 0.0)] if cameras else [])]
     verdict = "UNJUDGED" if outcome is None else ("SUCCESS" if outcome else "FAIL")
     ending = "ended without done()" if claimed is None else f"the model called done({claimed})"
     chunks.append(("rule", "-" * 72, total, total))
     chunks.append(("content" if outcome else "error", f"{verdict}: {ending}", total, total))
     height = CAM_H * len(cams)
-    panel = Panel(chunks, f"{root.name} · episode {episode}"[:92], height, font)
-    readers = {c: Camera(root / f"videos/observation.images.{c}/chunk-000/file-000.mp4", first, count) for c in cams}
+    pinned = Views([stored_view(root, ref) for ref in goals], font, GOAL_ROWS) if goals else None
+    panel = Panel(chunks, f"{root.name} · episode {episode}"[:92], episode_task(root, task_index), pinned, height, font)
+    readers = {c: Camera(path, start, count) for c, (path, start) in episode_videos(root, info, episode, cams, fps).items()}
     name = f"{root.name}_ep{episode:04d}_{verdict.lower()}.mp4"
     width = CAM_W + PANEL_W
     encoder = subprocess.Popen(

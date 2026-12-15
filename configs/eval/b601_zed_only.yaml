@@ -2,3 +2,6 @@ defaults:
   - b601
   - /embodiment@robot: b601_zed_only
   - _self_
+# the Pi 5 handles every USB interrupt on CPU 0; recording threads there make the 1280x720
+# ZED drop half its frames (thesis.utils.cpus)
+keep_cpus_free: [0]
