@@ -1,4 +1,4 @@
-"""arm.set_gripper's force and arm.state()'s holding, against a fake control thread and robot."""
+"""arm.set_gripper's force and settling, against a fake control thread and robot."""
 
 from types import SimpleNamespace
 
@@ -81,28 +81,17 @@ def test_a_robot_without_a_force_setting_refuses_force_but_still_grips():
     arm.begin_episode()
 
 
-def test_holding_when_the_fingers_stop_short_of_where_they_were_told():
+def test_state_reports_the_opening_and_no_holding_guess():
     arm = make_arm()
-    assert arm.set_gripper(1.0)["holding"] is False
-    assert arm.set_gripper(0.0)["holding"] is False
     arm.controller.measured = -0.4 * 270.0
     state = arm.set_gripper(0.0)
-    assert state["holding"] is True and state["gripper"] == pytest.approx(0.4)
-    arm.controller.measured = -0.02 * 270.0
-    assert arm.state()["holding"] is False
+    assert state["gripper"] == pytest.approx(0.4) and "holding" not in state
 
 
-def test_a_gripper_still_closing_is_not_yet_holding():
-    arm = make_arm()
-    arm.set_gripper(0.0)
-    arm.controller.measured, arm.controller.vel = -0.4 * 270.0, 90.0
-    assert arm.state()["holding"] is False
-
-
-def test_an_arm_without_a_gripper_reports_no_holding():
+def test_an_arm_without_a_gripper_reports_no_opening():
     chain = SimpleNamespace(keys=["a.pos"], limits=lambda: np.array([[-180.0, 180.0]]), forward=lambda q: np.eye(4))
     arm = Arm(Controller(Robot()), chain, {}, [], {})
-    assert arm.state()["holding"] is None
+    assert arm.state()["gripper"] is None
 
 
 def test_the_max_ratio_must_be_a_share():

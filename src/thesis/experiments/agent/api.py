@@ -112,14 +112,15 @@ Python runs in a namespace that persists across calls within an episode. It hold
 arm.joint_names()                 joint names, in the order joint vectors use
 arm.cameras()                     camera names
 arm.state()                       {"joints": {name: deg} as measured, "gripper": 0..1 (0 closed, 1 open),
-                                  "holding": whether the gripper stopped short of closing as far as it was
-                                  told, i.e. something is between the fingers, "end_effector": pose}
+                                  "end_effector": pose}
 arm.limits()                      {"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m}, the box
                                   the end effector's position must stay in (not every orientation reaches all
                                   of it), "speed_deg_s": the joint speed of a move at speed=1}
 arm.velocity()                    {name: deg/s} for the joints and the gripper, as the motors report it
 arm.torque()                      {name: N.m} for the joints and the gripper, as the motors report it;
-                                  the gripper's rises when it squeezes something
+                                  the gripper's rises when it squeezes something. The gripper's opening
+                                  alone does not show a grasp: it can read closed with something between
+                                  the fingers
 arm.camera(name)                  latest frame of that camera, numpy uint8 HxWx3 in RGB order, for your code
                                   to process (cv2 conversions from it are cv2.COLOR_RGB2...)
 arm.depth_cameras()               cameras with stereo depth (may be empty)

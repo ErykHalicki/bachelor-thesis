@@ -50,7 +50,7 @@ lora:
 template:
   reasoning_key: reasoning_content
   tool_arguments: dict
-  kwargs: {preserve_thinking: true, reasoning_effort: xhigh}   # as the runner always sends it
+  kwargs: {preserve_thinking: true, reasoning_effort: low}   # as the runner always sends it
 
 gguf_export:
   base: unsloth/Qwen4-35B-A3B

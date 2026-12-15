@@ -18,7 +18,10 @@ agent/             run_evaluation_gui.sh: the agent evaluation GUI (servers, dat
                    as agent.camera_poses) and uses it at once; the GUI has the same as a card
 agent_repl.py                  drive the agent harness server by typing Python (a person's client)
 agent_mcp.py                   the agent harness as MCP tools, for Claude Code (needs the `agent` extra);
-                               --execute-only is the GUI's Claude Code player
+                               --execute-only is the GUI's Claude Code player; --player-model names the Claude
+                               model, recorded as each episode's player
+weight_tags.py                 content hashes of the GGUF, mmproj and LoRA a llama-server serves, as its --tags; the
+                               agent jobs pass them and every recorded episode names its weights by them
 agent_video.py                 recorded agent episodes as videos: the cameras beside the model's streamed reasoning, code,
                                results and the images it was shown (the same episode live: the evaluation GUI)
 agent_outcomes.py              success rates of recorded agent episodes, read and checked from next.success
@@ -79,7 +82,8 @@ python main.py run=agent_real                                   # the harness se
 python main.py run=agent_genesis                                # the harness server, on Genesis
 ./src/thesis/scripts/agent/run_evaluation_gui.sh                # the evaluation GUI: open the link it prints
 python -m thesis.scripts.agent_repl --server localhost:8765      # type code at it
-claude mcp add robot-harness -- $PWD/.venv/bin/python -m thesis.scripts.agent_mcp --server localhost:8765
+claude mcp add robot-harness -- $PWD/.venv/bin/python -m thesis.scripts.agent_mcp --server localhost:8765 \
+    --player-model claude-opus-5-5
 python -m thesis.experiments.agent.runner --harness localhost:8765 --repo-id local/<name> \
     --endpoint http://127.0.0.1:8093/v1 --directive "..." --episodes 3   # batches from the command line
                                                                  # (--seeds 1000 1001 instead on Genesis)

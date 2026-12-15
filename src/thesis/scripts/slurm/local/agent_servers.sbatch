@@ -8,8 +8,8 @@
 #   sbatch src/thesis/scripts/slurm/local/agent_servers.sbatch
 #   # model:   http://100.102.68.50:8093/v1 (alias qwen4)    matcher and segmenter: 100.102.68.50:8080
 #
-# Env knobs: HOST, PORT (8093), SERVE_PORT (8080), BUDGET (context tokens, 32768), THINK (reasoning
-# tokens per reply, 1024; the reasoning effort is always xhigh), LORA (a GGUF adapter; unset serves the base model), PY, LLAMA, GGUF, MMPROJ.
+# Env knobs: HOST, PORT (8093), SERVE_PORT (8080), BUDGET (context tokens, 65536), THINK (reasoning
+# tokens per reply, 1024; the reasoning effort is always low), LORA (a GGUF adapter; unset serves the base model), PY, LLAMA, GGUF, MMPROJ.
 #SBATCH --partition=main
 #SBATCH --gres=gpu:v100:1,gpu:rtx2060:1
 #SBATCH --cpus-per-task=10
@@ -22,10 +22,11 @@ set -uo pipefail
 export PYTHONUNBUFFERED=1
 REPO=${REPO:-$PWD}
 PY=${PY:-$REPO/.venv/bin/python}
+[ -x "$PY" ] || PY=$HOME/School/thesis/bachelor-thesis/.venv/bin/python
 HOST=${HOST:-100.102.68.50}
 PORT=${PORT:-8093}
 SERVE_PORT=${SERVE_PORT:-8080}
-BUDGET=${BUDGET:-32768}
+BUDGET=${BUDGET:-65536}
 THINK=${THINK:-1024}
 LLAMA=${LLAMA:-$HOME/projects/DeformGuava/.cache/llama.cpp/build/bin/llama-server}
 SNAP=$HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad
@@ -38,10 +39,13 @@ V100=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | awk -F', ' '/V1
 RTX=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | awk -F', ' '!/V100/{print $1}')
 echo "job ${SLURM_JOB_ID:-} on $(hostname): V100=$V100 RTX=$RTX model http://$HOST:$PORT/v1 matcher $HOST:$SERVE_PORT"
 
+TAGS=$("$PY" "$REPO/src/thesis/scripts/weight_tags.py" --gguf "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --think "$THINK") \
+    || { echo "hashing the weights failed"; exit 1; }
+echo "weights: $TAGS"
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null; wait' EXIT
 
-CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --alias qwen4 --jinja \
+CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --alias qwen4 --tags "$TAGS" --jinja \
     -fa on -c "$BUDGET" -np 1 -ctk q8_0 -ctv q8_0 \
     -rea on --reasoning-budget "$THINK" \
     --reasoning-budget-message "Thinking budget reached. Now act: call execute_code." \

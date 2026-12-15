@@ -23,6 +23,14 @@ A sample is rebuilt from those rows:
     success    the judged outcome, LeRobot's next.success on the episode's last frame (None when
                the dataset was recorded without a judge)
     claimed    the model's own done(success) claim, from the transcript (None if it never called done)
+    player     who played it, as the client recorded it in the first user row: {backend, model,
+               weights, identity, run} (runner.run_episode); `weights` is the short id of the
+               exact weights (GGUF, mmproj and LoRA content hashes with the LoRA scales), None for
+               episodes recorded before it was kept
+    weights_changed  True when a `player` row says the weights changed mid-episode
+
+`dataset.weights` (a list of weights ids) keeps only episodes played by those weights, and
+always drops episodes whose weights changed mid-episode: the samples an on-policy update uses.
 
 Images are the stored JPEGs as PIL images, the exact pixels the model got. Nothing here tokenizes: the token budget (`max_tokens`) is applied
 by whoever holds the tokenizer, with `cut_turns`, which keeps whole turns.
@@ -67,14 +75,18 @@ def build_episode(frames, n_frames, stored=None):
     """
     rows = [(int(f), dict(r)) for f, rs in frames for r in (rs or [])]
     last = max(0, int(n_frames) - 1)
-    messages, turns, claimed = [], [], None
+    messages, turns, claimed, player, changed = [], [], None, None, False
     i = 0
     while i < len(rows):
         frame, row = rows[i]
         role = row.get("role")
         if role == "system":
             messages.append({"role": "system", "content": row.get("content") or ""})
+        elif role == "player":
+            changed = changed or "weights_changed" in json.loads(row.get("content") or "{}")
         elif role == "user":
+            if player is None and messages and len(messages) == 1:
+                player = user_player(row)
             text, refs = user_row(row)
             views = [(ref["label"], stored(ref["path"])) for ref in refs] if stored is not None else []
             messages.append({"role": "user", "content": [{"type": "text", "text": text}, *_image_items(views)]}
@@ -109,7 +121,17 @@ def build_episode(frames, n_frames, stored=None):
                 messages.append({"role": "user", "content": _image_items(
                     [(ref["label"], stored(ref["path"])) for ref in shown])})
         i += 1
-    return {"messages": messages, "turns": turns, "claimed": claimed}
+    return {"messages": messages, "turns": turns, "claimed": claimed, "player": player,
+            "weights_changed": changed}
+
+
+def user_player(row):
+    """The `player` the client recorded in the first user row, or None."""
+    try:
+        parsed = json.loads(row.get("content") or "")
+    except json.JSONDecodeError:
+        return None
+    return parsed.get("player") if isinstance(parsed, dict) else None
 
 
 def user_row(row):
@@ -229,6 +251,15 @@ class AgentTranscriptSource(BaseSource):
                 if not split_keep(f"{root.root}#{ep}", cfg.get("validation_split"), cfg.get("split_seed", 0), split):
                     continue
                 self.index.append((r, ep))
+        weights = cfg.get("weights")
+        if weights is not None:
+            keep = {weights} if isinstance(weights, str) else set(weights)
+
+            def played_by(k):
+                built = self._build(*k, images=False)
+                return not built["weights_changed"] and (built["player"] or {}).get("weights") in keep
+
+            self.index = [k for k in self.index if played_by(k)]
         if min_turns > 1:
             self.index = [k for k in self.index if len(self._build(*k, images=False)["turns"]) >= min_turns]
 

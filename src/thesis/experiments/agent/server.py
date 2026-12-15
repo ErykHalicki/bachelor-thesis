@@ -101,6 +101,7 @@ DEFAULTS = {
     "show_max_side": 672,
     "record_max_side": None,
     "call_views": "moved",
+    "reopen_after_episode": True,
     "jpeg_quality": 90,
     "judge": "auto",
     "camera_notes": {},
@@ -436,6 +437,28 @@ class Harness:
             print(f"recording {repo_id} at {root} ({recorder.num_episodes} episodes so far)", flush=True)
             return self.dataset_info()
 
+    def _reopen_dataset(self):
+        """Finalize the open dataset and resume it, so every episode saved so far is complete on
+        disk and readable while the harness runs: LeRobot writes a data file's parquet footer only
+        when the dataset is finalized. agent.reopen_after_episode turns it off. If resuming fails
+        the dataset stays closed (start_episode then asks for open_dataset) rather than
+        recording into a half-open one."""
+        if self.recorder is None or not self.opts.get("reopen_after_episode", True):
+            return
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        repo_id, root = self.repo_id, self.record_root
+        self._close_dataset()
+        try:
+            recorder = LeRobotDataset.resume(repo_id, root=str(root), **_writer_kwargs(self.eval_cfg, self.robot))
+        except Exception as err:  # noqa: BLE001 - reported; the operator reopens it
+            print(f"reopening {repo_id} failed, the dataset is closed: {err!r}", flush=True)
+            return
+        recorder.meta.tools = [EXECUTE_CODE_SCHEMA]
+        self.recorder, self.record_root, self.repo_id = recorder, root, repo_id
+        self.controller.set_recorder(recorder, bool(self.judge))
+        self.episode_index = recorder.num_episodes
+
     def _close_dataset(self):
         if self.recorder is None:
             return
@@ -506,9 +529,8 @@ class Harness:
         except Exception as err:  # noqa: BLE001 - a status line must always come back
             return f"status unavailable: {err}"
         gripper = "n/a" if s["gripper"] is None else f"{s['gripper']:.2f}"
-        holding = ", holding something" if s.get("holding") else ""
         ee = s["end_effector"]
-        line = (f"gripper {gripper} (0 closed, 1 open{holding}) | end effector xyz {ee['xyz']} m rpy {ee['rpy']} deg, "
+        line = (f"gripper {gripper} (0 closed, 1 open) | end effector xyz {ee['xyz']} m rpy {ee['rpy']} deg, "
                 f"approach {ee['approach']}")
         return line
 
@@ -986,6 +1008,8 @@ class Harness:
             if self.recorder is not None:
                 self.episode_index = self.recorder.num_episodes
             print(f"episode {index} saved: verdict={verdict}", flush=True)
+            if index is not None:
+                self._reopen_dataset()
             self._live({"kind": "saved", "episode_index": index, "verdict": verdict})
             return {"episode_index": index, "frames": ended["frames"], "verdict": verdict}
 

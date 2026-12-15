@@ -28,9 +28,7 @@ import numpy as np
 
 from thesis.utils.kinematics import FREE_DIMS, matrix_rpy, rpy_matrix
 
-# state()["holding"]: the gripper rests more than this much more open (0..1, ~3 mm of the
-# fingers' 10 cm) than commanded, and its motor is turning slower than this
-HOLD_MARGIN = 0.03
+# set_gripper waits until the gripper motor turns slower than this
 HOLD_STILL_DEG_S = 20.0
 
 
@@ -227,25 +225,16 @@ class Arm:
         return list(self.camera_names)
 
     def state(self):
-        """{"joints": {name: deg}, "gripper": 0..1 (0 closed, 1 open), "holding": bool,
-        "end_effector": pose}, the joints as measured. holding: the gripper is stopped more
-        than HOLD_MARGIN more open than it was commanded to be, so something is between
-        the fingers."""
+        """{"joints": {name: deg}, "gripper": 0..1 (0 closed, 1 open), "end_effector": pose},
+        the joints as measured."""
         obs = self._observation()[0]
         q = self._joints(obs)
         gripper = self._opening(obs[self.gripper_key]) if self.gripper_key in obs else None
         return plain({
             "joints": {n: round(float(v), 2) for n, v in zip(self.names, q)},
             "gripper": None if gripper is None else round(gripper, 3) + 0.0,
-            "holding": None if gripper is None else self._holding(obs, gripper),
             "end_effector": self._pose(q),
         })
-
-    def _holding(self, obs, gripper):
-        commanded = self.controller.commanded().get(self.gripper_key)
-        speed = obs.get(f"{self.gripper_key.removesuffix('.pos')}.vel")
-        return (commanded is not None and gripper - self._opening(commanded) > HOLD_MARGIN
-                and (speed is None or abs(float(speed)) < HOLD_STILL_DEG_S))
 
     def limits(self):
         """{"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m} (the box the

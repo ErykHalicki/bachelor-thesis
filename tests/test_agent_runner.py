@@ -69,8 +69,9 @@ def test_call_then_done_logs_reasoning_before_each_call_and_keeps_context():
     assert rec["end"] == "done_success" and rec["ended"]["pending"] and rec["robot_verdict"] is None and rec["calls"] == 2
     methods = [m for m, _ in h.log]
     assert methods == ["start_episode", "log_message", "execute_code", "log_message", "execute_code"]
-    assert h.log[0][1] == ("do it", goals, 3, None, {"model": "m"})
-    assert h.log[2][1][1] == budget_line(1, 60, 200, 32768) == "turn 1 of at most 60 | context 200 of at most 32,768 tokens"
+    assert h.log[0][1] == ("do it", goals, 3, None, {"model": "m", "run": {
+        "token_budget": 65536, "max_turns": 60, "max_text_only": 3, "max_reply_tokens": 8192}})
+    assert h.log[2][1][1] == budget_line(1, 60, 200, 65536) == "turn 1 of at most 60 | context 200 of at most 65,536 tokens"
     assert chat.seen[0][0] == {"role": "system", "content": "the harness's prompt"}, "the harness's prompt, not a copy"
     assert chat.tools[0]["function"]["name"] == "execute_code"
     assert h.log[1][1] == ("assistant", ["look"], ["think 1"])
@@ -184,9 +185,9 @@ def test_chat_client_sends_the_effort_its_backend_takes(monkeypatch):
     ChatClient("http://x/v1", "qwen4")([], 10, [])
     out = ChatClient(None, "some/model", backend="openrouter", api_key="k")([], 10, [])
     (url1, h1, b1), (url2, h2, b2) = sent
-    assert b1["chat_template_kwargs"] == {"reasoning_effort": "xhigh"} and "Authorization" not in h1
+    assert b1["chat_template_kwargs"] == {"reasoning_effort": "low"} and "Authorization" not in h1
     assert url2 == "https://openrouter.ai/api/v1/chat/completions" and h2["Authorization"] == "Bearer k"
-    assert b2["reasoning"] == {"effort": "xhigh"} and "chat_template_kwargs" not in b2
+    assert b2["reasoning"] == {"effort": "low"} and "chat_template_kwargs" not in b2
     assert out["choices"][0]["message"]["reasoning_content"] == "r"
 
 
@@ -199,3 +200,73 @@ def test_parse_goal(tmp_path):
     assert parse_goal(f"{tmp_path}/g.png")["file"].endswith("g.png")
     with pytest.raises(SystemExit):
         parse_goal("nowhere.png")
+
+
+SHA = {"gguf": "a" * 64, "mmproj": "b" * 64, "lora": "c" * 64}
+
+
+def fake_server(monkeypatch, tags, adapters=()):
+    from thesis.experiments.agent import runner
+
+    state = {"tags": list(tags), "adapters": [dict(a) for a in adapters]}
+
+    def get(url, timeout=10):
+        if url.endswith("/props"):
+            return {"build_info": "b1", "model_alias": "qwen4", "model_path": "/m/x.gguf", "model_ftype": "Q4_K",
+                    "default_generation_settings": {"n_ctx": 65536}}
+        if url.endswith("/models"):
+            return {"data": [{"id": "qwen4", "tags": state["tags"]}]}
+        if url.endswith("/lora-adapters"):
+            return state["adapters"]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(runner, "_get_json", get)
+    return state
+
+
+def test_server_identity_names_the_weights_by_hash_and_the_lora_scale_counts(monkeypatch):
+    from thesis.experiments.agent.runner import server_identity
+
+    state = fake_server(monkeypatch, [f"gguf={SHA['gguf']}", f"mmproj={SHA['mmproj']}", "mmproj_file=mm.gguf",
+                                      f"lora={SHA['lora']}", "think=1024"],
+                        [{"id": 0, "path": "/a/lora.gguf", "scale": 1.0}])
+    one = server_identity("http://h:8093/v1")
+    assert one["gguf_sha256"] == SHA["gguf"] and one["think_budget"] == 1024 and one["n_ctx"] == 65536
+    assert one["lora"] == [{"path": "/a/lora.gguf", "scale": 1.0, "sha256": SHA["lora"]}]
+    assert one["weights"].startswith("w-") and len(one["weights"]) == 18
+    state["adapters"][0]["scale"] = 0.0
+    off = server_identity("http://h:8093/v1")
+    state["adapters"], state["tags"] = [], [t for t in state["tags"] if not t.startswith("lora=")]
+    base = server_identity("http://h:8093/v1")
+    assert off["weights"] == base["weights"] != one["weights"]
+
+
+def test_a_server_without_weight_hashes_is_refused(monkeypatch):
+    from thesis.experiments.agent.runner import server_identity
+
+    fake_server(monkeypatch, [])
+    with pytest.raises(RuntimeError, match="gguf= tag"):
+        server_identity("http://h:8093/v1")
+    fake_server(monkeypatch, [f"gguf={SHA['gguf']}"], [{"id": 0, "path": "/a.gguf", "scale": 1.0}])
+    with pytest.raises(RuntimeError, match="LoRA"):
+        server_identity("http://h:8093/v1")
+
+
+def test_the_episode_records_its_weights_and_ends_if_they_change(monkeypatch):
+    state = fake_server(monkeypatch, [f"gguf={SHA['gguf']}"])
+    chat = ChatClient("http://h:8093/v1", "qwen4")
+    replies = [reply("", "t", code="print(1)", total=200), reply("", "t", code="print(2)", total=300)]
+
+    def answer(messages, max_tokens, tools, **kw):
+        state["tags"] = [f"gguf={'d' * 64}"]
+        return replies.pop(0)
+
+    monkeypatch.setattr(ChatClient, "__call__", lambda self, *a, **kw: answer(*a, **kw))
+    h = FakeHarness()
+    rec = run_episode(h, chat, "do it", player={"backend": "llama", "model": "qwen4"})
+    player = h.log[0][1][4]
+    assert player["identity"]["gguf_sha256"] == SHA["gguf"] and player["weights"] == rec["weights"]
+    assert player["run"]["reasoning_effort"] == "low" and player["run"]["token_budget"] == 65536
+    assert rec["end"] == "error" and "changed mid-episode" in rec["error"]
+    changed = [json.loads(a[1]) for m, a in h.log if m == "log_message" and a[0] == "player"]
+    assert changed[0]["weights_changed"]["to"]["gguf_sha256"] == "d" * 64

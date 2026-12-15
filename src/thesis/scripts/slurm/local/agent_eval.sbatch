@@ -31,7 +31,7 @@ REPO=${REPO:-$PWD}
 OUT=${OUT:?set OUT to the output directory}
 TASKS=${TASKS:-place bin stack color}
 SEEDS=${SEEDS:-1000 1001 1002 1003 1004 1005 1006 1007 1008 1009}
-BUDGET=${BUDGET:-32768}
+BUDGET=${BUDGET:-65536}
 DIRECTIVE=${DIRECTIVE:-"Make the scene look like the goal image, which shows zed_left's view of the scene as it should be when you are done."}
 MAX_TURNS=${MAX_TURNS:-40}
 THINK=${THINK:-16384}
@@ -72,8 +72,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+TAGS=$("$PY" "$REPO/src/thesis/scripts/weight_tags.py" --gguf "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --think "$THINK") \
+    || { echo "hashing the weights failed"; exit 1; }
+echo "weights: $TAGS"
 T0=$(date +%s)
-CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --alias qwen4 --jinja \
+CUDA_VISIBLE_DEVICES=$V100 "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" ${LORA:+--lora "$LORA"} --alias qwen4 --tags "$TAGS" --jinja \
     -fa on -c $((NP * BUDGET)) -kvu -np "$NP" -ctk q8_0 -ctv q8_0 \
     -rea on --reasoning-budget "$THINK" \
     --reasoning-budget-message "Thinking budget reached. Now act: call execute_code." \

@@ -106,7 +106,7 @@ Change:
 
 ## 7. Thinking budget (configuration, not code)
 
-- The context budget stays at 32,768 tokens.
+- The context budget stays at 32,768 tokens (raised to 65,536 on 2026-12-14).
 - `agent_servers.sbatch` / `agent_eval.sbatch` already set THINK 16384, but the running server (job 3241) was started with 4096; resubmitting it applies that.
 
 ## 8. Follow-ups made while applying them

@@ -207,7 +207,8 @@ def test_an_episode_runs_to_its_verdict_and_into_the_history(served, monkeypatch
     start = next(c for c in harness.calls if c[0] == "start_episode")
     assert start[2] == [{"tag": "goal, rendered from front", "render": "front"},
                         {"tag": "the cup, from the wrist", "capture": "cap-wrist"}]
-    assert start[3] == {"backend": "llama", "model": "qwen4"}
+    assert {k: start[3][k] for k in ("backend", "model")} == {"backend": "llama", "model": "qwen4"}
+    assert start[3]["run"]["token_budget"] == 65536
     budgets = [c[2] for c in harness.calls if c[0] == "execute_code"]
     assert budgets[0].startswith("turn 1 of at most 60")
     app.verdict("success")
@@ -347,3 +348,16 @@ def test_the_calibration_card_clicks_solves_and_saves_on_the_harness(served):
     assert "/rig/configs/calibration/cameras.yaml" in app.calibrate("save", "front")["message"]
     camera, pose, calibrated = harness.saved_pose
     assert camera == "front" and np.allclose(pose, CALIB_POSE, atol=1e-4) and "6 points" in calibrated
+
+
+def test_advanced_keeps_only_changes_so_a_new_default_shows(tmp_path):
+    import json as _json
+
+    from thesis.experiments.agent.gui import ADVANCED, Settings
+
+    path = tmp_path / "s.json"
+    path.write_text(_json.dumps({"advanced": {**ADVANCED, "token_budget": 32768, "max_turns": 40}}))
+    s = Settings(path)
+    assert s.data["advanced"]["token_budget"] == ADVANCED["token_budget"] and s.data["advanced"]["max_turns"] == 40
+    s.set_advanced({"max_turns": 50})
+    assert _json.loads(path.read_text())["advanced"] == {"max_turns": 50}

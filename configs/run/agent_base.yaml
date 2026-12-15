@@ -28,6 +28,7 @@ agent:
   record_max_side: null        # recorded camera images whose longest side is over this are downscaled to it (null = as captured)
   jpeg_quality: 90             # every image the model gets is this JPEG, sent and stored (views/) byte for byte
   show_per_call: 4             # show() calls allowed per execute_code call
+  reopen_after_episode: true   # finalize and resume the dataset after each saved episode, so its files are complete on disk
   call_views: moved            # a call that moved the arm or gripper also returns each camera's view as it ended; true: every call; false: never (never after done())
   record_thinking: null        # record every tick while the model thinks (the scene goes on); false: only motion ticks, and a robot that can pause freezes meanwhile; null = on, off for a robot that can pause (privileged.pause)
   ik_tol_m: 0.005              # an IK solution counts as reaching a pose within this distance...

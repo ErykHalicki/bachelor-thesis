@@ -134,7 +134,7 @@ GUI shows **Pose by hand** only then.
 
 ## Model and prompt
 
-- The runner always sends `reasoning_effort: xhigh` (the Qwen4 template's own setting, a line at the
+- The runner always sends `reasoning_effort: low` (xhigh before 2026-12-14) (the Qwen4 template's own setting, a line at the
   top of the system prompt). `configs/algorithm/vlm_agent_qwen4_35b.yaml` gets the same template
   kwarg, so training renders the same prompt.
 - `agent_servers.sbatch`: the hard thinking cutoff (`THINK`) goes from 4096 to 16384.

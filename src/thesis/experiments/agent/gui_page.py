@@ -174,7 +174,7 @@ tr.mine td { background: var(--lavender-tint); }
         <label>max reply tokens<input id="a-max_reply_tokens" type="number"></label>
       </div>
       <label class="small" style="display:block;margin-top:6px">sampling (JSON)<input id="a-sampling" style="width:100%"></label>
-      <div class="note" style="margin-top:4px">reasoning effort is always xhigh</div>
+      <div class="note" style="margin-top:4px">reasoning effort is always low</div>
     </details>
   </div>
   <div class="card"><h2>Cameras</h2><div id="cameras"><div class="note">not connected</div></div></div>

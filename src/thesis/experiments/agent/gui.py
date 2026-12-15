@@ -48,7 +48,8 @@ from .runner import OPENROUTER_URL, ChatClient, openrouter_key, run_episode
 
 SETTINGS_PATH = Path.home() / ".config" / "thesis" / "agent_gui.json"
 RECENT = 25
-ADVANCED = {"token_budget": 32768, "max_turns": 60, "max_text_only": 3, "max_reply_tokens": 8192,
+OLD_TOKEN_BUDGET = 32768
+ADVANCED = {"token_budget": 65536, "max_turns": 60, "max_text_only": 3, "max_reply_tokens": 8192,
             "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}
 DEFAULT_ENDPOINT = {"llama": "http://100.102.68.50:8093/v1", "openrouter": OPENROUTER_URL, "claude": ""}
 DEFAULT_MODEL = {"llama": "qwen4", "openrouter": "qwen/qwen3-vl-235b-a22b-instruct", "claude": "sonnet"}
@@ -81,13 +82,22 @@ class Settings:
         except (OSError, ValueError):
             self.data = {}
         self.data.setdefault("recent", {})
-        self.data.setdefault("advanced", dict(ADVANCED))
+        stored = self.data.get("advanced") or {}
+        if stored.get("token_budget") == OLD_TOKEN_BUDGET:
+            stored.pop("token_budget")
+        self.data["advanced"] = {**ADVANCED, **stored}
         self.data.setdefault("last", {})
+
+    def set_advanced(self, advanced):
+        with self.lock:
+            self.data["advanced"] = {**ADVANCED, **(advanced or {})}
+            self.save()
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=1))
+        advanced = {k: v for k, v in (self.data.get("advanced") or {}).items() if ADVANCED.get(k) != v}
+        tmp.write_text(json.dumps({**self.data, "advanced": advanced}, indent=1))
         tmp.replace(self.path)
 
     def remember(self, kind, value):
@@ -484,7 +494,7 @@ class App:
             for kind, value in (("backend", backend), ("directive", directive), (f"model.{backend}", model),
                                 (f"endpoint.{backend}", endpoint)):
                 self.settings.remember(kind, value)
-            self.settings.set("advanced", advanced)
+            self.settings.set_advanced(advanced)
             goals = [{"tag": g["tag"], **{k: g[k] for k in ("capture", "jpeg", "render") if k in g}} for g in self.goals]
             self.current = {"directive": directive, "goals": len(goals), "backend": backend, "model": model,
                             "started": time.time(), "turn": 0, "context": 0, "advanced": advanced}
@@ -495,6 +505,8 @@ class App:
 
     def _episode(self, directive, goals, backend, model, endpoint, advanced):
         player = {"backend": backend, "model": model}
+        if backend == "claude":
+            player.update(weights=f"claude:{model}", run={"max_turns": int(advanced["max_turns"])})
 
         def log(line):
             with self.lock:
@@ -579,7 +591,7 @@ class App:
         return "privileged.reset_scene" in ((self.about or {}).get("provides") or [])
 
     def set_advanced(self, advanced):
-        self.settings.set("advanced", {**ADVANCED, **(advanced or {})})
+        self.settings.set_advanced(advanced)
 
     def set_model(self, backend, endpoint, model):
         """Remember the model fields as they are edited, so the reachability dot follows them."""

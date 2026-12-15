@@ -10,7 +10,8 @@ Setup:
     2. Install the MCP SDK into this repo's venv (the `agent` extra, `mcp>=1.2,<2`: 2.x
        renamed FastMCP to MCPServer and dropped `mcp.server.fastmcp`).
     3. Register with Claude Code:
-           claude mcp add robot-harness -- <repo>/.venv/bin/python -m thesis.scripts.agent_mcp --server eryk-pc:8765
+           claude mcp add robot-harness -- <repo>/.venv/bin/python -m thesis.scripts.agent_mcp --server eryk-pc:8765 \
+               --player-model <the Claude model id>
        The address can also come from env `AGENT_HARNESS` (default localhost:8765).
        Images reach Claude as the harness's own JPEG bytes, unchanged.
 
@@ -44,6 +45,9 @@ parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--server", default=os.environ.get("AGENT_HARNESS", "localhost:8765"),
                     help="harness address host:port (default: env AGENT_HARNESS or localhost:8765)")
 parser.add_argument("--execute-only", action="store_true", help="serve execute_code alone (the GUI holds the episode)")
+parser.add_argument("--player-model", default=os.environ.get("AGENT_PLAYER_MODEL"),
+                    help="the Claude model id driving the episode (env AGENT_PLAYER_MODEL), recorded as the "
+                         "episode's player weights; required for start_episode")
 parser.add_argument("--max-turns", type=int, default=None, help="with --execute-only: the turn limit shown each call")
 args, _ = parser.parse_known_args()
 
@@ -124,8 +128,12 @@ async def start_episode(directive: str, goals: list[str] | None = None,
     rough description of where each camera sits, for this episode. Returns the harness's
     instructions (the system prompt it records), then the first message: its text and
     images (the goals, then one per camera)."""
+    if not args.player_model:
+        raise ToolError("the MCP server was started without --player-model (or AGENT_PLAYER_MODEL): every "
+                        "recorded episode names the model that played it")
     obs = await _run("start_episode", directive, [_goal(g) for g in goals or []], None, camera_notes,
-                     {"backend": "claude-code-mcp"})
+                     {"backend": "claude-code-mcp", "model": args.player_model,
+                      "weights": f"claude:{args.player_model}"})
     return [obs["system"], obs["text"], *_images(obs.get("images"))]
 
 

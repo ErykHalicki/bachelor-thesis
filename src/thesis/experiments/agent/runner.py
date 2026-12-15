@@ -29,7 +29,13 @@ execute_code with the budget line (turn and context against their limits). The t
   - the context is append-only, reasoning included (sent back as `reasoning_content`, which
     llama.cpp's template keeps), and an episode whose context reaches `token_budget` ends
     as a timeout.
-The reasoning effort is always REASONING_EFFORT (xhigh). The request shape (native tool
+`player` is recorded with the transcript (never shown to the model): the caller's
+{backend, model}, plus `identity` (the chat client's identity(): for a llama-server the
+content hashes of the GGUF, mmproj and each LoRA with its live scale, server_identity), its
+short id `weights`, and `run` (reasoning effort, sampling, the token, turn and reply limits).
+Before every turn the server's identity is read again; if the weights changed the episode
+ends as an error with a `player` row naming both.
+The reasoning effort is always REASONING_EFFORT (low). The request shape (native tool
 calling, one tool, parallel calls off, sampling overrides, retries on 429/5xx) follows
 DeformGuava's NativeTools / OpenAICompatProvider.
 
@@ -44,6 +50,7 @@ log: how it ended, the verdict, calls, context tokens and wall-clock.
 
 import argparse
 import base64
+import hashlib
 import json
 import random
 import re
@@ -161,7 +168,7 @@ def read_stream(resp, on_delta):
 
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
-REASONING_EFFORT = "xhigh"
+REASONING_EFFORT = "low"
 
 
 def openrouter_key():
@@ -176,6 +183,54 @@ def openrouter_key():
     if not key:
         raise RuntimeError("no OpenRouter key: set OPENROUTER_API_KEY or write it to ~/.config/thesis/openrouter_key")
     return key
+
+
+def _get_json(url, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def weights_id(identity):
+    """A short id for the weights an identity names: w- and 16 hex of the sha256 over the
+    GGUF's, the mmproj's and each LoRA's hash with its scale (an adapter at scale 0 is off)."""
+    parts = [identity.get("gguf_sha256"), identity.get("mmproj_sha256"),
+             *sorted(f"{a['sha256']}@{float(a['scale']):g}" for a in identity.get("lora") or [] if float(a["scale"]))]
+    return "w-" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
+
+
+def server_identity(endpoint):
+    """What a llama-server at `endpoint` (…/v1) is serving, from /props, /v1/models and
+    /lora-adapters: its build, alias, GGUF path and type, context size, and the content
+    hashes agent_servers.sbatch tagged it with (scripts/weight_tags.py), each LoRA with its
+    path, live scale and hash, and `weights`, weights_id() of them. Raises when the server has
+    no gguf hash tag, so no episode is recorded with weights it cannot name."""
+    v1 = endpoint.rstrip("/")
+    base = v1.removesuffix("/v1")
+    props = _get_json(f"{base}/props")
+    models = (_get_json(f"{v1}/models").get("data") or [{}])[0]
+    adapters = _get_json(f"{base}/lora-adapters") or []
+    tags = {}
+    for tag in models.get("tags") or []:
+        key, _, value = str(tag).partition("=")
+        tags.setdefault(key, []).append(value)
+    if not tags.get("gguf"):
+        raise RuntimeError(f"the model server at {endpoint} does not report its weights' hashes (no gguf= tag): start "
+                           "it with agent_servers.sbatch or agent_eval.sbatch, which tag it (scripts/weight_tags.py)")
+    lora_hashes = tags.get("lora") or []
+    if len(lora_hashes) != len(adapters):
+        raise RuntimeError(f"the model server has {len(adapters)} LoRA adapters but {len(lora_hashes)} lora= hash tags")
+    identity = {
+        "server": "llama.cpp", "build": props.get("build_info"), "alias": props.get("model_alias"),
+        "model_path": props.get("model_path"), "model_ftype": props.get("model_ftype"),
+        "n_ctx": (props.get("default_generation_settings") or {}).get("n_ctx"),
+        "gguf_sha256": tags["gguf"][0], "mmproj_sha256": (tags.get("mmproj") or [None])[0],
+        "mmproj_file": (tags.get("mmproj_file") or [None])[0],
+        "think_budget": int(tags["think"][0]) if tags.get("think") else None,
+        "lora": [{"path": a.get("path"), "scale": float(a.get("scale", 0)), "sha256": h}
+                 for a, h in zip(sorted(adapters, key=lambda a: a.get("id", 0)), lora_hashes)],
+    }
+    identity["weights"] = weights_id(identity)
+    return identity
 
 
 class Aborted(Exception):
@@ -198,8 +253,20 @@ class ChatClient:
         endpoint = endpoint or (OPENROUTER_URL if backend == "openrouter" else None)
         self.url = endpoint.rstrip("/") + "/chat/completions"
         self.model, self.sampling, self.timeout, self.tries = model, dict(sampling or {}), timeout, tries
-        self.backend = backend
+        self.backend, self.endpoint = backend, endpoint
         self.api_key = api_key if api_key or backend != "openrouter" else openrouter_key()
+
+    def identity(self):
+        """What this client talks to, recorded with each episode: a llama-server's
+        server_identity(); for OpenRouter its model slug (OpenRouter does not say which
+        weights serve it), with `weights` "openrouter:<slug>"."""
+        if self.backend == "llama":
+            return server_identity(self.endpoint)
+        return {"server": "openrouter", "endpoint": self.endpoint, "weights": f"openrouter:{self.model}"}
+
+    def run_settings(self):
+        return {"reasoning_effort": REASONING_EFFORT, "sampling": dict(self.sampling), "model_name": self.model,
+                "endpoint": self.endpoint}
 
     def __call__(self, messages, max_tokens, tools, on_delta=None, on_retry=None):
         body = {"model": self.model, "messages": messages, "tools": tools, "tool_choice": "auto",
@@ -247,7 +314,7 @@ def budget_line(turn, max_turns, context, token_budget):
     return f"turn {turn} of at most {max_turns} | context {context:,} of at most {token_budget:,} tokens"
 
 
-def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=32768, max_turns=60,
+def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=65536, max_turns=60,
                 max_text_only=3, max_reply_tokens=8192, log=print, stream=False, flush_s=0.25, player=None,
                 should_stop=None):
     """One episode, up to its end; the verdict is the caller's (finish_episode). `harness.call(method,
@@ -282,12 +349,27 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=32
         pending.append({"kind": "restart"})
         flush()
 
+    identity = chat.identity() if hasattr(chat, "identity") else None
+    player = {**(player or {}),
+              **({"identity": identity, "weights": identity["weights"]} if identity else {}),
+              "run": {**(chat.run_settings() if hasattr(chat, "run_settings") else {}),
+                      "token_budget": int(token_budget), "max_turns": int(max_turns),
+                      "max_text_only": int(max_text_only), "max_reply_tokens": int(max_reply_tokens)}}
+
+    def same_weights():
+        if identity is None or identity.get("server") != "llama.cpp":
+            return
+        now = chat.identity()
+        if now["weights"] != identity["weights"] or now.get("gguf_sha256") != identity.get("gguf_sha256"):
+            harness.call("log_message", "player", json.dumps({"weights_changed": {"from": identity, "to": now}}))
+            raise RuntimeError(f"the model's weights changed mid-episode: {identity['weights']} -> {now['weights']}")
+
     obs = harness.call("start_episode", directive, goals, seed, None, player)
     tools = obs["tools"]
     messages = [{"role": "system", "content": obs["system"]},
                 {"role": "user", "content": [{"type": "text", "text": obs["text"]},
                                              *image_parts(obs.get("images"))]}]
-    rec = {"seed": seed, "episode_index": obs.get("episode_index"),
+    rec = {"seed": seed, "episode_index": obs.get("episode_index"), "weights": player.get("weights"),
            "end": None, "success_claimed": None, "verdict": None, "calls": 0, "turns": [],
            "text_only": 0, "context_tokens": 0, "completion_tokens": 0}
     t_start = time.monotonic()
@@ -297,6 +379,7 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=32
         for turn in range(max_turns):
             if stopping():
                 raise Aborted
+            same_weights()
             room = token_budget - rec["context_tokens"]
             if room <= 256:
                 rec["end"] = "token_budget"
@@ -472,7 +555,7 @@ def main(argv=None):
     p.add_argument("--goal", action="append", default=[],
                    help="a goal image, repeatable, in order: render:<camera>, camera:<camera> (captured at "
                         "each start) or a file, each optionally =<tag>")
-    p.add_argument("--token-budget", type=int, default=32768, help="context tokens per episode")
+    p.add_argument("--token-budget", type=int, default=65536, help="context tokens per episode")
     p.add_argument("--max-turns", type=int, default=60)
     p.add_argument("--max-text-only", type=int, default=3)
     p.add_argument("--max-reply-tokens", type=int, default=8192)
