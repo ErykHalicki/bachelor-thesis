@@ -1,0 +1,44 @@
+# A goal-conditioned value alone: V(s, g) = gamma ** (decisions from s to g), learned by
+# TRL (Park et al. 2025, arXiv 2510.22512; rl_losses.TRLLoss) from hindsight goals and
+# in-trajectory waypoints. No reward, no policy, no world model: gcsearch's value without
+# the rest. Robot seconds to the goal are log_gamma(V) * chunk / fps. An env file
+# (gc_env/<env>) says what a state and a goal are, as for every gc_<method>.
+#
+#   python main.py run=value_oxe                          # Open-X through the mixture
+#   python main.py run=b601_genesis_train algorithm=gc_trl algorithm/gc_env@algorithm=b601
+defaults:
+  - gc_env@_here_: oxe
+  - _self_
+
+name: generic_model
+
+gamma: 0.99
+expectile: 0.7
+lam: 0.5
+
+samples:
+  goal: {type: hindsight, future: 1.0, unit: "${algorithm.chunk}"}
+  waypoint: {type: between, start: 0, end: goal, unit: "${algorithm.chunk}"}
+
+conditioning:
+  waypoint_state: {like: state, index: "@waypoint", via: null}
+  waypoint_goal:  {like: goal, index: "@waypoint", via: null}
+
+predict:
+  value: {type: value, link: sigmoid}
+
+nets:
+  value: {streams: [value], inputs: [state, goal]}
+
+targets: {value: 0.005}
+
+losses:
+  - type: trl
+    stream: value
+    goal: goal
+    waypoint: waypoint
+    via: {state: waypoint_state, goal: waypoint_goal}
+    unit: "${algorithm.chunk}"
+    gamma: "${algorithm.gamma}"
+    expectile: "${algorithm.expectile}"
+    lam: "${algorithm.lam}"

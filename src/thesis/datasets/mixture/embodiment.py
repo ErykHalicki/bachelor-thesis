@@ -1,13 +1,15 @@
 """Embodiment files: what a source's columns mean.
 
     name: taco_play
-    source: taco_play                  # dataset directory under the data root
+    source: taco_play                  # dataset directory under the data root, or an
+                                       # absolute / ~ path to one anywhere
     action:
       - {from: action, dims: [0, 1, 2, 3, 4, 5], kind: delta}
       - {from: action, dims: [6], kind: discrete}
     state:
       - {from: observation.state}
-    cameras:
+    cameras:                           # a spec field observation.images.<x> reads the
+                                       # camera named x, else the first with role x
       - {name: static, from: observation.images.rgb_static, role: exterior, view: default}
       - {name: gripper, from: observation.images.rgb_gripper, role: wrist, view: wrist}
     proprio:                             # RoboJEPA's state-delta convention (clips.py)
@@ -86,6 +88,21 @@ class Embodiment:
     proprio: Proprio | None = None
     wm_fps: float | None = None
 
+    def root(self, data_root):
+        """The dataset directory: `source` under `data_root`, unless it is a path itself."""
+        source = str(self.source)
+        if source.startswith(("/", "~")):
+            return Path(source).expanduser()
+        return Path(data_root).expanduser() / source
+
+    def camera(self, key):
+        """Index of the camera a spec field `observation.images.<key>` reads: the one
+        named `key`, else the first whose role is `key`; None if there is neither."""
+        for i, c in enumerate(self.cameras):
+            if c.name == key:
+                return i
+        return next((i for i, c in enumerate(self.cameras) if c.role == key), None)
+
     def assemble(self, source, groups):
         """Concatenate groups into a (total_frames, width) array and a per-dim kind list."""
         parts, kinds = [], []
@@ -136,3 +153,21 @@ def load_embodiment(path):
     return Embodiment(spec["name"], spec["source"], _groups(spec["action"], "absolute"),
                       _groups(spec.get("state"), "absolute"), cameras, text, proprio,
                       float(spec["wm_fps"]) if spec.get("wm_fps") else None)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def find_embodiment(dirs, name):
+    """The embodiment file `<name>.yaml` in the first of `dirs` (one directory or a list,
+    each absolute or relative to the working directory or the repo) that has it."""
+    dirs = [dirs] if isinstance(dirs, (str, Path)) else list(dirs)
+    tried = []
+    for d in dirs:
+        d = Path(d).expanduser()
+        for base in ([d] if d.is_absolute() else [Path.cwd() / d, REPO_ROOT / d]):
+            path = base / f"{name}.yaml"
+            if path.exists():
+                return path
+            tried.append(str(base))
+    raise FileNotFoundError(f"no embodiment file {name}.yaml in {tried}")

@@ -97,7 +97,8 @@ def evaluate(ctx, spec, latent=None, inputs=None, raw=False):
     stream = spec["stream"]
     merged = {**dict(spec.get("inputs") or {}), **(inputs or {})}
     out = model.evaluate([stream], latent if latent is not None else ctx["latent"],
-                         inputs=merged, params=spec.get("params", "live"))[stream]
+                         inputs=merged, params=spec.get("params", "live"),
+                         meta=ctx.get("meta"), valid=ctx.get("cond_valid"))[stream]
     if raw:
         return out
     v = _link(model, stream, _columns(out).float())

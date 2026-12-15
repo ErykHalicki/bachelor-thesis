@@ -3,7 +3,8 @@
     python -m thesis.datasets.mixture.manifest --config configs/dataset/oxe_mixture.yaml
 
 writes `<data_root>/<source>/manifests/<embodiment>.json` for every member of the mixture.
-Training reads manifests only: there is no statistics pass at startup. A manifest does not
+Training reads manifests only: there is no statistics pass at startup beyond building a
+missing or stale one (`manifests: build`, the default; `strict` refuses instead). A manifest does not
 depend on the clock. Statistics are per action/state dimension over every native frame,
 which is exactly what the model sees when chunks are native actions; the anchors a clock
 allows are arithmetic on the episode lengths stored here and are derived at load time.
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .embodiment import load_embodiment
+from .embodiment import find_embodiment, load_embodiment
 from .source import LeRobotV3Source
 
 VERSION = 1
@@ -38,11 +39,11 @@ def _stats(array):
 
 
 def manifest_path(data_root, embodiment):
-    return Path(data_root).expanduser() / embodiment.source / "manifests" / f"{embodiment.name}.json"
+    return embodiment.root(data_root) / "manifests" / f"{embodiment.name}.json"
 
 
 def build_manifest(data_root, embodiment, val_fraction=0.05, seed=0):
-    source = LeRobotV3Source(Path(data_root).expanduser() / embodiment.source)
+    source = LeRobotV3Source(embodiment.root(data_root))
     missing = {c.column for c in embodiment.cameras} - set(source.video_keys)
     if missing:
         raise ValueError(f"{embodiment.name}: no such videos {sorted(missing)} in {source.root}")
@@ -76,16 +77,25 @@ def build_manifest(data_root, embodiment, val_fraction=0.05, seed=0):
     return manifest
 
 
-def load_manifest(data_root, embodiment, source=None):
+def load_manifest(data_root, embodiment, source=None, build=False, val_fraction=0.05, seed=0):
     """Read a manifest. Given the open `source`, also refuse one built from a different
-    embodiment file or dataset than the ones in hand."""
+    embodiment file or dataset than the ones in hand. `build` writes a missing or stale
+    one instead of refusing (a dataset that grows, such as agent rollouts, goes stale with
+    every episode added; its held-out episodes are redrawn when it is rebuilt)."""
     path = manifest_path(data_root, embodiment)
     if not path.exists():
+        if build:
+            print(f"[mixture] building {path}", flush=True)
+            return build_manifest(data_root, embodiment, val_fraction, seed)
         raise FileNotFoundError(f"{path} is missing: run `python -m thesis.datasets.mixture.manifest`")
     manifest = json.loads(path.read_text())
     if source is not None:
         expected = fingerprint(source, embodiment, manifest["val_fraction"], manifest["seed"])
         if manifest["fingerprint"] != expected:
+            if build:
+                print(f"[mixture] {path} is stale, rebuilding it", flush=True)
+                return build_manifest(data_root, embodiment, manifest["val_fraction"],
+                                      manifest["seed"])
             raise ValueError(f"{path} is stale: rebuild it with `python -m thesis.datasets.mixture.manifest`")
     return manifest
 
@@ -99,7 +109,7 @@ def main():
     args = p.parse_args()
     cfg = OmegaConf.load(args.config)
     for name in cfg.members:
-        emb = load_embodiment(Path(cfg.embodiments_dir) / f"{name}.yaml")
+        emb = load_embodiment(find_embodiment(cfg.embodiments_dir, name))
         m = build_manifest(cfg.data_root, emb, args.val_fraction, int(cfg.get("seed", 0)))
         print(f"{m['embodiment']:32s} {m['fps']:4.0f} fps  {m['episodes']:5d} episodes  "
               f"{m['hours']:6.2f} h  action {m['action_dim']}  state {m['state_dim']}  "

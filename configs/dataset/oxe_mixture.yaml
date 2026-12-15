@@ -16,7 +16,8 @@ members:
 temperature: 0.5         # member weight ~ hours ** temperature within a view group
 weights: {}              # per-member multipliers on top
 fps: 5                   # world-model rate; an embodiment's `wm_fps` overrides it
-frames_per_clip: 16
+anchors: window          # a clip's window (the spec's rows) fits its episode, RoboJEPA's draw
+boundary: pad            # rows past the episode end are zeros, `step_valid` False
 min_frames: 4            # RoboJEPA's min_length_to_drop
 pad_size: ${algorithm.pad_size}
 view_groups: {1: 0.5, 2: 0.5}   # clip share per camera count, RoboJEPA's 50/50 split

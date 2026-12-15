@@ -1,0 +1,82 @@
+# The 40 Open-X RLDS conversions (configs/mixture/rlds_datasets.yaml, converted into
+# ~/data/oxe/rlds) as goal-conditioned data for the mixture backend
+# (datasets/mixture/clips.py): every frame is an anchor, rows sit on one 5 Hz step clock
+# whatever a dataset's own rate, and the algorithm's `samples:` (hindsight goals,
+# waypoints) are drawn in steps inside the anchor's episode. The camera stack
+# (`observation.images`) holds every camera a dataset has, scene and wrist, up to
+# `algorithm.views` slots in a random order; the masks say which slots each stream sees.
+backend: mixture
+data_root: ~/data/oxe/rlds
+embodiments_dir: [configs/mixture/embodiments_rlds]
+members:
+  - aloha_mobile
+  - asu_table_top
+  - austin_buds_dataset
+  - austin_sailor_dataset
+  - austin_sirius_dataset
+  - bc_z
+  - berkeley_autolab_ur5
+  - berkeley_cable_routing
+  - berkeley_fanuc_manipulation
+  - berkeley_mvp
+  - berkeley_rpt
+  - bridge
+  - cmu_play_fusion
+  - cmu_stretch
+  - columbia_cairlab_pusht_real
+  - conq_hose_manipulation
+  - dlr_edan_shared_control
+  - dlr_sara_grid_clamp
+  - dlr_sara_pour
+  - droid
+  - fmb
+  - furniture_bench_dataset
+  - iamlab_cmu_pickup_insert
+  - jaco_play
+  - kaist_nonprehensile
+  - language_table
+  - mimic_play
+  - robo_set
+  - stanford_hydra_dataset
+  - stanford_kuka_multimodal_dataset
+  - stanford_robocook
+  - taco_play
+  - tokyo_u_lsmo
+  - toto
+  - utaustin_mutex
+  - utokyo_pr2_opening_fridge
+  - utokyo_pr2_tabletop_manipulation
+  - utokyo_xarm_bimanual
+  - utokyo_xarm_pick_and_place
+  - viola
+temperature: 0.5          # member weight ~ hours ** temperature
+weights: {}
+fps: 5                    # the step clock; every member is at least 5 fps
+clock: time
+anchors: every
+boundary: clamp
+state: recorded           # the embodiment files' `state:` groups (none has `proprio:`)
+actions: commanded        # if an algorithm reads `action`: native commands per step
+normalize_per_embodiment: true
+pad_size: ${algorithm.pad_size}
+min_frames: 4
+camera_draw: all
+max_views: ${algorithm.views}
+view_masks:                       # camera dropout (datasets/mixture/clips.py `view_masks`)
+  # the state: each camera dropped with probability `drop`, at least `min` kept; add
+  # `always: [primary]` to never drop the main scene camera
+  view_valid: {drop: 0.15, min: 1}
+  # the goal: a uniform number of its cameras, from one to all of them, so a goal image
+  # from a single camera is as common in training as a full set
+  goal_view_valid: {count: uniform, min: 1, max: null}
+episode_reuse: 8                  # samples a loader worker draws from one episode in a row
+image_size: [240, 320]
+random_resized_crop: {scale: [0.8, 1.0], ratio: [1.25, 1.42]}   # one box per camera per sample
+manifests: build
+val_windows_per_member: 32
+epoch_size: 100000
+seed: 0
+
+conditioning: ${algorithm.conditioning}
+predict: ${algorithm.predict}
+samples: ${oc.select:algorithm.samples,null}

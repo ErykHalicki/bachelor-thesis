@@ -1,0 +1,28 @@
+# @package _global_
+# A goal-conditioned value on Open-X: TRL (algorithm=gc_trl) over the 40 RLDS conversions
+# through the mixture backend (dataset=oxe_goal), validated on held-out loss.
+#
+#   python main.py run=value_oxe
+#   python main.py run=value_oxe dataset.members=[bridge,droid,taco_play]
+defaults:
+  - override /dataset: oxe_goal
+  - override /algorithm: gc_trl
+  - override /algorithm/gc_env@algorithm: oxe
+  - override /eval: holdout
+experiment:
+  batch_size: 128
+  effective_batch: null
+  max_steps: 50000
+  eval_every: 2000
+  save_every: 2000
+  log_every: 100
+  num_workers: 10
+  lr_warmup_steps: 500
+  optimizer:
+    name: adamw
+    lr: 3.0e-4
+    weight_decay: 1.0e-4
+eval:
+  num_workers: 4
+wandb:
+  project: thesis-value

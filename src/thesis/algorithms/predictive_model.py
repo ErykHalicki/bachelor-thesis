@@ -619,11 +619,13 @@ class PredictiveModel(BaseAlgorithm):
     def _frame_encoded(self, field, enc, views, block, batch):
         """(B, R, V, k, dim) latents of every row of a (B, R, V, ...) camera field, from one
         encoder pass over its real frames only (valid step AND valid camera slot), zeros
-        elsewhere. Memoized per (field, encoder) while a loss context is being built, so
-        every stream reading the field reuses the pass."""
+        elsewhere. Memoized per (field, encoder, masks) while a loss context is being built,
+        so every stream reading the field under the same masks reuses the pass (a goal
+        masked apart from the state gets its own)."""
         memo = getattr(self, "_frame_memo", None)
-        if memo is not None and (field, enc) in memo:
-            return memo[(field, enc)]
+        key = (field, enc, block.get("steps"), block.get("views"))
+        if memo is not None and key in memo:
+            return memo[key]
         x = batch[field]
         B, R = x.shape[:2]
         keep = torch.ones(B, R, views, dtype=torch.bool, device=x.device)
@@ -640,7 +642,7 @@ class PredictiveModel(BaseAlgorithm):
         out = z.new_zeros(B, R, views, *z.shape[1:])
         out[keep] = z
         if memo is not None:
-            memo[(field, enc)] = out
+            memo[key] = out
         return out
 
     @staticmethod
@@ -656,8 +658,21 @@ class PredictiveModel(BaseAlgorithm):
 
         `valid.steps` names a (B, rows) bool field laid out like the stream's own field
         (same rows, so the stream's selector slices it), `valid.views` a (B, views) bool
-        field. A token is valid when its step and its camera slot both are.
+        field. A token is valid when its step and its camera slot both are. A composite
+        stream's mask is its parts' masks side by side per step (a part without a `valid:`
+        block is all valid), or None when no part has one.
         """
+        if "parts" in spec:
+            masks = {p: self._token_valid(p, ps, batch) for p, ps in spec["parts"].items()}
+            if all(m is None for m in masks.values()):
+                return None
+            steps = len(parse_index(spec["index"]))
+            ref = next(m for m in masks.values() if m is not None)
+            cols = [(m if m is not None else torch.ones(ref.shape[0], steps * spec_tokens_per_step(ps),
+                                                         dtype=torch.bool, device=ref.device))
+                    .view(ref.shape[0], steps, -1)
+                    for m, ps in zip(masks.values(), spec["parts"].values())]
+            return torch.cat(cols, 2).reshape(ref.shape[0], -1)
         block = spec.get("valid")
         if not block or "index" not in spec:
             return None
@@ -837,7 +852,13 @@ class PredictiveModel(BaseAlgorithm):
             pred, target, *scale = self._forward_train(tokens, sources, cond, targets,
                                                        seeds=seeds, **extra)
         ctx = {"latent": latent, "pred": pred, "target": target, "model": self,
-               "sample": {n: batch[f"sample.{n}"] for n in self.samples if f"sample.{n}" in batch}}
+               "sample": {n: batch[f"sample.{n}"] for n in self.samples if f"sample.{n}" in batch},
+               # what a net evaluated off the main pass reads (rl_losses.evaluate): the
+               # identity fields, and the token validity of EVERY conditioning stream, the
+               # `via: null` ones (a waypoint, a next state) included
+               "meta": meta,
+               "cond_valid": {n: v for n, spec in self.conditioning.items()
+                              if (v := self._token_valid(n, spec, batch)) is not None}}
         if scale and scale[0]:
             ctx["scale"] = scale[0]
         # the no-motion baseline of a `direct` stream: its input latent at each position,

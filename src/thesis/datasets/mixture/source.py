@@ -33,7 +33,9 @@ class LeRobotV3Source:
     """One dataset directory. Low-dim columns are loaded once and kept as arrays, which
     forked DataLoader workers share. Video decoders are opened lazily per process."""
 
-    MAX_OPEN_DECODERS = 16
+    # one per (camera, video file) a worker reads; a mixture of many multi-camera datasets
+    # thrashes a small cache, and reopening a file costs more than decoding a frame
+    MAX_OPEN_DECODERS = 128
 
     def __init__(self, root):
         self.root = Path(root).expanduser()

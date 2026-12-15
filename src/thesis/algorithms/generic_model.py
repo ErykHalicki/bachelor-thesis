@@ -100,7 +100,9 @@ def stream_views(spec):
 
 def stream_pos_ids(spec, times):
     """Position ids of a stream's tokens; a composite stream's parts each keep their own
-    grid and views, laid side by side per step as the parts' tokens are."""
+    grid and views, laid side by side per step as the parts' tokens are. A part without
+    camera slots (a proprio token beside a multi-view scene) sits at view -1, so the
+    camera identity terms (`model.camera`) pass it by."""
     if "parts" not in spec:
         return make_pos_ids(times, tuple(spec.get("grid", (1, 1))), stream_views(spec))
     T = len(times)
@@ -108,7 +110,8 @@ def stream_pos_ids(spec, times):
     axes = sorted({a for p in parts for a in p})
     out = {}
     for a in axes:
-        cols = [p[a] if a in p else torch.zeros_like(next(iter(p.values()))) for p in parts]
+        fill = -1.0 if a == "view" else 0.0
+        cols = [p[a] if a in p else torch.full_like(next(iter(p.values())), fill) for p in parts]
         out[a] = torch.cat([c.view(T, -1) for c in cols], 1).flatten()
     return out
 
@@ -1430,18 +1433,29 @@ class GenericModel(PredictiveModel):
             raise ValueError(f"'{stream}' link is '{link}'; use identity or sigmoid")
         return raw
 
-    def evaluate(self, streams, latent, inputs=None, params="live", scale=False):
+    def evaluate(self, streams, latent, inputs=None, params="live", scale=False, meta=None,
+                 valid=None):
         """Run the nets owning the predict `streams` on encoded conditioning `latent`.
 
         `inputs` overrides conditioning streams: {stream: other latent's name, or a tensor}
         (`{state: next_state}` evaluates at the next state). `params`: live | target (the
         EMA copy, see `targets:`) | frozen (live weights, detached). Flow streams are sampled
         by integration. Residual streams come back as states; `scale` adds `<stream>.scale`
-        raw HT scales. -> {stream: output}."""
+        raw HT scales. -> {stream: output}.
+
+        `meta` is the identity fields the trunk reads (`model.embodiment` / `model.camera`)
+        and `valid` {stream: (B, N) bool} the token validity of the latents (an empty
+        camera slot is nobody's key). An override by name carries the named stream's
+        validity with it; one by tensor has none."""
         streams = [streams] if isinstance(streams, str) else list(streams)
         latent = dict(latent)
+        valid = dict(valid or {})
         for k, v in (inputs or {}).items():
             latent[k] = latent[v] if isinstance(v, str) else v
+            if isinstance(v, str) and v in valid:
+                valid[k] = valid[v]
+            else:
+                valid.pop(k, None)
         nets, out, by_net = self.trunks(), {}, {}
         for s in streams:
             by_net.setdefault(self.net_of[s], []).append(s)
@@ -1470,7 +1484,9 @@ class GenericModel(PredictiveModel):
                 ref = next(iter({**tokens, **sources, **cond}.values()))
                 q = net.query_tokens(ref, [s for s in want if s in net.query_names], scale=scale)
                 call = (lambda *a, **k: frozen_call(net, *a, **k)) if params == "frozen" else net
-                res = call({**tokens, **q}, None, sources, cond=cond, return_scale=scale)
+                mask = {i: valid[i] for i in tokens if i in valid} or None
+                res = call({**tokens, **q}, None, sources, cond=cond, return_scale=scale,
+                           meta=meta, valid=mask)
                 if scale:
                     res, sc = res
                     res.update({f"{k}.scale": v for k, v in sc.items() if k in want})
