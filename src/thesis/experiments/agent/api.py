@@ -230,9 +230,10 @@ sending the same target again moves nothing: to correct, command the target plus
 
 Every motion is checked before anything moves: joint limits, joint speed, and a workspace
 box on the end effector at every waypoint. A violation raises and the arm stays put.
-print() output and the value of a final bare expression come back to you, then each
-camera's view as the call ended (labelled with the camera's name and "after the call"); show()
-adds more, such as crops or images your code made. Between calls the arm holds still. The status line after each call may
+print() output and the value of a final bare expression come back to you; when the call moved
+the arm or gripper, so does each camera's view as the call ended (labelled with the camera's
+name and "after the call"). show() adds images in any call, such as a camera's view, crops or
+images your code made. Between calls the arm holds still. The status line after each call may
 also show the turn and context you have used against their limits: those are ceilings, not
 targets. Finishing in fewer turns is better.
 
@@ -263,8 +264,8 @@ EXECUTE_CODE_SCHEMA = {
     "function": {
         "name": "execute_code",
         "description": "Run Python on the robot harness and get back its printed output, any "
-                       "traceback, a status line, the images it show()ed and each camera's view as it "
-                       "ended.\n\n" + NAMESPACE_DOC,
+                       "traceback, a status line, the images it show()ed and, if it moved the arm, each "
+                       "camera's view as it ended.\n\n" + NAMESPACE_DOC,
         "parameters": {
             "type": "object",
             "properties": {"code": {"type": "string", "description": "Python source to run."}},

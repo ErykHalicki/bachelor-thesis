@@ -196,7 +196,7 @@ def test_a_shown_crop_or_scaled_image_says_what_it_came_from():
     assert labels == ["zed_left, crop [10, 20, 110, 70] of 672x376", "mask, scaled from 1600x800", "wrist"]
 
 
-def _calling_harness(finished=None, call_views=True):
+def _calling_harness(finished=None, call_views="moved", moved=True):
     import threading
 
     image = np.zeros((H, W, 3), np.uint8)
@@ -208,7 +208,7 @@ def _calling_harness(finished=None, call_views=True):
         controller=SimpleNamespace(enqueue_events=lambda rows: None, stop=lambda: None,
                                    latest_observation=lambda: ({"zed_left": image, "wrist_cam": image[:, :640]}, 0)),
         sandbox=SimpleNamespace(run=lambda code: SimpleNamespace(output="ok", error="", timed_out=False)),
-        arm=SimpleNamespace(begin_call=lambda: None,
+        arm=SimpleNamespace(begin_call=lambda: None, moved=moved,
                             end_call=lambda: ([{"label": "mask", "image": np.zeros((4, 6), np.uint8)}], finished)),
         _surface_control_error=lambda: None, _live=lambda entry: None, _status_line=lambda: "status",
         _end=lambda success, summary: {})
@@ -225,6 +225,13 @@ def test_every_call_returns_each_cameras_view_after_what_it_showed():
 
 
 def test_a_call_that_ends_the_episode_or_has_views_off_returns_only_what_it_showed():
-    for fake in (_calling_harness(finished=(True, "")), _calling_harness(call_views=False)):
+    for fake in (_calling_harness(finished=(True, "")), _calling_harness(call_views=False),
+                 _calling_harness(moved=False)):
         out = Harness.execute_code(fake, "done(True)")
         assert [i["label"] for i in out["images"]] == ["mask (6x4)"]
+
+
+def test_call_views_true_returns_the_views_even_when_nothing_moved():
+    out = Harness.execute_code(_calling_harness(call_views=True, moved=False), "print('ok')")
+    assert [i["label"] for i in out["images"]][1:] == ["zed_left after the call (672x376)",
+                                                       "wrist_cam after the call (640x376)"]

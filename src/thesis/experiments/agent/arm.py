@@ -190,7 +190,7 @@ class Arm:
             self.controller.call(lambda robot: robot.set_gripper_torque_ratio(ratio))
 
     def begin_call(self):
-        self.shown, self.finished = [], None
+        self.shown, self.finished, self.moved = [], None, False
 
     def end_call(self):
         """(shown images [{label, image}], (success, summary) or None) of the call just run."""
@@ -569,6 +569,7 @@ class Arm:
         return max(1, int(round(seconds * self.fps)))
 
     def _execute(self, ticks):
+        self.moved = True
         self.controller.execute(ticks)
         return self.state()
 

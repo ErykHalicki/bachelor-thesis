@@ -100,7 +100,7 @@ DEFAULTS = {
     "ik_tol_deg": 1.0,
     "show_max_side": 672,
     "record_max_side": None,
-    "call_views": True,
+    "call_views": "moved",
     "jpeg_quality": 90,
     "judge": "auto",
     "camera_notes": {},
@@ -912,9 +912,11 @@ class Harness:
                 output, error, timed_out = result.output, result.error, result.timed_out
             finally:
                 elapsed = time.monotonic() - t0
+                moved = getattr(self.arm, "moved", True)
                 shown, finished = self.arm.end_call()
                 self.last_return = time.monotonic()
-            if finished is None and self.opts.get("call_views", True):
+            views = self.opts.get("call_views", "moved")
+            if finished is None and (views is True or (views == "moved" and moved)):
                 shown = [*shown, *self._views(" after the call")]
             sent, refs = self._encode(shown)
             later = self._surface_control_error()
