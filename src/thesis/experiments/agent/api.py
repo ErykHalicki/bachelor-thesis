@@ -187,7 +187,7 @@ free (ik, ik_line, move_ee, move_to)
 arm.set_gripper(opening, force=None)
                                   0 closed, 1 open (fingertips about 10 cm apart, the gap even in between);
                                   blocks until done and returns arm.state(). force 0..1 is how hard it may
-                                  squeeze (0.5 is the episode's starting grip); None keeps the current one
+                                  squeeze (1, the most, is the episode's starting grip); None keeps the current one
 arm.wait(seconds)                 hold still for that long, e.g. to let something settle
 show(view, crop=None, label=None) attach an image to this call's result so you can see it: a camera name
                                   (its latest frame) or any image array your code made, e.g. a colour map

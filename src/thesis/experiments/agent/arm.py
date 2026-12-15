@@ -93,6 +93,22 @@ def _check_pose(pose):
                          'free=["roll", "yaw"] for the fingers pointing straight down')
 
 
+def _keepout(boxes):
+    """agent.keepout as [(name, lo (3,), hi (3,))]: boxes in the base frame no part of the arm may
+    enter, each {name, x: [min, max], y: [...], z: [...]}."""
+    out = []
+    for i, box in enumerate(boxes or []):
+        name = str(box.get("name") or f"no-go box {i}")
+        try:
+            lo, hi = np.array([[float(v) for v in box[a]] for a in "xyz"]).T
+        except (KeyError, TypeError, ValueError) as err:
+            raise ValueError(f"agent.keepout {name!r} needs x, y and z as [min, max] in metres: {err}") from None
+        if np.any(lo >= hi):
+            raise ValueError(f"agent.keepout {name!r}: each min must be below its max, got {box}")
+        out.append((name, lo, hi))
+    return out
+
+
 def _vector3(value, what):
     try:
         v = np.asarray(value, dtype=float).reshape(-1)
@@ -138,6 +154,7 @@ class Arm:
                 raise ValueError(f"effector {what} must be x, y or z, optionally with a leading -, got {spec!r}")
         box = effector.get("workspace") or {}
         self.workspace = {axis: tuple(float(b) for b in box[axis]) for axis in "xyz" if axis in box}
+        self.keepout = _keepout(opts.get("keepout"))
         self.limits_deg = chain.limits()
         self.camera_names = list(cameras)
         self.fps = controller.fps
@@ -146,7 +163,7 @@ class Arm:
         self.settle_s = float(opts.get("settle_s", 0.2))
         self.gripper_s = float(opts.get("gripper_s", 1.2))
         self.gripper_wait_s = float(opts.get("gripper_wait_s", 1.5))
-        self.gripper_max_ratio = float(opts.get("gripper_max_torque_ratio", 0.14))
+        self.gripper_max_ratio = float(opts.get("gripper_max_torque_ratio", 0.07))
         if not 0 < self.gripper_max_ratio <= 1:
             raise ValueError(f"agent.gripper_max_torque_ratio must be in (0, 1], got {self.gripper_max_ratio}")
         self.default_ratio = None
@@ -461,6 +478,9 @@ class Arm:
         ik_tol_m and ik_tol_deg."""
         q, res_m, res_rad = self.chain.closest(pos, rot, seed, free=free)
         res_deg = float(np.degrees(res_rad))
+        error = self._keepout_error(q, f"the pose at xyz {np.round(pos, 4).tolist()}")
+        if error:
+            raise ValueError(error)
         return q, res_m, res_deg, res_m <= self.ik_tol_m and res_deg <= self.ik_tol_deg
 
     def _out_of_reach(self, pos, q, res_m, res_deg, free=frozenset()):
@@ -545,7 +565,39 @@ class Arm:
         if bad:
             raise ValueError(f"waypoint {i} is outside the joint limits: {', '.join(bad)}")
 
+    def _keepout_hit(self, q):
+        """(zone name, the arm's point inside it) for the first no-go box (agent.keepout) any part
+        of the arm enters at joints `q`, or None. The arm is its skeleton (Chain.frame_points)
+        sampled every 2 cm along each link."""
+        if not self.keepout:
+            return None
+        frames = self.chain.frame_points(q)
+        pts = [frames[0]]
+        for a, b in zip(frames[:-1], frames[1:]):
+            n = max(1, int(np.ceil(np.linalg.norm(b - a) / 0.02)))
+            pts += [a + (b - a) * (k / n) for k in range(1, n + 1)]
+        pts = np.array(pts)
+        for name, lo, hi in self.keepout:
+            inside = np.all((pts >= lo) & (pts <= hi), axis=1)
+            if inside.any():
+                return name, pts[np.flatnonzero(inside)[-1]]
+        return None
+
+    def _keepout_error(self, q, what):
+        hit = self._keepout_hit(q)
+        if hit is not None:
+            name, p = hit
+            part = "the end effector" if np.allclose(p, self.chain.forward(q)[:3, 3], atol=1e-6) else "the arm"
+            box = next((lo, hi) for n, lo, hi in self.keepout if n == name)
+            return (f"{what}: {part} would enter the no-go zone {name!r} (x {box[0][0]:.3f}..{box[1][0]:.3f}, "
+                    f"y {box[0][1]:.3f}..{box[1][1]:.3f}, z {box[0][2]:.3f}..{box[1][2]:.3f} m) at "
+                    f"{np.round(p, 3).tolist()}; nothing moved")
+        return None
+
     def _check_workspace(self, q, what):
+        error = self._keepout_error(q, what)
+        if error:
+            raise ValueError(error)
         xyz = self.chain.forward(q)[:3, 3]
         for axis, value in zip("xyz", xyz):
             if axis in self.workspace:

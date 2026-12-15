@@ -114,6 +114,17 @@ class Chain:
         """(n, 2) lower/upper joint limits from the URDF, degrees."""
         return np.degrees([lim for _, axis, lim, _ in self._chain if axis is not None])
 
+    def frame_points(self, q_deg):
+        """(k, 3) origins of every frame along the chain for joint angles `q_deg`, from the base
+        to the tool link: the arm's skeleton, in the shared frame."""
+        T, q, out = self.base.copy(), iter(np.radians(np.asarray(q_deg, dtype=float))), [self.base[:3, 3].copy()]
+        for origin, axis, _, _ in self._chain:
+            T = T @ origin
+            if axis is not None:
+                T = T @ transform(axis_angle(axis, next(q)), np.zeros(3))
+            out.append(T[:3, 3].copy())
+        return np.array(out)
+
     def forward(self, q_deg):
         """4x4 pose of the tool link for joint angles `q_deg` (n,), in the shared frame."""
         T, q = self.base.copy(), iter(np.radians(np.asarray(q_deg, dtype=float)))

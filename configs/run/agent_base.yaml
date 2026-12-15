@@ -22,9 +22,10 @@ agent:
   settle_s: 0.2                # hold after a move before it returns
   gripper_s: 1.2               # duration of the commanded ramp of a full set_gripper motion
   gripper_wait_s: 1.5           # set_gripper then waits up to this long for the gripper to stop (the real one takes ~2 s to close)
-  gripper_max_torque_ratio: 0.14  # set_gripper(force=1): this share of the gripper motor's peak current; twice the B601's default 0.07, so its default grip is force 0.5
+  gripper_max_torque_ratio: 0.07  # set_gripper(force=1): this share of the gripper motor's peak current; the B601's own default, so its default grip is force 1
   max_wait_s: 30               # arm.wait() is capped at this
   show_max_side: 672           # show() and observation images are downscaled to this longest side (672 = the cameras' native width)
+  keepout: []                  # no-go boxes in the base frame, [{name, x: [min, max], y: [...], z: [...]}]: an IK result or a motion that puts any part of the arm in one is refused; the model is not told where they are
   record_max_side: null        # recorded camera images whose longest side is over this are downscaled to it (null = as captured)
   jpeg_quality: 90             # every image the model gets is this JPEG, sent and stored (views/) byte for byte
   show_per_call: 4             # show() calls allowed per execute_code call

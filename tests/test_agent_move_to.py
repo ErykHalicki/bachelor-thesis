@@ -174,3 +174,48 @@ def test_a_pose_with_an_unknown_key_is_refused_even_with_free(arm):
 def test_pitch_plus_90_points_the_fingers_down(arm):
     arm.move_to({"xyz": [0.25, 0.0, 0.15], "rpy": [0, 90, 0]}, free=["roll", "yaw"])
     np.testing.assert_allclose(arm.fk()["approach"], [0, 0, -1], atol=0.02)
+
+
+def keepout_arm(boxes):
+    chain = Chain.from_config(EFFECTOR)
+    q0 = chain.inverse([0.3, 0.0, 0.15], rpy_matrix(0, np.pi / 2, 0), np.array([0, -60, -60, 30, 0, 0.0]))
+    return Arm(Controller(chain.keys, q0), chain, EFFECTOR, [], {"keepout": boxes})
+
+
+MOUNT = {"name": "camera mount", "x": [0.20, 0.30], "y": [-0.25, -0.15], "z": [-0.05, 0.60]}
+
+
+def test_ik_into_a_no_go_box_raises_naming_it_and_nothing_moves():
+    arm = keepout_arm([MOUNT])
+    with pytest.raises(ValueError, match="no-go zone 'camera mount'"):
+        arm.ik({"xyz": [0.25, -0.2, 0.1], "rpy": DOWN})
+    with pytest.raises(ValueError, match="camera mount"):
+        arm.move_to({"xyz": [0.25, -0.2, 0.1], "rpy": DOWN})
+    assert arm.controller.calls == 0
+    assert arm.ik({"xyz": [0.25, 0.1, 0.1], "rpy": DOWN})["reached"]
+    assert "keepout" not in arm.limits()
+
+
+def test_a_path_through_a_no_go_box_is_refused_before_moving():
+    arm = keepout_arm([{"name": "post", "x": [0.24, 0.30], "y": [-0.12, -0.06], "z": [-0.05, 0.60]}])
+    arm.move_to({"xyz": [0.2, 0.15, 0.15], "rpy": DOWN})
+    calls = arm.controller.calls
+    with pytest.raises(ValueError, match="'post'"):
+        arm.move_to({"xyz": [0.35, -0.25, 0.15], "rpy": DOWN})
+    assert arm.controller.calls == calls
+
+
+def test_the_arm_body_counts_not_only_the_fingertips():
+    arm = keepout_arm([])
+    q = arm.ik({"xyz": [0.3, 0.0, 0.05], "rpy": DOWN})["q"]
+    elbow = arm.chain.frame_points(q)[len(arm.chain.frame_points(q)) // 2]
+    box = {"name": "around the elbow", "x": [elbow[0] - 0.01, elbow[0] + 0.01],
+           "y": [elbow[1] - 0.01, elbow[1] + 0.01], "z": [elbow[2] - 0.01, elbow[2] + 0.01]}
+    arm = keepout_arm([box])
+    with pytest.raises(ValueError, match="the arm would enter"):
+        arm.ik({"xyz": [0.3, 0.0, 0.05], "rpy": DOWN}, seed=q)
+
+
+def test_keepout_boxes_are_checked_when_read():
+    with pytest.raises(ValueError, match="min must be below"):
+        keepout_arm([{"name": "bad", "x": [0.3, 0.2], "y": [0, 1], "z": [0, 1]}])
