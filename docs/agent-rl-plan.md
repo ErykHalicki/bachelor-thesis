@@ -74,6 +74,7 @@ Claude Code sessions are recorded like any other client's. Only the code and res
   arm.ik_line(start, end, n)      # n joint waypoints along a straight Cartesian line
   arm.move_joints(q_or_waypoints, relative=False)
   arm.move_ee(dxyz, drpy, frame="gripper")   # a straight step from where the end effector was commanded, in the gripper's or the base frame
+  arm.move_to(pose, path="line", approach=0, clearance=None)   # to a pose in one motion: lift to clearance, cross, descend, approach along the fingers
   arm.set_gripper(opening)        # 0 closed, 1 open
   arm.wait(seconds)
   show(view, crop=None, label=None)   # put a camera view or any image array the code made into the model's context
@@ -124,7 +125,7 @@ Claude Code sessions are recorded like any other client's. Only the code and res
   - weight each pair by 1/(1 + log_γ V)^λ, so that short segments are learned first.
 
   Robot seconds to the goal are log_γ V / fps. The expectile max over in-trajectory subgoals learns the fastest route the data shows rather than the average one. That matters because recorded robot time still reflects how efficiently the collecting agent moved. TRL's divide-and-conquer backup also suits long episodes at control rate. We use V(s, g), not TRL's Q(s, a, g), because the action is a block of code.
-- **It's a GenericModel config** (`gc_trl`, with `samples: hindsight`). The repo has no TRL yet: it needs the loss in `algorithms/rl_losses.py` and (i, k, j) triple sampling in `datasets/samples.py`.
+- **It's a GenericModel config:** `configs/algorithm/gc_trl.yaml`, the `trl` loss in `algorithms/rl_losses.py` with hindsight goals and `between` waypoints from `datasets/samples.py`. An env file says what a state and a goal are (`gc_env/b601`, `gc_env/oxe`). `run=value_oxe` trains it on the Open-X conversions through the mixture backend, which serves any LeRobot v3 datasets on one step clock with sampled rows, so B601 data can join as more members.
 - **Check it before RL depends on it:**
   - in sim, it should correlate with the true time to go;
   - it should rank successful episodes above failed ones;
@@ -234,6 +235,7 @@ Each line gives what the work does and how this project differs.
   - Code as Policies, CaP-X/CaP-RL, Make Code as Policy Great Again;
   - Guava and RoboHarness-RL: GRPO with the simulator's success signal;
   - PEAR (Tang et al., arXiv 2611.18562): critic-free GRPO with the simulator's success signal on a 27B reasoning model that writes the next end-effector pose as text, trained only in simulation (LIBERO, RoboDojo) and transferred zero-shot to a real dual-arm robot (18/30). We need neither a success signal nor identical resets, so RL can run on the real arm. PEAR's algorithm details come from a summary of its blog and still need checking against the paper;
+  - Experience-time Scaling and the Dawn of Post-weight Robotics (2026, blog post for now, paper expected; https://experience-time-scaling.github.io/): GPT-6 Astra keeps its weights frozen while an outer agent edits a Python skill library and markdown notes between practice rounds. RoboDojo rises from 22.5% to 99.26%, with staged practice and a binary per-stage check that may read privileged simulator state. Every result appears to be in simulation: the simulator gives the success verdict, and a learned value function is named for real hardware but not tried. We learn that value function from unlabelled real data and use it on the real arm. The blog's numbers still need checking against the paper;
   - VoLo and PAT: a VLM orchestrating VLAs.
 - **Critic-based RL on language agents:** MiRA (goal-conditioned critics for web agents), AgentPRM, DigiRL / Digi-Q, ArCHer. These critics are trained on returns from task rewards. DigiRL, Digi-Q and ArCHer are cited from memory and still need checking.
 - **Value or reward learning for real-robot VLAs:** DistAL, Learning from Hindsight, RL Token, ALOE.

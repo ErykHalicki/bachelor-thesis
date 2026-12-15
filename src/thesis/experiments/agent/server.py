@@ -77,6 +77,8 @@ from thesis.envs.robots import make_robot, provides, sensor_features
 from thesis.utils import wire
 from thesis.utils.kinematics import REPO_ROOT
 
+LENS_DIR = REPO_ROOT / "configs" / "calibration"
+
 from .api import CALL_LIMITS, EXECUTE_CODE_SCHEMA, NAMESPACE_DOC, SYSTEM_PROMPT
 from .arm import Arm, downscale
 from .controller import EVENTS_FEATURE, OUTCOME_FEATURES, Controller
@@ -91,16 +93,20 @@ DEFAULTS = {
     "min_move_s": 0.3,
     "settle_s": 0.2,
     "gripper_s": 1.2,
+    "gripper_wait_s": 1.5,
+    "gripper_max_torque_ratio": 0.14,
     "max_wait_s": 30.0,
     "ik_tol_m": 0.005,
     "ik_tol_deg": 1.0,
     "show_max_side": 672,
+    "record_max_side": None,
     "call_views": True,
     "jpeg_quality": 90,
     "judge": "auto",
     "camera_notes": {},
     "camera_poses": {},
     "record_thinking": None,
+    "segment": None,
     **CALL_LIMITS,
 }
 
@@ -183,6 +189,21 @@ def local_datasets(home):
         sorted(str(p.parent.parent.relative_to(home)) for p in home.glob("*/meta/info.json"))
 
 
+
+def record_downscale(obs_features, max_side):
+    """{image feature: (w, h)} for the camera images whose longest side is over `max_side`,
+    scaled to it (aspect kept, rounded to even pixels); {} when max_side is None."""
+    if max_side is None:
+        return {}
+    out = {}
+    for key, feature in obs_features.items():
+        if key.startswith("observation.images."):
+            h, w = (int(n) for n in feature["shape"][:2])
+            if max(h, w) > int(max_side):
+                scale = int(max_side) / max(h, w)
+                out[key] = (2 * round(w * scale / 2), 2 * round(h * scale / 2))
+    return out
+
 class Harness:
     """The robot, its control thread, the sandbox and the recorder, and the episode they
     share. Its public methods are what the `agent` session serves (api.py)."""
@@ -246,14 +267,17 @@ class Harness:
                    if k is not None and k not in action_names]
         if missing:
             raise ValueError(f"effector keys {missing} are not actions of robot {robot.name} ({action_names})")
-        self.features = {**obs_features, **action_features, "language_events": EVENTS_FEATURE,
+        record_sizes = record_downscale(obs_features, opts.get("record_max_side"))
+        recorded = {k: {**v, "shape": (record_sizes[k][1], record_sizes[k][0], *v["shape"][2:])} if k in record_sizes else v
+                    for k, v in obs_features.items()}
+        self.features = {**recorded, **action_features, "language_events": EVENTS_FEATURE,
                          **(OUTCOME_FEATURES if self.judge else {})}
 
         self.recorder = self.record_root = self.repo_id = None
         self.dataset_episodes = []
         self.controller = Controller(robot, self.fps, obs_features, action_names, None,
                                      outcome=bool(self.judge), record_idle=self.record_thinking,
-                                     pausable=self.pausable)
+                                     pausable=self.pausable, record_sizes=record_sizes)
         shapes = {k.removeprefix("observation.images."): v["shape"] for k, v in obs_features.items()
                   if k.startswith("observation.images.")}
         stereo = self._stereo(robot_raw, shapes)
@@ -261,7 +285,8 @@ class Harness:
         self.lenses = {name: (np.asarray(K, dtype=float), stereo[name][1].D if name in stereo else np.zeros(5))
                        for name, K in intrinsics.items()}
         self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts, stereo=stereo,
-                       intrinsics=intrinsics, distortion={name: D for name, (_, D) in self.lenses.items()})
+                       intrinsics=intrinsics, distortion={name: D for name, (_, D) in self.lenses.items()},
+                       segmenter=self._segmenter(opts.get("segment"), shapes))
         self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np\nimport cv2\nimport scipy",
                                timeout_s=float(opts.get("exec_timeout_s", 120.0)))
         self.lock = threading.RLock()
@@ -269,6 +294,7 @@ class Harness:
         self.pending = None
         self.compliant = False
         self.captures = {}
+        self.lens = None
         self.episode_index = 0
         self.directive = self.player = None
         self.started_at = None
@@ -286,6 +312,24 @@ class Harness:
         out = {name: cal["K"] for name, cal in (get() if get else {}).items() if name in self.cameras}
         return {**out, **{name: s.K for name, (_, s) in stereo.items()}}
 
+    def _segmenter(self, spec, shapes):
+        """agent.segment ({server: host:port or null, threshold, model, warmup}) as a segmenter for
+        arm.segment/arm.locate, warmed up on the first camera's size unless `warmup: false`; None
+        when off. A warmup that fails (a server without the model) is reported and the harness
+        runs on: the calls then raise to the model's code."""
+        from thesis.utils.segment import make_segmenter
+
+        if not spec:
+            return None
+        segmenter = make_segmenter(spec)
+        if spec.get("warmup", True):
+            h, w = (int(n) for n in shapes[self.cameras[0]][:2])
+            try:
+                print(f"segmenter ready: {segmenter.warmup((w, h))}", flush=True)
+            except Exception as err:  # noqa: BLE001 - segmentation is optional; the arm is not
+                print(f"segmenter warmup failed, arm.segment/locate will raise: {err!r}", flush=True)
+        return segmenter
+
     def _stereo(self, robot_raw, shapes):
         """The robot config's `stereo:` block ({left camera: {right, calibration or pinhole,
         matcher options}}) as {left: (right, Stereo)}, for arm.depth(). `calibration` is a ZED
@@ -300,6 +344,7 @@ class Harness:
             return p if p.is_absolute() else REPO_ROOT / p
 
         out = {}
+        self.stereo_specs = {}
         for left, spec in (robot_raw.get("stereo") or {}).items():
             spec = dict(spec)
             right = spec.pop("right")
@@ -308,10 +353,20 @@ class Harness:
             if left not in self.cameras or right not in shapes:
                 continue
             height, width = (int(n) for n in shapes[left][:2])
+            own = LENS_DIR / f"{left}_stereo.conf"
             if pinhole:
                 stereo = Stereo.from_pinhole(width, height, **pinhole, **spec)
             else:
-                stereo = Stereo.from_zed_conf(resolve(calibration), width, height, **spec)
+                self.stereo_specs[left] = spec
+                stereo = None
+                if own.exists():
+                    try:
+                        stereo = Stereo.from_zed_conf(own, width, height, **spec)
+                        print(f"{left}: lens calibration from {own}", flush=True)
+                    except (KeyError, ValueError) as err:
+                        print(f"{left}: {own} has no {width}x{height} calibration ({err!r}); using {calibration}", flush=True)
+                if stereo is None:
+                    stereo = Stereo.from_zed_conf(resolve(calibration), width, height, **spec)
             if warmup:
                 stereo.warmup()
             out[left] = (right, stereo)
@@ -451,8 +506,9 @@ class Harness:
         except Exception as err:  # noqa: BLE001 - a status line must always come back
             return f"status unavailable: {err}"
         gripper = "n/a" if s["gripper"] is None else f"{s['gripper']:.2f}"
+        holding = ", holding something" if s.get("holding") else ""
         ee = s["end_effector"]
-        line = (f"gripper {gripper} (0 closed, 1 open) | end effector xyz {ee['xyz']} m rpy {ee['rpy']} deg, "
+        line = (f"gripper {gripper} (0 closed, 1 open{holding}) | end effector xyz {ee['xyz']} m rpy {ee['rpy']} deg, "
                 f"approach {ee['approach']}")
         return line
 
@@ -649,6 +705,94 @@ class Harness:
             print(f"camera pose of {camera} saved to {path}", flush=True)
             return {"path": str(path), "calibrated_cameras": self.arm.calibrated_cameras()}
 
+    def lens_calibration(self, op, camera=None, square_mm=None):
+        """Calibrate a depth camera pair's lenses with a ChArUco board shown on a screen
+        (thesis.utils.charuco; the GUI's lens card). "start" (camera, square_mm: the board's
+        square) looks at this harness's own frames several times a second until it has enough
+        pairs, or until "stop", "fit" or an episode starts; "status"; "fit" solves, starting
+        from the current calibration; "save" writes the fit to this machine's
+        configs/calibration/<camera>_stereo.conf (ignored by git), which depth uses at once and
+        on every later start; "stop" drops it all. Only between episodes. Returns the status."""
+        from thesis.utils.charuco import Capture, conf_text, fit
+
+        if self.active and op != "status":
+            raise RuntimeError("lenses cannot be calibrated during an episode")
+        if op == "start":
+            if camera not in self.stereo_specs:
+                raise ValueError(f"no lens calibration for {camera!r}; can: {sorted(self.stereo_specs)}")
+            if not square_mm or float(square_mm) <= 0:
+                raise ValueError("give the board's square size in mm")
+            self._stop_lens()
+            right, stereo = self.arm.stereo[camera]
+            lens = {"camera": camera, "right": right, "square_m": float(square_mm) / 1000.0, "size": stereo.size,
+                    "capture": Capture(stereo.size), "result": None, "saved": None, "stop": threading.Event()}
+            lens["thread"] = threading.Thread(target=self._lens_loop, args=(lens,), name="lens", daemon=True)
+            self.lens = lens
+            lens["thread"].start()
+        elif op in ("fit", "save"):
+            lens = self.lens
+            if lens is None:
+                raise RuntimeError("start a lens calibration first")
+            if op == "fit":
+                self._stop_lens(keep=True)
+                stereo = self.arm.stereo[lens["camera"]][1]
+                lens["result"] = fit(lens["capture"].pairs, lens["square_m"], lens["size"], start=stereo.calibration)
+            else:
+                if lens["result"] is None:
+                    raise RuntimeError("fit first")
+                path = self._save_lens(lens, conf_text)
+                lens["saved"] = str(path)
+        elif op == "stop":
+            self._stop_lens()
+        elif op != "status":
+            raise ValueError(f"unknown lens calibration step {op!r}")
+        return self._lens_status()
+
+    def _lens_loop(self, lens):
+        capture = lens["capture"]
+        while not lens["stop"].is_set() and not capture.done and not self.active:
+            obs, _ = self.controller.latest_observation()
+            capture.step(obs[lens["camera"]], obs[lens["right"]])
+            lens["stop"].wait(0.1)
+
+    def _stop_lens(self, keep=False):
+        lens = self.lens
+        if lens is not None:
+            lens["stop"].set()
+            lens["thread"].join(timeout=5)
+            if not keep:
+                self.lens = None
+
+    def _save_lens(self, lens, conf_text):
+        from thesis.utils.stereo import Stereo
+
+        camera, result = lens["camera"], lens["result"]
+        path = LENS_DIR / f"{camera}_stereo.conf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        note = (f"lens calibration of {camera}, written by the agent harness (Harness.lens_calibration) "
+                f"{time.strftime('%Y-%m-%d %H:%M')}\n{result['pairs']} ChArUco pairs, stereo rms {result['rms']} px, "
+                f"rectified row error {result['row_error']['fit']} px (median, p90); this machine's own file, ignored by git")
+        path.write_text(conf_text(result["calib"], lens["size"], note))
+        right, old = self.arm.stereo[camera]
+        stereo = Stereo.from_zed_conf(path, *lens["size"], **self.stereo_specs[camera])
+        stereo.matcher = old.matcher
+        with self.lock:
+            self.arm.stereo[camera] = (right, stereo)
+            self.arm.intrinsics[camera] = np.asarray(stereo.K, dtype=float)
+            self.arm.distortion[camera] = np.asarray(stereo.D, dtype=float)
+            self.lenses[camera] = (self.arm.intrinsics[camera], self.arm.distortion[camera])
+        print(f"lens calibration of {camera} saved to {path}", flush=True)
+        return path
+
+    def _lens_status(self):
+        lens = self.lens
+        if lens is None:
+            return {"camera": None, "running": False}
+        result = lens["result"]
+        summary = None if result is None else {k: v for k, v in result.items() if k != "calib"}
+        return {"camera": lens["camera"], "running": lens["thread"].is_alive(), "square_mm": round(lens["square_m"] * 1000, 3),
+                **lens["capture"].status(), "fit": summary, "saved": lens["saved"]}
+
     def pose_by_hand(self, on):
         """On: the arm goes limp (gravity still carried) so it can be moved by hand, the gripper
         too; off: it holds where it was let go. Only between episodes, on a robot that provides
@@ -701,6 +845,7 @@ class Harness:
                              "show and what to do with them)")
         directive = directive.strip()
         goals = list(goals or [])
+        self._stop_lens()
         notes = dict(self.opts.get("camera_notes") or {}) if camera_notes is None else dict(camera_notes)
         if seed is not None and "privileged.reseed" not in self.provides:
             raise ValueError(f"{self.robot.name} cannot redraw its scene from a seed (it does not provide "
@@ -919,7 +1064,7 @@ class Harness:
                 "repo_id": self.repo_id, "episode_active": self.active, "pending": self.pending is not None,
                 "robot_verdict": self.pending["robot_verdict"] if self.pending else None,
                 "pending_frames": self.pending["frames"] if self.pending else None, "compliant": self.compliant,
-                "calibratable": sorted(self.lenses)}
+                "calibratable": sorted(self.lenses), "lens_calibratable": sorted(self.stereo_specs)}
 
 
 class AgentSession:
@@ -929,7 +1074,7 @@ class AgentSession:
 
     METHODS = ("start_episode", "execute_code", "log_message", "live", "end_episode", "finish_episode",
                "discard_episode", "stop", "interrupt", "status", "describe", "datasets", "open_dataset", "dataset_info",
-               "capture", "pose_by_hand", "home", "calibration_sample", "save_camera_pose")
+               "capture", "pose_by_hand", "home", "calibration_sample", "save_camera_pose", "lens_calibration")
 
     def __init__(self, harness, body):
         self.harness = harness

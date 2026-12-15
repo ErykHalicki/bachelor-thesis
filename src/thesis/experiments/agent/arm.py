@@ -6,8 +6,8 @@ runs in a subprocess, and a call there runs the method here, in the harness's se
 thread, with whatever arguments the code passed. Anything raised comes back to the code
 as a HandlerError at the call site, so every check below is also the model's error message.
 
-Motion is joint-space: move_ee solves its straight-line step into joint waypoints (as ik_line
-does) and moves through them like move_joints. A move is planned in full before anything is sent: every
+Motion is joint-space: move_ee and move_to solve their straight-line legs into joint waypoints
+(as ik_line does) and move through them like move_joints. A move is planned in full before anything is sent: every
 waypoint is checked against the URDF joint limits, every interpolated tick's end
 effector (by FK) against the workspace box, and the speed scale against (0, 1]. Only then is the
 tick-by-tick target list handed to the control thread, which plays it and blocks the call
@@ -26,7 +26,12 @@ the transcript can store them; `camera()` alone returns an array, for the code t
 
 import numpy as np
 
-from thesis.utils.kinematics import matrix_rpy, rpy_matrix
+from thesis.utils.kinematics import FREE_DIMS, matrix_rpy, rpy_matrix
+
+# state()["holding"]: the gripper rests more than this much more open (0..1, ~3 mm of the
+# fingers' 10 cm) than commanded, and its motor is turning slower than this
+HOLD_MARGIN = 0.03
+HOLD_STILL_DEG_S = 20.0
 
 
 def plain(value):
@@ -52,6 +57,29 @@ def _ease(steps):
     return 0.5 - 0.5 * np.cos(np.pi * t / steps)
 
 
+ROTATION_DIMS = frozenset(("roll", "pitch", "yaw"))
+
+
+def _free(free):
+    """`free` as a frozenset of FREE_DIMS: None, one name or a list of them, where "xyz" and
+    "rpy" stand for all three."""
+    if free is None:
+        return frozenset()
+    names = [free] if isinstance(free, str) else free
+    if not isinstance(names, list | tuple | set | frozenset):
+        raise ValueError(f'free must be a name or a list of them ({", ".join(FREE_DIMS)}, "xyz", "rpy"), got {free!r}')
+    out = set()
+    for name in names:
+        group = {"xyz": ("x", "y", "z"), "rpy": tuple(ROTATION_DIMS)}.get(name, (name,))
+        for g in group:
+            if g not in FREE_DIMS:
+                raise ValueError(f'unknown free dimension {name!r}; they are {", ".join(FREE_DIMS)}, "xyz" and "rpy"')
+            out.add(g)
+    if len(out) == 6:
+        raise ValueError("free cannot be every dimension")
+    return frozenset(out)
+
+
 def _vector3(value, what):
     try:
         v = np.asarray(value, dtype=float).reshape(-1)
@@ -67,10 +95,16 @@ class Arm:
 
     `effector` is the embodiment's `effectors.<name>` entry (urdf, joints, gripper,
     workspace); `opts` the `agent:` config; `cameras` the camera names the model may use.
+    annotate() draws the effector from it: `approach_axis` (the tool frame's axis the fingers
+    point along, default x), `gripper.width_m` (the fingertip gap fully open; without it no
+    fingertips are drawn) and `gripper.close_axis` (the way the fingers close, default y).
     """
 
-    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, intrinsics=None, distortion=None):
+    def __init__(self, controller, chain, effector, cameras, opts, stereo=None, intrinsics=None, distortion=None,
+                 segmenter=None):
         self.controller = controller
+        # utils.segment.Segmenter or RemoteSegmenter, for arm.segment / arm.locate
+        self.segmenter = segmenter
         # {left camera: (right camera, utils.stereo.Stereo)}, for arm.depth / arm.points
         self.stereo = dict(stereo or {})
         # {camera: 3x3 K} and {camera: OpenCV's five distortion coefficients} (zero if not given)
@@ -83,6 +117,12 @@ class Arm:
         self.gripper_key = gripper.get("key")
         self.gripper_closed = float(gripper.get("closed", 0.0))
         self.gripper_open = float(gripper.get("open", 1.0))
+        self.gripper_width = float(gripper["width_m"]) if gripper.get("width_m") else None
+        self.close_axis = str(gripper.get("close_axis", "y"))
+        self.approach_axis = str(effector.get("approach_axis", "x"))
+        for what, spec in (("approach_axis", self.approach_axis), ("gripper.close_axis", self.close_axis)):
+            if spec.lstrip("-") not in ("x", "y", "z"):
+                raise ValueError(f"effector {what} must be x, y or z, optionally with a leading -, got {spec!r}")
         box = effector.get("workspace") or {}
         self.workspace = {axis: tuple(float(b) for b in box[axis]) for axis in "xyz" if axis in box}
         self.limits_deg = chain.limits()
@@ -92,6 +132,11 @@ class Arm:
         self.min_move_s = float(opts.get("min_move_s", 0.3))
         self.settle_s = float(opts.get("settle_s", 0.2))
         self.gripper_s = float(opts.get("gripper_s", 1.2))
+        self.gripper_wait_s = float(opts.get("gripper_wait_s", 1.5))
+        self.gripper_max_ratio = float(opts.get("gripper_max_torque_ratio", 0.14))
+        if not 0 < self.gripper_max_ratio <= 1:
+            raise ValueError(f"agent.gripper_max_torque_ratio must be in (0, 1], got {self.gripper_max_ratio}")
+        self.default_ratio = None
         self.max_wait_s = float(opts.get("max_wait_s", 30.0))
         self.show_max_side = int(opts.get("show_max_side", 672))
         self.show_per_call = int(opts.get("show_per_call", 4))
@@ -118,12 +163,16 @@ class Arm:
     def handlers(self):
         """The sandbox's handler table."""
         methods = ("joint_names", "cameras", "state", "limits", "velocity", "torque", "camera", "depth_cameras", "depth", "points",
-                   "camera_matrix", "calibrated_cameras", "camera_pose", "project", "pixel_to_plane", "fk", "ik",
-                   "ik_line", "move_joints", "move_ee", "set_gripper", "wait")
+                   "camera_matrix", "calibrated_cameras", "camera_pose", "project", "pixel_to_plane", "annotate", "segment", "locate", "fk", "ik",
+                   "ik_line", "move_joints", "move_ee", "move_to", "set_gripper", "wait")
         return {**{f"arm.{m}": getattr(self, m) for m in methods}, "show": self.show, "done": self.done}
 
     def begin_episode(self):
+        """Every episode starts at the robot's own grip force, whatever the last one set."""
         self.begin_call()
+        if self.default_ratio is not None:
+            ratio = self.default_ratio
+            self.controller.call(lambda robot: robot.set_gripper_torque_ratio(ratio))
 
     def begin_call(self):
         self.shown, self.finished = [], None
@@ -163,16 +212,25 @@ class Arm:
         return list(self.camera_names)
 
     def state(self):
-        """{"joints": {name: deg}, "gripper": 0..1 (0 closed, 1 open), "end_effector": pose},
-        the joints as measured."""
+        """{"joints": {name: deg}, "gripper": 0..1 (0 closed, 1 open), "holding": bool,
+        "end_effector": pose}, the joints as measured. holding: the gripper is stopped more
+        than HOLD_MARGIN more open than it was commanded to be, so something is between
+        the fingers."""
         obs = self._observation()[0]
         q = self._joints(obs)
         gripper = self._opening(obs[self.gripper_key]) if self.gripper_key in obs else None
         return plain({
             "joints": {n: round(float(v), 2) for n, v in zip(self.names, q)},
             "gripper": None if gripper is None else round(gripper, 3) + 0.0,
+            "holding": None if gripper is None else self._holding(obs, gripper),
             "end_effector": self._pose(q),
         })
+
+    def _holding(self, obs, gripper):
+        commanded = self.controller.commanded().get(self.gripper_key)
+        speed = obs.get(f"{self.gripper_key.removesuffix('.pos')}.vel")
+        return (commanded is not None and gripper - self._opening(commanded) > HOLD_MARGIN
+                and (speed is None or abs(float(speed)) < HOLD_STILL_DEG_S))
 
     def limits(self):
         """{"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m} (the box the
@@ -293,6 +351,59 @@ class Arm:
         if name not in self.camera_names:
             raise ValueError(f"no camera {name!r}; cameras: {self.camera_names}")
 
+    # finding things by name
+
+    def _segment(self, text, camera):
+        """(camera, its observation, instances) of what `text` names in that camera's latest frame."""
+        if self.segmenter is None:
+            raise ValueError("no segmenter on this harness (agent.segment is off)")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"text must name what to find, e.g. \"red cup\", got {text!r}")
+        if camera is None:
+            camera = next((n for n in self.depth_cameras() if n in self.poses), self.camera_names[0])
+        self._check_camera(camera)
+        obs = self._observation()[0]
+        return camera, obs, self.segmenter(np.asarray(obs[camera], np.uint8), text.strip())
+
+    def segment(self, text, name=None):
+        """Instances of what `text` names in camera `name`'s latest frame, best first:
+        [{"score", "box": [x0, y0, x1, y1] px, "mask": HxW bool array}]. Default camera: the
+        first calibrated depth camera."""
+        return [{"score": round(i["score"], 3), "box": [round(v, 1) for v in i["box"]],
+                 "mask": np.asarray(i["mask"], bool)} for i in self._segment(text, name)[2]]
+
+    def locate(self, text, name=None):
+        """segment() as numbers: per instance, best first, {"score", "box", "center_px": the
+        mask's centroid [u, v], "pixels": its area, "xyz": base-frame median of its points,
+        "top_z": its 95th-percentile height, "size": [dx, dy, dz] m, the 5th-95th percentile
+        extents}. xyz, top_z and size come from the mask eroded by 2 px (depth bleeds at
+        edges) and are None for a camera without calibrated depth or too few depth points."""
+        import cv2
+
+        camera, obs, found = self._segment(text, name)
+        points = None
+        if camera in self.stereo and camera in self.poses and found:
+            right, stereo = self.stereo[camera]
+            T = self.poses[camera]
+            points = stereo.compute(obs[camera], obs[right])[1] @ T[:3, :3].T + T[:3, 3]
+        out = []
+        for inst in found:
+            mask = np.asarray(inst["mask"], bool)
+            vs, us = np.nonzero(mask)
+            entry = {"score": round(inst["score"], 3), "box": [round(v, 1) for v in inst["box"]],
+                     "center_px": [round(float(us.mean()), 1), round(float(vs.mean()), 1)] if len(us) else None,
+                     "pixels": int(len(us)), "xyz": None, "top_z": None, "size": None}
+            if points is not None and len(us):
+                inner = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+                p = points[inner if inner.sum() >= 20 else mask]
+                p = p[np.isfinite(p).all(axis=1)]
+                if len(p) >= 10:
+                    lo, hi = np.percentile(p, [5, 95], axis=0)
+                    entry.update(xyz=np.round(np.median(p, axis=0), 4), top_z=round(float(hi[2]), 4),
+                                 size=np.round(hi - lo, 4))
+            out.append(plain(entry))
+        return out
+
     # kinematics
 
     def _vector(self, q, base=None, relative=False):
@@ -324,9 +435,11 @@ class Arm:
             raise ValueError("a pose needs 'rpy' (degrees) as well as 'xyz'")
         return rpy_matrix(*np.radians(_vector3(pose["rpy"], "pose 'rpy'")))
 
-    def _parse_pose(self, pose):
+    def _parse_pose(self, pose, free=frozenset()):
         if not isinstance(pose, dict) or "xyz" not in pose:
             raise ValueError(f'a pose is {{"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}} (m, deg), got {pose!r}')
+        if "rpy" not in pose and free:
+            return _vector3(pose["xyz"], "pose 'xyz'"), self.chain.forward(self._commanded_joints())[:3, :3]
         return _vector3(pose["xyz"], "pose 'xyz'"), self._rotation(pose)
 
     def fk(self, q=None):
@@ -339,54 +452,59 @@ class Arm:
         lo, hi = self.limits_deg.T
         return [n for n, v, a, b in zip(self.names, q, lo, hi) if v - a < 1.0 or b - v < 1.0]
 
-    def _solve(self, pos, rot, seed):
+    def _solve(self, pos, rot, seed, free=frozenset()):
         """(joints, residual m, residual deg, reached): the closest the arm gets to the pose
-        from `seed`, reached when within ik_tol_m and ik_tol_deg."""
-        q, res_m, res_rad = self.chain.closest(pos, rot, seed)
+        from `seed`, leaving the `free` dimensions unconstrained, reached when within
+        ik_tol_m and ik_tol_deg."""
+        q, res_m, res_rad = self.chain.closest(pos, rot, seed, free=free)
         res_deg = float(np.degrees(res_rad))
         return q, res_m, res_deg, res_m <= self.ik_tol_m and res_deg <= self.ik_tol_deg
 
-    def _out_of_reach(self, pos, q, res_m, res_deg):
+    def _out_of_reach(self, pos, q, res_m, res_deg, free=frozenset()):
         lo, hi = self.limits_deg.T
         limits = [f"{n} at its limit ({a if v - a < 1.0 else b:.1f})" for n, v, a, b in zip(self.names, q, lo, hi)
                   if v - a < 1.0 or b - v < 1.0]
-        return (f"out of reach: the closest the arm gets to xyz {np.round(pos, 4).tolist()} at that orientation is "
+        return (f"out of reach: the closest the arm gets to xyz {np.round(pos, 4).tolist()} at that orientation"
+                f"{' (' + ', '.join(sorted(free)) + ' free)' if free else ''} is "
                 f"{res_m * 100:.1f} cm and {res_deg:.1f} deg off" + (f", with {', '.join(limits)}" if limits else ""))
 
-    def ik(self, pose, seed=None):
+    def ik(self, pose, seed=None, free=None):
         """The closest the arm gets to `pose`: {"q": [deg], "reached": bool, "residual_m",
         "residual_deg", "at_limit": [joint names within 1 deg of a limit]}. reached is True
         within ik_tol_m and ik_tol_deg; otherwise q is the closest pose found and at_limit says
         what stops it. Does not move the arm. `seed` (a joint vector) is where the search
-        starts; default the current joints."""
-        pos, rot = self._parse_pose(pose)
+        starts; default the current joints. `free` leaves pose dimensions unconstrained (as
+        move_to's); the pose then needs "rpy" only for the angles that are not free."""
+        free = _free(free)
+        pos, rot = self._parse_pose(pose, free)
         seed = self._joints() if seed is None else self._vector(seed)
-        q, res_m, res_deg, reached = self._solve(pos, rot, seed)
+        q, res_m, res_deg, reached = self._solve(pos, rot, seed, free)
         return plain({"q": np.round(q, 3), "reached": reached, "residual_m": round(res_m, 5),
                       "residual_deg": round(res_deg, 2), "at_limit": self._at_limit(q)})
 
-    def ik_line(self, start, end, n=20):
+    def ik_line(self, start, end, n=20, free=None):
         """n joint vectors (lists, deg) along the straight line from pose `start` to pose
         `end`, endpoints included: positions interpolated linearly, orientation by slerp,
         each solved seeded from the one before (the first from the current joints). Raises
         if any point is out of reach, saying how far and which joints are at their limits.
-        Does not move the arm."""
+        Does not move the arm. `free` leaves pose dimensions unconstrained (as move_to's)."""
         if isinstance(n, bool) or int(n) != n or n < 2:
             raise ValueError(f"n must be an integer >= 2, got {n!r}")
-        p0, r0 = self._parse_pose(start)
-        p1, r1 = self._parse_pose(end)
-        return plain(self._line(p0, r0, p1, r1, int(n), self._joints()))
+        free = _free(free)
+        p0, r0 = self._parse_pose(start, free)
+        p1, r1 = self._parse_pose(end, free)
+        return plain(self._line(p0, r0, p1, r1, int(n), self._joints(), free))
 
-    def _line(self, p0, r0, p1, r1, n, seed):
+    def _line(self, p0, r0, p1, r1, n, seed, free=frozenset()):
         from scipy.spatial.transform import Rotation, Slerp
 
         slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([r0, r1])))
         out = []
         for i, s in enumerate(np.linspace(0.0, 1.0, n)):
             pos = p0 + s * (p1 - p0)
-            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed)
+            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed, free)
             if not reached:
-                raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg)}")
+                raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg, free)}")
             out.append(np.round(seed, 3))
         return out
 
@@ -472,14 +590,17 @@ class Arm:
         ticks += [ticks[-1]] * int(round(self.settle_s * self.fps))
         return self._execute(ticks)
 
-    def move_ee(self, dxyz=(0.0, 0.0, 0.0), drpy=(0.0, 0.0, 0.0), frame="gripper", speed=None):
+    def move_ee(self, dxyz=(0.0, 0.0, 0.0), drpy=(0.0, 0.0, 0.0), frame="gripper", speed=None, free=None):
         """Step the end effector from where it was commanded to be, in a straight line by `dxyz` (m) while
         turning it by `drpy` (deg; roll, pitch, yaw about the frame's x, y, z), blocking until the
         commanded motion is done; returns arm.state(). Frame "gripper" is the gripper's own (x along the fingers
         toward their tips, y the way they close, z = x cross y) and turns with it; frame "base"
-        is the base frame, the turn about the end effector point. One waypoint per cm or 5 deg."""
+        is the base frame, the turn about the end effector point. One waypoint per cm or 5 deg.
+        `free` leaves pose dimensions unconstrained along the way (as move_to's), e.g.
+        move_ee([0, 0, 0.1], frame="base", free="rpy") lifts 10 cm however the gripper must turn."""
         if frame not in ("gripper", "base"):
             raise ValueError(f'frame must be "gripper" or "base", got {frame!r}')
+        free = _free(free)
         d = _vector3(dxyz, "dxyz")
         turn = rpy_matrix(*np.radians(_vector3(drpy, "drpy")))
         start = self._commanded_joints()
@@ -488,22 +609,137 @@ class Arm:
         p1, r1 = (p0 + r0 @ d, r0 @ turn) if frame == "gripper" else (p0 + d, turn @ r0)
         angle = np.degrees(np.arccos(np.clip((np.trace(turn) - 1) / 2, -1.0, 1.0)))
         n = 1 + max(1, int(np.ceil(np.linalg.norm(d) / 0.01)), int(np.ceil(angle / 5.0)))
-        return self.move_joints(self._line(p0, r0, p1, r1, n, start)[1:], speed=speed)
+        return self.move_joints(self._line(p0, r0, p1, r1, n, start, free)[1:], speed=speed)
 
-    def set_gripper(self, opening):
-        """Open or close the gripper: 0 closed, 1 open, anything between. Blocks until done;
-        returns arm.state()."""
+    def move_to(self, pose, path="line", approach=0.0, clearance=None, speed=None, free=None):
+        """Move the end effector to `pose` in one motion, blocking until the commanded motion is
+        done; returns arm.state(). Leaving "rpy" out of the pose keeps the commanded orientation.
+        The motion is a chain of legs from where the arm was commanded to be:
+            lift      with `clearance` (base-frame z, m) above the start: straight up to it
+            transit   to the approach start, turning to the pose's orientation; with
+                      `clearance` it ends above the approach start at the clearance height (or
+                      at the approach start, if that is higher)
+            descent   with `clearance` above the approach start: straight down to it
+            approach  with `approach` > 0 (m): the last `approach` metres, straight along the
+                      fingers (the pose's gripper x axis), as a grasp arrives
+        path="line" makes every leg a straight line; path="joint" moves the transit in joint
+        space (often reachable where a straight line is not; the path between is not
+        straight), the other legs staying straight. The whole path is solved and checked
+        (joint limits, workspace box) before anything moves, and timed as one move.
+        `free` names pose dimensions left unconstrained: any of "x", "y", "z", "roll", "pitch",
+        "yaw" (or "xyz", "rpy" for all three), e.g. free="rpy" to reach a position however the
+        gripper must turn, or free="yaw" to keep only roll and pitch. The goal is solved first
+        from the current joints, the closest the arm gets with those dimensions free, and the
+        legs head for that pose, still free along the way."""
+        if path not in ("line", "joint"):
+            raise ValueError(f'path must be "line" or "joint", got {path!r}')
+        if isinstance(approach, bool) or not isinstance(approach, int | float | np.number) \
+                or not np.isfinite(approach) or approach < 0:
+            raise ValueError(f"approach must be a distance >= 0 in metres, got {approach!r}")
+        if clearance is not None and (isinstance(clearance, bool) or not isinstance(clearance, int | float | np.number)
+                                      or not np.isfinite(clearance)):
+            raise ValueError(f"clearance must be a base-frame height in metres or None, got {clearance!r}")
+        start = self._commanded_joints()
+        T = self.chain.forward(start)
+        p0, r0 = T[:3, 3], T[:3, :3]
+        if not isinstance(pose, dict) or "xyz" not in pose:
+            raise ValueError(f'a pose is {{"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}} (m, deg; rpy optional), got {pose!r}')
+        goal = _vector3(pose["xyz"], "pose 'xyz'")
+        rot = r0 if pose.get("rpy") is None else self._rotation(pose)
+        free = _free(free)
+        if free:
+            q, res_m, res_deg, reached = self._solve(goal, rot, start, free)
+            if not reached:
+                raise ValueError(f"the goal is {self._out_of_reach(goal, q, res_m, res_deg, free)}")
+            T = self.chain.forward(q)
+            goal, rot = T[:3, 3], T[:3, :3]
+        pre = goal - float(approach) * rot[:, 0]
+        legs = []
+        if clearance is not None:
+            z = float(clearance)
+            if p0[2] < z:
+                legs.append(("lift", np.array([p0[0], p0[1], z]), r0))
+            legs.append(("transit", np.array([pre[0], pre[1], max(z, pre[2])]), rot))
+            if pre[2] < z:
+                legs.append(("descent", pre, rot))
+        else:
+            legs.append(("transit", pre, rot))
+        if approach > 0:
+            legs.append(("approach", goal, rot))
+        waypoints, q, p, r = [], start, p0, r0
+        for name, p1, r1 in legs:
+            angle = np.degrees(np.arccos(np.clip((np.trace(r.T @ r1) - 1) / 2, -1.0, 1.0)))
+            if np.linalg.norm(p1 - p) < 1e-6 and angle < 1e-3:
+                continue
+            if name == "transit" and path == "joint":
+                q, res_m, res_deg, reached = self._solve(p1, r1, q, free)
+                if not reached:
+                    raise ValueError(f"the transit's end is {self._out_of_reach(p1, q, res_m, res_deg, free)}")
+                waypoints.append(np.round(q, 3))
+            else:
+                n = 1 + max(1, int(np.ceil(np.linalg.norm(p1 - p) / 0.01)), int(np.ceil(angle / 5.0)))
+                try:
+                    line = self._line(p, r, p1, r1, n, q, free)[1:]
+                except ValueError as err:
+                    raise ValueError(f"the {name} leg: {err}") from None
+                waypoints += line
+                q = line[-1]
+            p, r = p1, r1
+            if free:
+                T = self.chain.forward(q)
+                p, r = T[:3, 3], T[:3, :3]
+        return self.move_joints(waypoints or [start], speed=speed)
+
+    def set_gripper(self, opening, force=None):
+        """Open or close the gripper: 0 closed, 1 open, anything between. `force` (0..1) is how
+        hard it may squeeze, a linear share of agent.gripper_max_torque_ratio of its motor's
+        peak current; None keeps the current one, and each episode starts at the robot's own.
+        Blocks until the gripper has stopped (it stalls on what it grips, or reaches the
+        opening), at most agent.gripper_wait_s past its move; returns arm.state()."""
         if isinstance(opening, bool) or not isinstance(opening, int | float | np.number) or not 0 <= float(opening) <= 1:
             raise ValueError(f"opening must be a number in [0, 1] (0 closed, 1 open), got {opening!r}")
+        if force is not None and (isinstance(force, bool) or not isinstance(force, int | float | np.number)
+                                  or not 0 <= float(force) <= 1):
+            raise ValueError(f"force must be a number in [0, 1] or None, got {force!r}")
         if self.gripper_key is None:
             raise ValueError("this arm has no gripper")
+        if force is not None:
+            self._set_force(float(force))
         base = self.controller.commanded()
         start = base[self.gripper_key]
         goal = self.gripper_closed + float(opening) * (self.gripper_open - self.gripper_closed)
         ticks = [{**base, self.gripper_key: float(start + w * (goal - start))}
                  for w in _ease(self._steps(self.gripper_s))]
         ticks += [ticks[-1]] * int(round(self.settle_s * self.fps))
-        return self._execute(ticks)
+        self._execute(ticks)
+        speed_key = f"{self.gripper_key.removesuffix('.pos')}.vel"
+        still = 0
+        for _ in range(self._steps(self.gripper_wait_s)):
+            speed = self._observation()[0].get(speed_key)
+            if speed is None:
+                break
+            still = still + 1 if abs(float(speed)) < HOLD_STILL_DEG_S else 0
+            if still >= 3:
+                break
+            self.controller.execute([ticks[-1]])
+        return self.state()
+
+    def _set_force(self, force):
+        """Set the grip force on the control thread, between ticks (a simulator is not
+        thread-safe, and nothing else reaches the robot from here); the first time, remember
+        the robot's own so begin_episode can put it back."""
+        ratio = force * self.gripper_max_ratio
+
+        def apply(robot):
+            if not hasattr(robot, "set_gripper_torque_ratio"):
+                raise ValueError("this robot's gripper has no force setting; call set_gripper without force")
+            default = robot.gripper_torque_ratio()
+            robot.set_gripper_torque_ratio(ratio)
+            return default
+
+        default = self.controller.call(apply)
+        if self.default_ratio is None:
+            self.default_ratio = float(default)
 
     def wait(self, seconds):
         """Hold still for `seconds` of robot time (at most the harness's cap), e.g. to let
@@ -554,12 +790,233 @@ class Arm:
         self.shown.append({"label": name, "image": sent})
         return f"shown {name}"
 
+    def annotate(self, name, points=None, lines=None, boxes=None, masks=None, segments=None, effector=True,
+                 label=None):
+        """show() camera `name`'s latest frame with things drawn on it, to check by eye. Each of
+        points, lines, boxes and masks is {label: item} or a list of items (labelled p0, l0, b0,
+        m0, ...), each in its own colour: points base-frame [x, y, z] (crosses); lines base-frame
+        [xyz0, xyz1] (arrows from the first to the second); boxes [x0, y0, x1, y1] and masks HxW
+        bool or 0/1 arrays, both on the full frame's pixels (masks as a tint and an outline);
+        segments arm.segment()'s list as it is (mask, box and "#i score"). effector=True adds
+        where the arm is, from its measured joints: the end effector (magenta dot), its approach
+        (yellow arrow) and, for a gripper of known width, the fingertips at their opening (cyan).
+        Points, lines and the effector need a calibrated camera; boxes, masks and segments work on
+        any. Counts as one show(). Returns {label: [u, v], or a pair of them for a line, None out
+        of view} for the points, lines and effector ("ee", "approach", "fingertips")."""
+        self._check_camera(name)
+        obs = self._observation()[0]
+        image = np.array(obs[name], dtype=np.uint8, copy=True)
+        h, w = image.shape[:2]
+        pts = _labelled(points, "p", 1, lambda v, k: _vector3(v, f"point {k!r}"))
+        lns = _labelled(lines, "l", 2, lambda v, k: _line(v, k))
+        bxs = _labelled(boxes, "b", 1, lambda v, k: _box(v, k))
+        mks = _labelled(masks, "m", 2, lambda v, k: _mask(v, k, (h, w)))
+        segs = [_segment_item(s, i, (h, w)) for i, s in enumerate(segments or [])]
+        own = self._effector_items(obs) if effector else {}
+        taken = sorted((set(pts) & set(lns)) | ((set(pts) | set(lns)) & set(own)))
+        if taken:
+            raise ValueError(f"labels {taken} are used twice" + (f" (the effector draws {sorted(own)})" if own else ""))
+        if pts or lns or own:
+            self._camera_T(name)
+        inside = lambda p, m=0.0: -m * w <= p[0] < (1 + m) * w and -m * h <= p[1] < (1 + m) * h
+
+        def project(xyz):
+            uv, front, pinhole = self._pixels(name, xyz)
+            seen = [p if f and inside(p) and inside(q, 0.2) else None for p, f, q in zip(uv, front, pinhole)]
+            return seen, [tuple(int(round(c)) for c in np.clip(p, -1e4, 1e4)) if f else None for p, f in zip(uv, front)]
+
+        legend, out, colours = [], {}, iter(PALETTE * 1000)
+        for k, (mask, box, text) in [*((k, (m, None, k)) for k, m in mks.items()), *segs]:
+            colour, cname = next(colours)
+            _draw_mask(image, mask, colour, text)
+            if box is not None:
+                _draw_box(image, box, colour, None)
+            legend.append(f"{text} {cname}")
+        for k, box in bxs.items():
+            colour, cname = next(colours)
+            _draw_box(image, box, colour, k)
+            legend.append(f"{k} {cname}")
+        items = [*((k, "line", v, next(colours)) for k, v in lns.items()),
+                 *((k, "point", v, next(colours)) for k, v in pts.items()), *((k, *v) for k, v in sorted(own.items(), key=lambda kv: kv[1][0] == "point"))]
+        for k, kind, xyz, (colour, cname) in items:
+            seen, draw = project(xyz)
+            if kind == "point":
+                if seen[0] is not None:
+                    _draw_point(image, draw[0], colour, None if k in own else k, dot=k in own)
+                out[k] = seen[0]
+            else:
+                if draw[0] is not None and draw[1] is not None:
+                    _draw_line(image, draw[0], draw[1], colour, None if k in own else k, arrow=k != "fingertips")
+                out[k] = seen
+            legend.append(f"{k} {cname}")
+        missing = [k for k, v in out.items() if v is None or (isinstance(v, list) and any(p is None for p in v))]
+        title = str(label) if label is not None else f"{name} annotated: " + ", ".join(legend)
+        self.show(image, label=title + (f"; out of view: {', '.join(missing)}" if missing else ""))
+        return plain({k: None if v is None else [None if p is None else np.round(p, 1) for p in v]
+                      if isinstance(v, list) else np.round(v, 1) for k, v in out.items()})
+
+    def _effector_items(self, obs):
+        """annotate()'s effector overlay from the measured joints, as its own primitives: the end
+        effector point, the approach arrow (4 cm along the configured approach axis) and, with a
+        gripper width in the config, the fingertip line at the measured opening."""
+        E = self.chain.forward(self._joints(obs))
+        ee = E[:3, 3]
+        out = {"ee": ("point", ee, EFFECTOR_COLOURS["ee"]),
+               "approach": ("line", np.stack([ee, ee + 0.04 * _axis(E, self.approach_axis)]), EFFECTOR_COLOURS["approach"])}
+        if self.gripper_width and self.gripper_key in obs:
+            half = self.gripper_width / 2 * self._opening(obs[self.gripper_key]) * _axis(E, self.close_axis)
+            out["fingertips"] = ("line", np.stack([ee + half, ee - half]), EFFECTOR_COLOURS["fingertips"])
+        return out
+
+    def _pixels(self, name, points):
+        """(N x 2 pixels with lens distortion, N in-front flags, N x 2 pixels without it) of
+        base-frame points in camera `name`'s full frame. The undistorted ones catch a point far
+        outside the view that the distortion model folds back into the image."""
+        import cv2
+
+        T, K = self._camera_T(name), self.intrinsics[name]
+        cam = (np.asarray(points, dtype=float).reshape(-1, 3) - T[:3, 3]) @ T[:3, :3]
+        front = cam[:, 2] > 1e-6
+        uv, pinhole = np.full((len(cam), 2), np.nan), np.full((len(cam), 2), np.nan)
+        if front.any():
+            uv[front] = cv2.projectPoints(cam[front], np.zeros(3), np.zeros(3), K, self.distortion[name])[0].reshape(-1, 2)
+            pinhole[front] = cam[front, :2] / cam[front, 2:] * K[[0, 1], [0, 1]] + K[[0, 1], [2, 2]]
+        return uv, front, pinhole
+
     def done(self, success, summary=""):
         """End the episode when this call returns, saying whether the goal was reached."""
         if not isinstance(success, bool | np.bool_):
             raise ValueError(f"success must be True or False, got {success!r}")
         self.finished = (bool(success), str(summary))
         return "the episode ends when this call returns"
+
+
+# annotate(): colours cycled over the items drawn, and the effector overlay's own, (RGB, name)
+PALETTE = [((0, 230, 0), "green"), ((255, 140, 0), "orange"), ((40, 120, 255), "blue"), ((255, 255, 255), "white"),
+           ((255, 40, 40), "red"), ((150, 90, 255), "purple")]
+EFFECTOR_COLOURS = {"ee": ((255, 0, 255), "magenta"), "approach": ((255, 255, 0), "yellow"),
+                    "fingertips": ((0, 255, 255), "cyan")}
+
+
+def _axis(T, spec):
+    """Column of the rotation in 4x4 `T` that an axis spec ("x", "-z", ...) names, as a base-frame vector."""
+    return (-1.0 if spec.startswith("-") else 1.0) * T[:3, "xyz".index(spec[-1])]
+
+
+def _depth(value):
+    d = 0
+    while isinstance(value, list | tuple | np.ndarray) and len(value):
+        value, d = value[0], d + 1
+    return d
+
+
+def _labelled(value, prefix, item_depth, parse):
+    """annotate()'s {label: item} or list of items (one item alone too) as {label: parsed}."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        items = [(str(k), v) for k, v in value.items()]
+    elif isinstance(value, list | tuple | np.ndarray):
+        items = list(enumerate([value] if _depth(value) == item_depth else list(value)))
+        items = [(f"{prefix}{i}", v) for i, v in items]
+    else:
+        raise ValueError(f"expected {{label: item}} or a list of items, got {type(value).__name__}")
+    return {k: parse(v, k) for k, v in items}
+
+
+def _line(value, label):
+    try:
+        ends = list(value)
+    except TypeError:
+        ends = []
+    if len(ends) != 2:
+        raise ValueError(f"line {label!r} must be [[x, y, z], [x, y, z]], got {value!r}")
+    return np.stack([_vector3(e, f"line {label!r} end") for e in ends])
+
+
+def _box(value, label):
+    try:
+        box = np.asarray(value, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        box = np.zeros(0)
+    if box.shape != (4,) or not np.isfinite(box).all() or box[2] <= box[0] or box[3] <= box[1]:
+        raise ValueError(f"box {label!r} must be [x0, y0, x1, y1] pixels with x0 < x1, y0 < y1, got {value!r}")
+    return box
+
+
+def _mask(value, label, shape):
+    m = np.asarray(value)
+    if m.shape != shape:
+        raise ValueError(f"mask {label!r} is {'x'.join(map(str, m.shape[::-1]))}; it must be on the camera's "
+                         f"full frame, {shape[1]}x{shape[0]} (W x H)")
+    return m.astype(bool) if m.dtype == bool else m > 0.5
+
+
+def _segment_item(value, i, shape):
+    """One of arm.segment()'s instances -> (label, (mask, box, text))."""
+    if not isinstance(value, dict) or "mask" not in value:
+        raise ValueError(f"segments[{i}] must be one of arm.segment()'s results, {{score, box, mask}}")
+    box = _box(value["box"], f"#{i}") if value.get("box") is not None else None
+    score = value.get("score")
+    return f"#{i}", (_mask(value["mask"], f"#{i}", shape), box, f"#{i}" + (f" {float(score):.2f}" if score is not None else ""))
+
+
+def _put(image, text, org, colour):
+    import cv2
+
+    cv2.putText(image, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(image, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, colour, 1, cv2.LINE_AA)
+
+
+def _draw_point(image, p, colour, text, dot=False):
+    import cv2
+
+    if dot:
+        cv2.circle(image, p, 6, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(image, p, 5, colour, -1, cv2.LINE_AA)
+    else:
+        cv2.drawMarker(image, p, (0, 0, 0), cv2.MARKER_CROSS, 14, 4, cv2.LINE_AA)
+        cv2.drawMarker(image, p, colour, cv2.MARKER_CROSS, 12, 2, cv2.LINE_AA)
+    if text:
+        _put(image, text, (p[0] + 7, p[1] - 7), colour)
+
+
+def _draw_line(image, p0, p1, colour, text, arrow=True):
+    import cv2
+
+    if arrow:
+        cv2.arrowedLine(image, p0, p1, (0, 0, 0), 4, cv2.LINE_AA, tipLength=0.3)
+        cv2.arrowedLine(image, p0, p1, colour, 2, cv2.LINE_AA, tipLength=0.3)
+    else:
+        cv2.line(image, p0, p1, colour, 1, cv2.LINE_AA)
+        for p in (p0, p1):
+            cv2.circle(image, p, 4, (0, 0, 0), -1, cv2.LINE_AA)
+            cv2.circle(image, p, 3, colour, -1, cv2.LINE_AA)
+    if text:
+        _put(image, text, (p1[0] + 7, p1[1] - 7), colour)
+
+
+def _draw_box(image, box, colour, text):
+    import cv2
+
+    x0, y0, x1, y1 = (int(round(c)) for c in box)
+    cv2.rectangle(image, (x0, y0), (x1, y1), (0, 0, 0), 4)
+    cv2.rectangle(image, (x0, y0), (x1, y1), colour, 2)
+    if text:
+        _put(image, text, (x0 + 2, max(12, y0 - 5)), colour)
+
+
+def _draw_mask(image, mask, colour, text):
+    import cv2
+
+    if not mask.any():
+        return
+    image[mask] = (0.55 * image[mask] + 0.45 * np.array(colour)).astype(np.uint8)
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(image, contours, -1, colour, 1, cv2.LINE_AA)
+    if text:
+        vs, us = np.nonzero(mask)
+        _put(image, text, (int(us.min()), max(12, int(vs.min()) - 5)), colour)
 
 
 def to_rgb(value):

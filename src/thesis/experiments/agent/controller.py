@@ -53,6 +53,7 @@ import time
 import traceback
 from collections import deque
 
+import cv2
 import numpy as np
 
 
@@ -73,13 +74,14 @@ OUTCOME_FEATURES = {"next.done": {"dtype": "bool", "shape": (1,), "names": None}
 
 class Controller:
     def __init__(self, robot, fps, obs_features, action_names, recorder=None, outcome=False,
-                 record_idle=True, pausable=False):
+                 record_idle=True, pausable=False, record_sizes=None):
         self.robot = robot
         self.record_idle = bool(record_idle)
         self.frozen = bool(pausable) and not self.record_idle
         self.force_record = False
         self.fps = float(fps)
         self.obs_features = obs_features
+        self.record_sizes = dict(record_sizes or {})
         self.action_names = list(action_names)
         self.recorder = recorder
         self.cond = threading.Condition()
@@ -194,6 +196,8 @@ class Controller:
         from lerobot.utils.feature_utils import build_dataset_frame
 
         frame = build_dataset_frame(self.obs_features, obs, "observation")
+        for key, (w, h) in self.record_sizes.items():
+            frame[key] = cv2.resize(np.asarray(frame[key]), (w, h), interpolation=cv2.INTER_AREA)
         frame["action"] = np.array([target[n] for n in self.action_names], dtype=np.float32)
         frame["task"] = self.task
         frame["language_events"] = list(events)

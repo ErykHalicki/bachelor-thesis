@@ -20,9 +20,12 @@ agent:
   max_joint_speed_deg_s: 45    # default joint speed of a move (speed=1)
   min_move_s: 0.3              # shortest duration of one move leg
   settle_s: 0.2                # hold after a move before it returns
-  gripper_s: 1.2               # duration of a full set_gripper motion (the real gripper needs ~1 s)
+  gripper_s: 1.2               # duration of the commanded ramp of a full set_gripper motion
+  gripper_wait_s: 1.5           # set_gripper then waits up to this long for the gripper to stop (the real one takes ~2 s to close)
+  gripper_max_torque_ratio: 0.14  # set_gripper(force=1): this share of the gripper motor's peak current; twice the B601's default 0.07, so its default grip is force 0.5
   max_wait_s: 30               # arm.wait() is capped at this
   show_max_side: 672           # show() and observation images are downscaled to this longest side (672 = the cameras' native width)
+  record_max_side: null        # recorded camera images whose longest side is over this are downscaled to it (null = as captured)
   jpeg_quality: 90             # every image the model gets is this JPEG, sent and stored (views/) byte for byte
   show_per_call: 4             # show() calls allowed per execute_code call
   call_views: true             # every call's result also carries each camera's view as it ended (not after done())
@@ -31,4 +34,5 @@ agent:
   ik_tol_deg: 1.0              # ...and this turn; otherwise arm.ik says reached: false and moves refuse it
   camera_notes: {}             # {camera: words}: roughly where each camera sits and points, no numbers; shown with each episode's first observation
   camera_poses: {}             # {camera: {pose: 4x4 camera-to-base, metres, calibrated: when and how well}}, from configs/calibration/cameras.yaml, which the harness writes when a camera is calibrated (calibrate_camera.py, the GUI); the model gets them through arm.camera_pose, points(frame="base"), project and pixel_to_plane
+  segment: null                # SAM3 for arm.segment/arm.locate: {server: host:port of a scripts/serve.py, or null to run here; threshold; model; warmup}; null = off
   judge: auto                  # who gives each episode its verdict (next.success): robot (privileged.task_success, passed on by the client) or client; none records no outcome columns; auto = robot if it can check, else client

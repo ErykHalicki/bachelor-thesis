@@ -70,14 +70,23 @@ CONTROL_KEYS = (
     "max_relative_target",
     "joint_limits",
     "send_rate_hz",
+    "friction_torque",
+    "friction_travel_deg",
+    "bias_torque",
 )
+
+# keys added after datasets were already recorded: one that lacks them recorded under these
+# values (the feature did not exist), so they are compared as if stored
+ADDED_DEFAULTS = {"friction_torque": {}, "friction_travel_deg": 1.0, "bias_torque": {}}
 
 
 def control_differences(stored: dict, current: dict) -> list[str]:
     """Which control-relevant settings a resumed dataset disagrees with."""
     was = (stored or {}).get("robot", {})
     now = (current or {}).get("robot", {})
-    return [key for key in CONTROL_KEYS if key in was and was[key] != now.get(key)]
+    if was:
+        was = {**ADDED_DEFAULTS, **was}
+    return [key for key in CONTROL_KEYS if key in was and was[key] != now.get(key, ADDED_DEFAULTS.get(key))]
 
 
 def format_duration(seconds: float) -> str:

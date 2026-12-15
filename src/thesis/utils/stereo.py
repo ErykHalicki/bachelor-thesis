@@ -254,6 +254,7 @@ class Stereo:
         if matcher not in MATCHERS:
             raise ValueError(f"unknown stereo matcher {matcher!r}; known: {sorted(MATCHERS)}")
         self.size = tuple(size)
+        self.calibration = tuple(np.asarray(v, dtype=float) for v in (K1, D1, K2, D2, R, T))
         w, h = self.size
         R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(K1, D1, K2, D2, self.size, R, T,
                                                     flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)

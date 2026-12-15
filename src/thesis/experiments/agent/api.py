@@ -112,7 +112,8 @@ Python runs in a namespace that persists across calls within an episode. It hold
 arm.joint_names()                 joint names, in the order joint vectors use
 arm.cameras()                     camera names
 arm.state()                       {"joints": {name: deg} as measured, "gripper": 0..1 (0 closed, 1 open),
-                                  "end_effector": pose}
+                                  "holding": whether the gripper stopped short of closing as far as it was
+                                  told, i.e. something is between the fingers, "end_effector": pose}
 arm.limits()                      {"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m}, the box
                                   the end effector's position must stay in (not every orientation reaches all
                                   of it), "speed_deg_s": the joint speed of a move at speed=1}
@@ -137,24 +138,55 @@ arm.project(name, xyz)            pixel [u, v] of a base-frame point (or a list 
 arm.pixel_to_plane(name, u, v, z)
                                   base-frame [x, y, z] where the ray through pixel (u, v) of that camera's
                                   full frame meets the horizontal plane at base-frame height z
+arm.annotate(name, points=None, lines=None, boxes=None, masks=None, segments=None, effector=True, label=None)
+                                  show() that camera's latest frame with things drawn on it, each in its own
+                                  colour; each argument is {label: item} or a list of items. points: base-frame
+                                  [x, y, z]; lines: base-frame [xyz0, xyz1], drawn as arrows; boxes: [x0, y0,
+                                  x1, y1] pixels; masks: HxW bool arrays on the full frame; segments:
+                                  arm.segment()'s result as it is. effector=True draws the arm where it is
+                                  measured: end effector (magenta), approach (yellow arrow), fingertips at their
+                                  opening (cyan). Points, lines and the effector need a calibrated camera.
+                                  Returns {label: [u, v], or two for a line, None out of view} for points,
+                                  lines and the effector ("ee", "approach", "fingertips")
+arm.locate(text, name=None)       find what text names ("red cup") in that camera's latest frame (default: the
+                                  first calibrated depth camera): per instance, best first, {"score", "box":
+                                  [x0, y0, x1, y1], "center_px", "pixels", "xyz": base-frame centre, "top_z":
+                                  its top, "size": [dx, dy, dz] m}; xyz, top_z and size are None without depth
+arm.segment(text, name=None)      the same instances with their masks: [{"score", "box", "mask": HxW bool}]
 arm.fk(q=None)                    end effector pose for joint vector q (default: current joints)
-arm.ik(pose, seed=None)           the closest the arm gets to pose: {"q": [deg], "reached": bool, "residual_m",
+arm.ik(pose, seed=None, free=None)
+                                  the closest the arm gets to pose: {"q": [deg], "reached": bool, "residual_m",
                                   "residual_deg", "at_limit": [joints within 1 deg of a limit]}; reached is
                                   whether q is within the harness's tolerance, which moves need too; the
                                   residuals say how close it is. Does not move the arm
-arm.ik_line(start, end, n=20)     n joint vectors along the straight line between two poses; raises if a
+arm.ik_line(start, end, n=20, free=None)
+                                  n joint vectors along the straight line between two poses; raises if a
                                   point is out of reach
 arm.move_joints(q, relative=False, speed=None)
                                   move through one joint vector or a list of them (waypoints);
                                   blocks until the commanded motion is done. `speed` scales the default (<= 1)
-arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None)
+arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None, free=None)
                                   step the end effector from where it was commanded to be: straight by dxyz
                                   (m), turning by drpy (deg, about the frame's x, y, z); blocks until the
                                   commanded motion is done. The gripper frame moves with it: x along the
                                   fingers toward their tips, y the way they close, z = x cross y.
                                   frame="base" steps in the base frame instead
-arm.set_gripper(opening)          0 closed, 1 open (fingertips about 10 cm apart, the gap even in between);
-                                  blocks until done
+arm.move_to(pose, path="line", approach=0, clearance=None, speed=None, free=None)
+                                  move the end effector to a pose in one motion (leave out "rpy" to keep the
+                                  orientation); blocks until done. approach (m): arrive the last stretch
+                                  straight along the fingers. clearance (base z, m): first rise to that
+                                  height, cross at it, then come straight down. path="line" keeps every
+                                  leg straight; "joint" crosses in joint space, which reaches more poses
+free (ik, ik_line, move_ee, move_to)
+                                  pose dimensions left unconstrained: any of "x", "y", "z", "roll", "pitch",
+                                  "yaw", a list of them, or "xyz"/"rpy" for all three. E.g. free="rpy" to
+                                  reach a position however the gripper must turn (move_ee([0, 0, 0.1],
+                                  frame="base", free="rpy") lifts 10 cm where keeping the orientation is out
+                                  of reach); free="yaw" keeps only roll and pitch
+arm.set_gripper(opening, force=None)
+                                  0 closed, 1 open (fingertips about 10 cm apart, the gap even in between);
+                                  blocks until done and returns arm.state(). force 0..1 is how hard it may
+                                  squeeze (0.5 is the episode's starting grip); None keeps the current one
 arm.wait(seconds)                 hold still for that long, e.g. to let something settle
 show(view, crop=None, label=None) attach an image to this call's result so you can see it: a camera name
                                   (its latest frame) or any image array your code made, e.g. a colour map
@@ -163,7 +195,9 @@ show(view, crop=None, label=None) attach an image to this call's result so you c
                                   their min to their max, NaN black. crop = [x0, y0, x1, y1] in pixels zooms
                                   in; label names it. Every image you get is labelled with its size (WxH);
                                   a crop's label also gives its box in the full frame, and an image scaled
-                                  down to be sent gives the size it was scaled from
+                                  down to be sent gives the size it was scaled from. Pixel coordinates
+                                  everywhere in this API are the full frame's: scale a downscaled view's
+                                  by that ratio, and crop the full frame to see finer detail
 done(success, summary="")         end the episode, saying whether the directive was carried out
 np, cv2, scipy                    numpy, OpenCV and SciPy, already imported
 
@@ -171,9 +205,10 @@ A calibrated camera's pose is measured roughly: arm.points(name, "base"), arm.pr
 arm.pixel_to_plane turn what it sees into base-frame positions and back. Still
 check what you do against the images as you go: move, look, correct. Take a large move when
 you are sure where it should go, and smaller ones as you get close or when you are unsure.
-Prefer acting and looking to long analysis. A spot you can see in an image can be read straight
-off it: arm.points(name, "base") at that pixel gives its position, so segmenting by colour is
-rarely needed. The first message may say roughly, in words, where each camera is and which
+Prefer acting and looking to long analysis. arm.locate is the quick way to find an object by
+name: one call gives where it is and how big, so segmenting by colour is rarely needed. A spot
+you can see in an image can also be read straight off it: arm.points(name, "base") at that
+pixel gives its position. The first message may say roughly, in words, where each camera is and which
 way it points; for a calibrated camera, its measured pose takes precedence over those words.
 
 Joint vectors are lists of degrees in arm.joint_names() order, or {name: deg} dicts.

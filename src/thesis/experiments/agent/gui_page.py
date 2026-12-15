@@ -129,6 +129,7 @@ tr.mine td { background: var(--lavender-tint); }
     </div>
     <div class="row" id="pose-row"><button id="pose" class="quiet">Pose by hand</button>
       <button id="home" class="quiet">Home</button><button id="calibrate" class="quiet hidden">Calibrate camera</button>
+      <button id="lens" class="quiet hidden">Calibrate lens</button>
       <span class="note" id="pose-note"></span></div>
   </div>
 </section>
@@ -143,6 +144,17 @@ tr.mine td { background: var(--lavender-tint); }
       <button id="calib-save" class="primary">Save</button></div>
     <img id="calib-img" class="hidden" alt="calibration frame">
     <div class="note" id="calib-status"></div>
+  </div>
+  <div class="card hidden" id="lens-card">
+    <h2>Lens calibration</h2>
+    <div class="note">For depth. Show board opens a ChArUco board in a new window: put it full screen on this laptop.
+      Start, then hold the screen up to the camera 0.4 to 0.9 m away, still for a moment at each spot, and move and tilt
+      it (up to about 30 degrees) until the count and coverage are met: reach the image's edges and corners. Fit, check
+      the row error is well under the factory one, and Save: depth uses it at once. Then calibrate the camera again.</div>
+    <div class="row"><select id="lens-camera"></select><button id="lens-board" class="quiet">Show board</button>
+      <button id="lens-start">Start</button><button id="lens-fit" class="quiet">Fit</button>
+      <button id="lens-save" class="primary">Save</button><button id="lens-stop" class="quiet">Stop</button></div>
+    <div class="note" id="lens-status"></div>
   </div>
   <div class="card" id="episode-card">
     <h2>Episode</h2>
@@ -308,9 +320,16 @@ function render() {
     $("calib-camera").dataset.sig = calibratable.join(",");
     $("calib-camera").replaceChildren(...calibratable.map(c => { const o = el("option", null, c); o.value = c; return o; }));
   }
+  const lensable = about.lens_calibratable || [];
+  $("lens").classList.toggle("hidden", !lensable.length);
+  if (!lensable.length || ["running", "aborting", "busy"].includes(phase)) $("lens-card").classList.add("hidden");
+  if ($("lens-camera").dataset.sig !== lensable.join(",")) {
+    $("lens-camera").dataset.sig = lensable.join(",");
+    $("lens-camera").replaceChildren(...lensable.map(c => { const o = el("option", null, c); o.value = c; return o; }));
+  }
   renderGoals();
   const idle = phase === "idle";
-  for (const id of ["connect", "open", "capture", "render", "upload", "pose", "home", "calibrate", "calib-take", "calib-undo", "calib-solve", "calib-save"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
+  for (const id of ["connect", "open", "capture", "render", "upload", "pose", "home", "calibrate", "calib-take", "calib-undo", "calib-solve", "calib-save", "lens", "lens-start", "lens-fit", "lens-save", "lens-stop"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
   $("start").disabled = !idle;
   $("start").textContent = S.history.length ? "Next episode" : "Start episode";
   $("b-idle").classList.toggle("hidden", !(idle || phase === "disconnected" || phase === "busy"));
@@ -584,6 +603,38 @@ $("calib-img").onclick = e => {
   const im = e.target;
   calib("click", {u: e.offsetX * im.naturalWidth / im.clientWidth, v: e.offsetY * im.naturalHeight / im.clientHeight});
 };
+function lensText(st) {
+  if (!st || !st.camera) return "not started";
+  let text = `${st.camera}: ${st.pairs}/${st.target} pairs, coverage ${Math.round(100 * st.coverage)}%` +
+    (st.running ? ` - ${st.message}` : (st.done ? " - enough: fit it" : " - stopped")) +
+    (st.missing && st.missing.length && !st.fit ? `; still needed near: ${st.missing.join(", ")}` : "") +
+    ` (square ${st.square_mm} mm)`;
+  if (st.fit) {
+    const f = st.fit, rows = f.row_error;
+    text += ` | fit: ${f.pairs} pairs (${f.dropped} dropped), stereo rms ${f.rms} px, baseline ${f.baseline_mm} mm, ` +
+      `rectified row error median/p90 ${rows.fit[0]}/${rows.fit[1]} px` + (rows.start ? ` (current calibration ${rows.start[0]}/${rows.start[1]} px)` : "");
+  }
+  if (st.saved) text += ` | saved to ${st.saved}`;
+  return text;
+}
+let lensTimer = null;
+async function lens(op) {
+  const out = await post("lens", {op, camera: $("lens-camera").value, screen_width: screen.width});
+  if (!out) return;
+  $("lens-status").textContent = lensText(out);
+  clearInterval(lensTimer); lensTimer = null;
+  if (out.running) lensTimer = setInterval(async () => {
+    const st = await post("lens", {op: "status"});
+    if (st) $("lens-status").textContent = lensText(st);
+    if (!st || !st.running) { clearInterval(lensTimer); lensTimer = null; }
+  }, 1000);
+}
+$("lens").onclick = () => { if ($("lens-card").classList.toggle("hidden")) return; lens("status"); };
+$("lens-board").onclick = () => window.open("/board", "charuco", "popup");
+$("lens-start").onclick = () => lens("start");
+$("lens-fit").onclick = () => { say("fitting…"); lens("fit"); };
+$("lens-save").onclick = () => lens("save");
+$("lens-stop").onclick = () => lens("stop");
 $("start").onclick = async () => {
   let adv; try { adv = advanced(); } catch (e) { return; }
   say("");
@@ -606,3 +657,43 @@ refresh(); setInterval(refresh, 1000); watch();
 def page(watch_only=False):
     return (PAGE.replace("__CSS__", CSS).replace("__WATCH_ONLY__", json.dumps(bool(watch_only)))
             .replace("__SERIES__", json.dumps(SERIES)).replace("__AXIS__", json.dumps(AXIS)))
+
+
+BOARD_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>ChArUco board</title><style>
+html,body{margin:0;height:100%;background:#fff;overflow:hidden;font:14px Menlo,monospace}
+#b{position:absolute;left:50%;top:4px;transform:translateX(-50%);width:@W@px;height:@H@px}
+#s{position:absolute;bottom:2px;left:0;right:0;text-align:center;color:#333}
+.bad{color:#c00!important;font-weight:bold}</style></head><body>
+<img id="b" src="data:image/png;base64,@PNG@"><div id="s">click for full screen</div><script>
+const s = document.getElementById("s");
+document.body.onclick = () => document.documentElement.requestFullscreen();
+async function tick() {
+  const full = !!document.fullscreenElement, zoom = window.outerWidth / window.innerWidth;
+  let text = full ? "" : "click for full screen  |  ";
+  try {
+    const out = await (await fetch("/api/lens", {method: "POST", headers: {"Content-Type": "application/json"},
+                                                    body: JSON.stringify({op: "status"})})).json();
+    const st = out.ok ? out.result : null;
+    text += !st || !st.camera ? "press Start in the GUI's lens card" :
+      `${st.pairs}/${st.target} pairs, coverage ${Math.round(100 * st.coverage)}%: ` +
+      (st.running ? st.message : (st.done ? "enough: fit it in the GUI" : "stopped")) +
+      (st.running && st.missing.length ? `; still needed near: ${st.missing.join(", ")}` : "");
+  } catch (e) { text += "the GUI is not answering"; }
+  const bad = full && Math.abs(zoom - 1) > 0.02;
+  s.textContent = text + (bad ? "  |  BROWSER ZOOM IS NOT 100% (Cmd+0)" : "");
+  s.className = bad ? "bad" : "";
+}
+setInterval(tick, 700); tick();
+</script></body></html>"""
+
+
+def board_page():
+    """The full-screen ChArUco board for the lens card, drawn at charuco.SQUARE_CSS CSS pixels
+    a square, with the capture's progress under it."""
+    import base64
+
+    from thesis.utils import charuco
+
+    w, h = charuco.SQUARES[0] * charuco.SQUARE_CSS, charuco.SQUARES[1] * charuco.SQUARE_CSS
+    return (BOARD_PAGE.replace("@W@", str(w)).replace("@H@", str(h))
+            .replace("@PNG@", base64.b64encode(charuco.board_png(2)).decode()))

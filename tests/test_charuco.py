@@ -1,0 +1,56 @@
+"""thesis.utils.charuco: Capture keeps still, new board views, and fit recovers a known stereo
+pair from rendered boards; the .conf it writes loads in Stereo with the same baseline."""
+
+import cv2
+import numpy as np
+
+from thesis.utils import charuco
+from thesis.utils.stereo import Stereo
+
+SQUARE = 0.024
+SIZE = (1280, 720)
+K = np.array([[780.0, 0, 642.0], [0, 778.0, 352.0], [0, 0, 1]])
+BASELINE = 0.063
+RLR = cv2.Rodrigues(np.array([0.002, -0.004, 0.001]))[0]
+TLR = np.array([-BASELINE, 0.0004, -0.0002])
+
+
+def render(image, R, t):
+    scale = SQUARE * charuco.SQUARES[0] / image.shape[1]
+    H = K @ np.c_[R[:, 0], R[:, 1], t] @ np.diag([scale, scale, 1.0])
+    return cv2.cvtColor(cv2.warpPerspective(image, H, SIZE, flags=cv2.INTER_AREA, borderValue=255), cv2.COLOR_GRAY2RGB)
+
+
+def views(n, seed=0):
+    board = charuco.board().generateImage((charuco.SQUARES[0] * 200, charuco.SQUARES[1] * 200), marginSize=0, borderBits=1)
+    centre = np.array([SQUARE * charuco.SQUARES[0] / 2, SQUARE * charuco.SQUARES[1] / 2, 0])
+    rng = np.random.default_rng(seed)
+    for _ in range(n):
+        R = cv2.Rodrigues(rng.uniform(-0.45, 0.45, 3))[0]
+        t = np.array([*rng.uniform(-0.12, 0.12, 2), rng.uniform(0.45, 0.7)]) - R @ centre
+        yield render(board, R, t), render(board, RLR @ R, RLR @ t + TLR)
+
+
+def test_capture_keeps_a_view_once_it_holds_still_and_never_the_same_view_twice():
+    capture = charuco.Capture(SIZE, target=2, coverage=0.0)
+    left, right = next(views(1))
+    messages = [capture.step(left, right) for _ in range(5)]
+    assert messages[:2] == ["hold still"] * 2 and messages[2] == "kept pair 1"
+    assert messages[3:] == ["move the board somewhere new or tilt it"] * 2
+    blank = np.full_like(left, 255)
+    assert capture.step(blank, blank) == "board not seen by both eyes"
+    assert len(capture.pairs) == 1 and not capture.done and capture.coverage() > 0
+
+
+def test_fit_recovers_a_known_pair_and_the_conf_loads(tmp_path):
+    det = charuco.detector()
+    pairs = [(charuco.detect(det, a), charuco.detect(det, b)) for a, b in views(14)]
+    result = charuco.fit(pairs, SQUARE, SIZE)
+    assert result["pairs"] >= 12
+    assert abs(result["baseline_mm"] - BASELINE * 1000) < 0.3
+    assert result["row_error"]["fit"][0] < 0.2
+    path = tmp_path / "zed_left_stereo.conf"
+    path.write_text(charuco.conf_text(result["calib"], SIZE, "test"))
+    stereo = Stereo.from_zed_conf(path, *SIZE, matcher="sgbm")
+    assert abs(stereo.baseline - BASELINE) < 3e-4
+    assert abs(stereo.K[0, 0] - K[0, 0]) < 3

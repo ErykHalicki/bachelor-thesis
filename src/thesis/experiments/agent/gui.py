@@ -43,7 +43,7 @@ import numpy as np
 from thesis.utils import wire
 from thesis.utils.stream.server import EXTERNAL
 
-from .gui_page import page
+from .gui_page import board_page, page
 from .runner import OPENROUTER_URL, ChatClient, openrouter_key, run_episode
 
 SETTINGS_PATH = Path.home() / ".config" / "thesis" / "agent_gui.json"
@@ -276,7 +276,7 @@ class App:
     """The GUI's state: the harness links, the watcher, the goals, the session history and the
     episode thread. Every page action is a method here, run under `lock`."""
 
-    def __init__(self, settings, watch_only=False, watchers=None):
+    def __init__(self, settings, watch_only=False, watchers=None, panel_mm=None):
         self.settings, self.watch_only = settings, watch_only
         self.lock = threading.RLock()
         self.harness = self.episode_link = self.control = None
@@ -290,6 +290,7 @@ class App:
         self.health = {"harness": [False, "not connected"], "endpoint": [False, "not checked"]}
         self.repo_ids = []
         self.calibration = None
+        self.panel_mm = panel_mm
         if not watch_only:
             threading.Thread(target=self._health_loop, name="gui-health", daemon=True).start()
 
@@ -443,6 +444,26 @@ class App:
             image = cal.view()
             return {"status": cal.status(), "message": message,
                     "src": None if image is None else "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes(image, 92)).decode()}
+
+    def lens(self, op, camera=None, screen_width=None):
+        """The lens card (Harness.lens_calibration). Start sizes the board from this screen:
+        charuco.SQUARE_CSS CSS pixels a square, times the screen's width in mm (--panel-mm, or
+        what macOS reports) over its width in CSS pixels (the page's screen.width)."""
+        from thesis.utils.charuco import SQUARE_CSS
+
+        if self.control is None:
+            raise RuntimeError("connect to the harness first")
+        if op == "status":
+            return self.control.call("lens_calibration", "status")
+        with self.lock:
+            self._need("idle")
+            square_mm = None
+            if op == "start":
+                if not screen_width:
+                    raise ValueError("the page did not say how wide its screen is")
+                panel = self.panel_mm or screen_width_mm()
+                square_mm = SQUARE_CSS * panel / float(screen_width)
+            return self.control.call("lens_calibration", op, camera, square_mm)
 
     # episodes
 
@@ -613,12 +634,26 @@ ACTIONS = {
     "pose": lambda app, b: app.pose(b.get("on")),
     "home": lambda app, b: app.home(),
     "calibrate": lambda app, b: app.calibrate(b.get("op"), b.get("camera"), b.get("u"), b.get("v")),
+    "lens": lambda app, b: app.lens(b.get("op"), b.get("camera"), b.get("screen_width")),
     "start": lambda app, b: app.start(b),
     "abort": lambda app, b: app.abort(),
     "verdict": lambda app, b: app.verdict(b.get("choice")),
     "advanced": lambda app, b: app.set_advanced(b.get("advanced")),
     "model": lambda app, b: app.set_model(b.get("backend"), b.get("endpoint"), b.get("model")),
 }
+
+
+def screen_width_mm():
+    """The main display's physical width in mm, as macOS reports it (CoreGraphics)."""
+    script = 'ObjC.import("CoreGraphics"); $.CGDisplayScreenSize($.CGMainDisplayID()).width'
+    try:
+        out = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True, timeout=10, check=False)
+        width = float(out.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        raise RuntimeError("cannot read the screen's width from the OS; start the GUI with --panel-mm") from err
+    if not 100 < width < 2000:
+        raise RuntimeError(f"the OS reports a {width} mm wide screen; start the GUI with --panel-mm")
+    return width
 
 
 def make_handler(app):
@@ -647,6 +682,8 @@ def make_handler(app):
             try:
                 if url.path in ("/", "/index.html"):
                     self._send(html, "text/html; charset=utf-8")
+                elif url.path == "/board":
+                    self._send(board_page().encode(), "text/html; charset=utf-8")
                 elif url.path.startswith("/external/") and url.path[len("/external/"):] in EXTERNAL:
                     body, content_type = EXTERNAL[url.path[len("/external/"):]]
                     self._send(body, content_type)
@@ -692,6 +729,8 @@ def main(argv=None):
     p.add_argument("--ssh", help="only watch an agent_eval.sbatch job on this host")
     p.add_argument("--out", help="the job's OUT directory on that host")
     p.add_argument("--slots", type=int, default=2, help="harnesses the job runs at once (its PAR)")
+    p.add_argument("--panel-mm", type=float, help="width of the screen that shows the lens card's board, in mm "
+                                                     "(default: what macOS reports for the main display)")
     a = p.parse_args(argv)
     settings = Settings()
     job = None
@@ -712,7 +751,7 @@ def main(argv=None):
     elif a.watch:
         app = App(settings, watch_only=True, watchers=[Watcher(addr, name=addr) for addr in a.watch])
     else:
-        app = App(settings)
+        app = App(settings, panel_mm=a.panel_mm)
     server = ThreadingHTTPServer((a.host, a.port), make_handler(app))
     server.daemon_threads = True
     shown = "localhost" if a.host in ("127.0.0.1", "0.0.0.0") else a.host

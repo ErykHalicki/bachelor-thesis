@@ -13,6 +13,8 @@ the config of what to build (utils/wire.py), so the same process serves
                        eval.actor.teleop.server=<this-host>:8080
     stereo   a stereo matcher (Fast-FoundationStereo) for the agent harness's arm.depth()
              (utils/stereo.py); client: `server: <this-host>:8080` in the robot's `stereo:` block
+    segment  SAM3 text-prompted segmentation for the harness's arm.segment()/arm.locate()
+             (utils/segment.py); client: `agent.segment.server: <this-host>:8080`
 
 One session per kind at a time; a second client asking for a busy kind is refused as BUSY,
 while `--status` always answers.
@@ -36,6 +38,7 @@ KINDS = {
     "robot": "thesis.envs.remote:RobotSession",
     "teleop": "thesis.envs.remote:TeleopSession",
     "stereo": "thesis.utils.stereo:MatcherSession",
+    "segment": "thesis.utils.segment:SegmenterSession",
 }
 
 
@@ -43,7 +46,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", default="0.0.0.0", help="interface to bind (default: all)")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--device", default=None, help="torch device for policies and stereo matchers (default: cuda if available)")
+    p.add_argument("--device", default=None, help="torch device for policies, stereo matchers and segmenters (default: cuda if available)")
     p.add_argument("--override", action="append", default=[], metavar="KEY=VALUE",
                    help="dotlist override applied to every served checkpoint's stored "
                         "config before the model builds, e.g. "

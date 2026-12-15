@@ -1,11 +1,12 @@
 #!/bin/bash
 # The eryk-pc side of a real-arm agent session (run=agent_real on zima-brain): llama-server with
 # Qwen4-35B-A3B on the V100, and scripts/serve.py on the RTX 2060 for the harness's stereo matcher
-# (arm.depth/arm.points). Both bind to eryk-pc's Tailscale address only, so zima and the Mac
+# (arm.depth/arm.points) and SAM3 segmenter (arm.segment/arm.locate; ~2 GB, loaded on the harness's
+# first segment session). Both bind to eryk-pc's Tailscale address only, so zima and the Mac
 # reach them over the tailnet and nothing else does. Runs until cancelled or TIME.
 #
 #   sbatch src/thesis/scripts/slurm/local/agent_servers.sbatch
-#   # model:   http://100.102.68.50:8093/v1 (alias qwen4)    matcher: 100.102.68.50:8080
+#   # model:   http://100.102.68.50:8093/v1 (alias qwen4)    matcher and segmenter: 100.102.68.50:8080
 #
 # Env knobs: HOST, PORT (8093), SERVE_PORT (8080), BUDGET (context tokens, 32768), THINK (reasoning
 # tokens per reply, 1024; the reasoning effort is always xhigh), LORA (a GGUF adapter; unset serves the base model), PY, LLAMA, GGUF, MMPROJ.

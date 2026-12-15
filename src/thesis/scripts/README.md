@@ -8,8 +8,9 @@ b601/              operator tools for the real arm
   temperatures.sh              read the follower's motor temperatures
   set_control_mode.py          force and store the follower motors' Damiao control mode (MIT)
 serve.py / serve.sh            the remote server: policies (action chunks for on-robot rollouts), robots
-                               (Genesis, the follower), teleoperators (the leader) and stereo matchers
-                               (the agent harness's arm.depth()), built per client session
+                               (Genesis, the follower), teleoperators (the leader), stereo matchers
+                               (the agent harness's arm.depth()) and SAM3 segmenters (its arm.segment()
+                               and arm.locate()), built per client session
 agent/             run_evaluation_gui.sh: the agent evaluation GUI (servers, dataset, model, directive, goal
                    images, episodes one at a time with their verdicts, the live view); prints its link.
                    calibrate_camera.py: click the end effector at 6+ poses, solvePnP; the harness keeps the
