@@ -24,7 +24,7 @@ policy sees the world it would at the right rate, only later.
 
 episode_report() says how far an episode got, in numbers (closest the fingertips came to
 the cube, how high it was lifted, how close it came to the target), which the rollout
-session keeps beside each episode's score.
+session keeps beside each episode's score, and episode_trace() the same step by step.
 
 go_home() is the episode reset. The real follower ramps home and the operator
 puts the scene back; here the arm is put at zero, the cube at a random spot in
@@ -385,6 +385,7 @@ class B601Genesis(Robot):
         self._place_all(start)
         self.scene.visualizer.update()
         self._report = {"min_tcp_to_cube_m": np.inf, "max_cube_lift_m": 0.0, "min_cube_to_target_m": np.inf}
+        self._trace = {"cube_to_target_m": [], "cube_lift_m": [], "tcp_to_cube_m": [], "success": []}
         self._reset_pending = False
 
     def get_observation(self) -> dict:
@@ -446,6 +447,11 @@ class B601Genesis(Robot):
         r["min_tcp_to_cube_m"] = min(r["min_tcp_to_cube_m"], float(np.linalg.norm(tcp - cube)))
         r["max_cube_lift_m"] = max(r["max_cube_lift_m"], float(cube[2] - CUBE / 2))
         r["min_cube_to_target_m"] = min(r["min_cube_to_target_m"], float(np.linalg.norm(cube[:2] - self._target_xy())))
+        t = self._trace
+        t["cube_to_target_m"].append(round(float(np.linalg.norm(cube[:2] - self._target_xy())), 4))
+        t["cube_lift_m"].append(round(float(cube[2] - CUBE / 2), 4))
+        t["tcp_to_cube_m"].append(round(float(np.linalg.norm(tcp - cube)), 4))
+        t["success"].append(self.task_success())
 
     def episode_report(self) -> dict:
         """How far the episode got: the closest the fingertips came to the cube, the cube's
@@ -455,6 +461,13 @@ class B601Genesis(Robot):
         return out | ({"hdri": self.sky} if self.sky else {}) | {"task": self.config.scene.task, "object": self.goal_name,
                       "final_cube_to_target_m": round(float(np.linalg.norm(cube[:2] - self._target_xy())), 4),
                       "final_cube_z_m": round(float(cube[2]), 4)}
+
+    def episode_trace(self) -> dict:
+        """The episode step by step, one entry per action (a recorded frame's next state): the
+        cube's distance to the target and lift off the table, the fingertips' distance to the
+        cube, and whether the task was solved then. Ground truth for judging a value function;
+        never part of an observation."""
+        return {k: list(v) for k, v in self._trace.items()}
 
     def disconnect(self) -> None:
         self.scene = None

@@ -65,6 +65,7 @@ SLOW_TICK_WARN_FRACTION = 0.30
 
 
 SESSION_LOG = "eval_session.json"
+OUTCOMES = "meta/episode_outcomes.jsonl"
 
 
 def read_session_log(record_root):
@@ -92,6 +93,20 @@ def _save_session_log(record_root, rows, wandb_run_id):
     Path(record_root, SESSION_LOG).write_text(
         json.dumps({"wandb_run_id": wandb_run_id, "episodes": rows}, indent=2)
     )
+
+
+def _append_outcome(record_root, episode_index, row, trace):
+    """One line of OUTCOMES per saved episode, beside the dataset's own meta: its score, the
+    robot's report, what the actor says it did (a scripted expert's mode and mistakes) and
+    a simulator's step-by-step trace. Labels for judging a value or reward model on the
+    recording; nothing in it is an observation, and a named dataset keeps no session log."""
+    line = {"episode_index": int(episode_index)} | {k: v for k, v in row.items() if k != "episode"}
+    if trace:
+        line["trace"] = trace
+    path = Path(record_root, OUTCOMES)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(line) + "\n")
 
 
 def _concat_episode_videos(dataset_root, camera):
@@ -712,6 +727,8 @@ class LeRobotEval:
                 # judged before homing: a simulator puts its scene back on the next observation
                 succeeded = robot.task_success() if success_mode == "env" else None
                 report = robot.episode_report() if hasattr(robot, "episode_report") else None
+                trace = robot.episode_trace() if hasattr(robot, "episode_trace") else None
+                actor_info = actor.episode_info() if hasattr(actor, "episode_info") else None
                 if (operator_resets and recorder is not None and not events["stop_recording"]
                         and (ep + 1 < episodes or events["rerecord_episode"])):
                     # the operator puts the scene back with the arm itself; nothing is recorded
@@ -745,11 +762,12 @@ class LeRobotEval:
                         "success": succeeded,
                         "steps": steps,
                         "seconds": round(time.perf_counter() - t_start, 1),
-                    } | ({"report": report} if report else {}))
+                    } | ({"report": report} if report else {}) | ({"actor": actor_info} if actor_info else {}))
                     if recorder is not None and recorder.has_pending_frames():
                         # encoding runs now, while the arm homes and the operator resets the scene
                         recorder.save_episode()
                         recorded += 1
+                        _append_outcome(record_root, recorder.num_episodes - 1, rows[-1], trace)
                     _save_session_log(log_root, rows, run_id)
                     if named:
                         from thesis.datasets.recording import recorded_duration

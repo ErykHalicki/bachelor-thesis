@@ -1,0 +1,34 @@
+# @package _global_
+# Genesis pick-and-place episodes from a varied, fallible scripted expert (scripted.B601Varied):
+# clean episodes, episodes with mistakes it notices and puts right (a missed or empty grasp,
+# a knocked or dropped cube, a set-down in the wrong place or just off the target), and
+# episodes it fails (a mistake left uncorrected, a give-up, a stall). Failures are kept.
+# The room's six HDRI backdrops are dealt per episode (eval=b601_genesis_room).
+#
+#   python main.py run=b601_genesis_varied                                    # place, 1000 episodes
+#   python main.py run=b601_genesis_varied eval.robot.scene.task=bin eval.repo_id=local/b601_genesis_varied_bin
+#
+# Besides the dataset, meta/episode_outcomes.jsonl holds per episode the simulator's verdict,
+# what the expert did (mode, mistakes, the step each phase began) and a step-by-step trace
+# of the cube's distance to the target: labels for judging a value function, never inputs.
+defaults:
+  - override /eval: b601_genesis_room
+experiment:
+  tasks: [rollout]
+wandb:
+  mode: disabled
+eval:
+  actor:
+    type: scripted
+    name: b601_varied
+    task: ${..robot.scene.task}
+    bin_height: ${..robot.scene.bin_height}
+    bin_inner: ${..robot.scene.bin_inner}
+  success: env
+  end_on_success: false
+  record_failures: true
+  repo_id: local/b601_genesis_varied
+  push_to_hub: never
+  episodes: 1000
+  max_episode_steps: 1800   # 60 s at 30 fps; a slow episode with two corrected mistakes takes ~45
+  record_task: put the red cube on the green square

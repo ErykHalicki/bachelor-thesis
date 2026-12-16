@@ -1,0 +1,15 @@
+# The Genesis B601 in the room with a backdrop dealt per episode (sim_scene/room_zed_small),
+# with the real rig's two cameras (zed_left, wrist_cam) at half their real resolution.
+# robot.scene.task picks the task: place | bin | stack | color.
+defaults:
+  - b601
+  - /embodiment@robot: b601_genesis_wrist
+  - /sim_scene@robot.scene: room_zed_small
+  - _self_
+
+robot:
+  views:
+    wrist_cam: {width: 320, height: 180}
+stream_cameras: false
+stream_metrics: false
+stream_latency: false

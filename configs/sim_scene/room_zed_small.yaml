@@ -1,0 +1,14 @@
+# The room (room_scene: the B601 on a wooden table, rasterized) with one of six HDRI backdrops
+# dealt per episode, seen by the ZED's left view at half its 672x376 rectified mode
+# (cube_zed.yaml explains the camera numbers). For value and policy data that should not
+# learn one backdrop: every backdrop comes up once before any repeats.
+world: room
+hdris: [photo_studio_loft_hall, MR_INT-001, MR_INT-003, MR_INT-004, MR_INT-005, MR_INT-006]
+task: place
+cube_x: [0.22, 0.34]
+cube_y: [-0.10, 0.10]
+place_y: [-0.15, 0.15]
+seed: null
+viewer: false
+views:
+  zed_left: {width: 336, height: 188, fov: 54.2, pos: [0.8, -0.0315, 0.5], lookat: [0.2, -0.0315, 0.15]}
