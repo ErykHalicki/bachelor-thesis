@@ -472,11 +472,14 @@ class Arm:
         lo, hi = self.limits_deg.T
         return [n for n, v, a, b in zip(self.names, q, lo, hi) if v - a < 1.0 or b - v < 1.0]
 
-    def _solve(self, pos, rot, seed, free=frozenset()):
+    def _solve(self, pos, rot, seed, free=frozenset(), restarts=16):
         """(joints, residual m, residual deg, reached): the closest the arm gets to the pose
         from `seed`, leaving the `free` dimensions unconstrained, reached when within
-        ik_tol_m and ik_tol_deg."""
-        q, res_m, res_rad = self.chain.closest(pos, rot, seed, free=free)
+        ik_tol_m and ik_tol_deg. The solver trades position for orientation error at the
+        tolerances' ratio, so a miss is spread over both as the reached test weighs them.
+        A miss from `seed` is retried from `restarts` random seeds (Chain.closest)."""
+        q, res_m, res_rad = self.chain.closest(pos, rot, seed, free=free, restarts=restarts,
+                                               rot_weight=self.ik_tol_m / np.radians(self.ik_tol_deg))
         res_deg = float(np.degrees(res_rad))
         error = self._keepout_error(q, f"the pose at xyz {np.round(pos, 4).tolist()}")
         if error:
@@ -525,7 +528,8 @@ class Arm:
         out = []
         for i, s in enumerate(np.linspace(0.0, 1.0, n)):
             pos = p0 + s * (p1 - p0)
-            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed, free)
+            # no restarts along a line: one could land on another arm configuration mid-line
+            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed, free, restarts=0)
             if not reached:
                 raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg, free)}")
             out.append(np.round(seed, 3))

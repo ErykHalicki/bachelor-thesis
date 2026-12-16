@@ -84,8 +84,18 @@ def test_ik_gives_the_closest_pose_and_what_stops_it(arm):
 
 def test_a_pose_within_the_tolerance_counts_as_reached(arm):
     edge = arm.ik({"xyz": [0.26, 0.0, 0.20], "rpy": [0, 90, 0]})
-    assert edge["reached"] and 1e-3 < edge["residual_m"] <= arm.ik_tol_m, "4 mm off at the wrist's limit still counts"
-    assert not arm.ik({"xyz": [0.26, 0.0, 0.203], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
+    assert edge["reached"] and 1e-3 < edge["residual_m"] <= arm.ik_tol_m, "2 mm off at the wrist's limit still counts"
+    assert not arm.ik({"xyz": [0.26, 0.0, 0.206], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
+
+
+@pytest.mark.parametrize("free", [None, "yaw"])
+def test_a_far_miss_from_a_bad_seed_reports_the_true_closest_pose(arm, free):
+    """Fingers down over a cup 0.49 m out, seeded from the arm stretched forward: the target is
+    just out of reach (wrist_flex at its limit), not 30 cm away with the base turned round."""
+    forward = arm.chain.closest([0.2586, -0.0012, 0.2128], rpy_matrix(0, 0, 0), np.zeros(6))[0]
+    far = arm.ik({"xyz": [0.4373, -0.2304, 0.1184], "rpy": [0, 90, 0]}, seed=forward.tolist(), free=free)
+    assert not far["reached"] and far["residual_m"] < 0.02 and far["residual_deg"] < 10
+    assert "wrist_flex" in far["at_limit"]
 
 
 def test_an_out_of_reach_step_names_the_joint_at_its_limit_and_does_not_move(arm):

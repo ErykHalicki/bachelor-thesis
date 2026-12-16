@@ -137,52 +137,66 @@ class Chain:
     def _error(self, T, pos, rot):
         return np.concatenate([pos - T[:3, 3], rotation_error(T[:3, :3], rot)])
 
-    def closest(self, pos, rot, seed_deg, iters=200, tol=1e-4, free=()):
-        """Damped least squares from `seed_deg` toward the tool at `pos` with orientation `rot`
-        (3x3), within the URDF's limits: (joint angles in deg, position error in m, orientation
-        error in rad) where it stopped, which is the closest it got when the pose is out of
-        reach. Stops early once within `tol` (m, and 10 * tol rad). `free` names the pose
-        dimensions left unconstrained, any of FREE_DIMS: a free x, y or z is not matched, and a
-        free roll, pitch or yaw (of rpy_matrix's angles) is searched along with the joints, so
-        the orientation keeps only the angles that are not free; the errors returned leave the
-        free dimensions out."""
+    def closest(self, pos, rot, seed_deg, iters=200, tol=1e-4, free=(), restarts=16, rot_weight=0.1):
+        """The joint angles (deg) within the URDF's limits that bring the tool closest to `pos`
+        with orientation `rot` (3x3): (joint angles in deg, position error in m, orientation
+        error in rad), which is the closest it gets when the pose is out of reach.
+
+        Bounded nonlinear least squares (scipy's trust-region reflective) from `seed_deg`, so a
+        solution stays near the seed when one is there. If that misses by more than `tol` (m,
+        and 10 * tol rad), it tries again from `restarts` seeds drawn uniformly within the
+        limits (a fixed stream, so the same call gives the same answer) and keeps the closest.
+        The orientation error counts `rot_weight` metres per radian (0.1: 1 deg ~ 1.7 mm).
+        `free` names the pose dimensions left unconstrained, any of FREE_DIMS: a free x, y or z
+        is not matched, and a free roll, pitch or yaw (of rpy_matrix's angles) is searched along
+        with the joints, so the orientation keeps only the angles that are not free; the errors
+        returned leave the free dimensions out. `iters` caps the evaluations of each solve."""
+        from scipy.optimize import least_squares
+
         free = set(free or ())
         unknown = free - set(FREE_DIMS)
         if unknown:
             raise ValueError(f"unknown free dimensions {sorted(unknown)}; they are {list(FREE_DIMS)}")
-        q = np.radians(np.asarray(seed_deg, dtype=float))
         lo, hi = np.radians(self.limits()).T
-        n = len(q)
-        pos, rot, eps, damping = np.asarray(pos, dtype=float), np.asarray(rot, dtype=float), 1e-6, 1e-3
+        n = len(lo)
+        pos, rot = np.asarray(pos, dtype=float), np.asarray(rot, dtype=float)
         keep = np.array([axis not in free for axis in "xyz"], dtype=float)
         angles = matrix_rpy(rot)
         spin = [i for i, name in enumerate(("roll", "pitch", "yaw")) if name in free]
         any_rot = len(spin) == 3
+        extra = [] if any_rot else angles[spin]
 
-        def error(x):
+        def errors(x):
             T = self.forward(np.degrees(x[:n]))
             dp = keep * (pos - T[:3, 3])
             if any_rot:
-                return dp
+                return dp, np.zeros(3)
             a = angles.copy()
             a[spin] = x[n:]
-            return np.concatenate([dp, rotation_error(T[:3, :3], rpy_matrix(*a))])
+            return dp, rotation_error(T[:3, :3], rpy_matrix(*a))
 
-        x = np.concatenate([q, angles[spin] if not any_rot else []])
-        m = 3 if any_rot else 6
-        for _ in range(iters):
-            err = error(x)
-            if np.linalg.norm(err[:3]) < tol and np.linalg.norm(err[3:]) < 10 * tol:
+        def residual(x):
+            dp, dr = errors(x)
+            return dp if any_rot else np.concatenate([dp, rot_weight * dr])
+
+        bounds = (np.concatenate([lo, np.full(len(extra), -np.inf)]), np.concatenate([hi, np.full(len(extra), np.inf)]))
+
+        def solve(q):
+            x = least_squares(residual, np.concatenate([np.clip(q, lo, hi), extra]), bounds=bounds,
+                              method="trf", max_nfev=iters).x
+            dp, dr = errors(x)
+            return x[:n], float(np.linalg.norm(dp)), float(np.linalg.norm(dr))
+
+        best = solve(np.radians(np.asarray(seed_deg, dtype=float)))
+        rng = np.random.default_rng(0)
+        for _ in range(restarts):
+            if best[1] < tol and best[2] < 10 * tol:
                 break
-            J = np.empty((m, len(x)))
-            for i in range(len(x)):
-                dx = x.copy()
-                dx[i] += eps
-                J[:, i] = (err - error(dx)) / eps
-            x = x + J.T @ np.linalg.solve(J @ J.T + damping * np.eye(m), err)
-            x[:n] = np.clip(x[:n], lo, hi)
-        err = error(x)
-        return np.degrees(x[:n]), float(np.linalg.norm(err[:3])), float(np.linalg.norm(err[3:]))
+            q, m, r = solve(rng.uniform(lo, hi))
+            if m + rot_weight * r < best[1] + rot_weight * best[2]:
+                best = (q, m, r)
+        q, m, r = best
+        return np.degrees(q), m, r
 
     def inverse(self, pos, rot, seed_deg, iters=200, tol=1e-4):
         """Joint angles (deg) within the URDF's limits putting the tool at `pos` with
