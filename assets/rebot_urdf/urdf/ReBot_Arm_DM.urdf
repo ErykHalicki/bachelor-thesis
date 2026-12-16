@@ -106,7 +106,7 @@
     <parent link="base_link" />
     <child link="link1" />
     <axis xyz="0 0 1" />
-    <limit lower="-2.8" upper="2.8" effort="27" velocity="50" />
+    <limit lower="-2.618" upper="2.618" effort="27" velocity="50" />
   </joint>
   <link name="link2">
     <inertial>
@@ -250,7 +250,7 @@
     <parent link="link3" />
     <child link="link4" />
     <axis xyz="0 0 1" />
-    <limit lower="-1.87" upper="1.57" effort="7" velocity="200" />
+    <limit lower="-1.3963" upper="1.57" effort="7" velocity="200" />
   </joint>
   <link name="link5">
     <inertial>
@@ -353,7 +353,7 @@
     <parent link="link5" />
     <child link="link6" />
     <axis xyz="0 0 1" />
-    <limit lower="-3.14" upper="3.14" effort="7" velocity="200" />
+    <limit lower="-1.5708" upper="1.5708" effort="7" velocity="200" />
   </joint>
   <link name="end_link">
     <!-- The legacy 0.500 kg included both fingers. This residual preserves the

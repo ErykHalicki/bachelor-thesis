@@ -72,7 +72,7 @@ class FakeHarness:
         self.compliant = False
         return {"compliant": False}
 
-    def start_episode(self, directive, goals=None, seed=None, camera_notes=None, player=None):
+    def start_episode(self, directive, goals=None, seed=None, hardware_notes=None, player=None):
         self.calls.append(("start_episode", directive, goals, player))
         self.active, self.generation, self.live_log = True, self.generation + 1, [{"kind": "start", "episode_index": 0,
                                                                                     "directive": directive, "images": []}]

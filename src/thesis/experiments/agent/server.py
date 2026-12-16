@@ -97,7 +97,7 @@ DEFAULTS = {
     "gripper_max_torque_ratio": 0.07,
     "max_wait_s": 30.0,
     "ik_tol_m": 0.03,
-    "ik_tol_deg": 5.0,
+    "ik_tol_deg": 15.0,
     "show_max_side": 672,
     "record_max_side": None,
     "keepout": [],
@@ -105,7 +105,6 @@ DEFAULTS = {
     "reopen_after_episode": True,
     "jpeg_quality": 90,
     "judge": "auto",
-    "camera_notes": {},
     "camera_poses": {},
     "record_thinking": None,
     "segment": None,
@@ -226,6 +225,7 @@ class Harness:
                              f"effectors {sorted(effectors)}")
         effector = effectors[opts["effector"]]
         self.chain = Chain.from_config(effector)
+        self.hardware_notes = str(robot_raw.get("hardware_notes") or "").strip()
         self.fps = float(self.eval_cfg.get("fps", 30))
 
         self.robot = make_robot(robot_raw)
@@ -284,12 +284,20 @@ class Harness:
         shapes = {k.removeprefix("observation.images."): v["shape"] for k, v in obs_features.items()
                   if k.startswith("observation.images.")}
         stereo = self._stereo(robot_raw, shapes)
+        self.shapes = shapes
         intrinsics = self._intrinsics(stereo)
-        self.lenses = {name: (np.asarray(K, dtype=float), stereo[name][1].D if name in stereo else np.zeros(5))
+        sim = getattr(self.robot, "camera_calibration", None)
+        # single cameras the lens card can fit: not a stereo eye, not one a simulator draws exactly
+        self.mono_lens = [n for n in self.cameras if n not in stereo and n in shapes and not sim]
+        mono = self._mono_lenses()
+        intrinsics.update({name: K for name, (K, _) in mono.items()})
+        mounts = self._mounts(effector, shapes, intrinsics)
+        self.lenses = {name: (np.asarray(K, dtype=float),
+                              stereo[name][1].D if name in stereo else mono[name][1] if name in mono else np.zeros(5))
                        for name, K in intrinsics.items()}
         self.arm = Arm(self.controller, self.chain, effector, self.cameras, opts, stereo=stereo,
                        intrinsics=intrinsics, distortion={name: D for name, (_, D) in self.lenses.items()},
-                       segmenter=self._segmenter(opts.get("segment"), shapes))
+                       segmenter=self._segmenter(opts.get("segment"), shapes), mounts=mounts)
         self.sandbox = Sandbox(self.arm.handlers(), preamble="import numpy as np\nimport cv2\nimport scipy",
                                timeout_s=float(opts.get("exec_timeout_s", 120.0)))
         self.lock = threading.RLock()
@@ -314,6 +322,45 @@ class Harness:
         get = getattr(self.robot, "camera_calibration", None)
         out = {name: cal["K"] for name, cal in (get() if get else {}).items() if name in self.cameras}
         return {**out, **{name: s.K for name, (_, s) in stereo.items()}}
+
+    def _mono_lenses(self):
+        """{camera: (K, D)} from this machine's configs/calibration/<camera>_lens.yaml (the lens
+        card's fit of a single camera), for each camera that has one at its running size."""
+        from thesis.utils.charuco import read_lens_yaml
+
+        out = {}
+        for name in self.mono_lens:
+            path = LENS_DIR / f"{name}_lens.yaml"
+            if not path.exists():
+                continue
+            h, w = (int(n) for n in self.shapes[name][:2])
+            try:
+                out[name] = read_lens_yaml(path, (w, h))
+                print(f"{name}: lens calibration from {path}", flush=True)
+            except (KeyError, ValueError) as err:
+                print(f"{name}: {path} not used ({err})", flush=True)
+        return out
+
+    def _mounts(self, effector, shapes, intrinsics):
+        """{camera: 4x4 camera-to-tool} for the cameras on the gripper, so arm.project and
+        arm.pixel_to_plane work for them as the gripper moves: a simulated robot's own
+        (camera_calibration() poses in the effector's tool link), else the effector config's
+        `cameras` ({camera: {pos, lookat, up} in the tool link, fov: vertical deg}). A camera
+        whose intrinsics are unknown gets a pinhole K from that fov (`intrinsics` is filled in)."""
+        from thesis.experiments.agent.arm import mount_pose
+
+        get = getattr(self.robot, "camera_calibration", None)
+        out = {name: np.asarray(cal["pose"], dtype=float) for name, cal in (get() if get else {}).items()
+               if name in self.cameras and cal.get("link") == effector.get("tool_link")}
+        for name, spec in (effector.get("cameras") or {}).items():
+            if name not in self.cameras or name in out:
+                continue
+            out[name] = mount_pose(spec["pos"], spec["lookat"], spec["up"])
+            if name not in intrinsics and spec.get("fov") and name in shapes:
+                h, w = (int(n) for n in shapes[name][:2])
+                f = (h / 2) / np.tan(np.radians(float(spec["fov"])) / 2)
+                intrinsics[name] = np.array([[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1.0]])
+        return out
 
     def _segmenter(self, spec, shapes):
         """agent.segment ({server: host:port or null, threshold, model, warmup}) as a segmenter for
@@ -533,7 +580,7 @@ class Harness:
         gripper = "n/a" if s["gripper"] is None else f"{s['gripper']:.2f}"
         ee = s["end_effector"]
         line = (f"gripper {gripper} (0 closed, 1 open) | end effector xyz {ee['xyz']} m rpy {ee['rpy']} deg, "
-                f"approach {ee['approach']}")
+                f"approach {ee['approach']}, closing {ee['closing']}")
         return line
 
     def _frame(self, camera):
@@ -679,7 +726,7 @@ class Harness:
 
     def live(self, entries):
         """Add the client's streamed pieces to the live log: {"kind": "turn"}, {"kind": "delta",
-        "style": reasoning|content|code, "text"}, {"kind": "restart"}. Never recorded."""
+        "style": reasoning|content|intent|code, "text"}, {"kind": "restart"}. Never recorded."""
         for entry in entries or []:
             self._live(dict(entry))
 
@@ -730,26 +777,31 @@ class Harness:
             return {"path": str(path), "calibrated_cameras": self.arm.calibrated_cameras()}
 
     def lens_calibration(self, op, camera=None, square_mm=None):
-        """Calibrate a depth camera pair's lenses with a ChArUco board shown on a screen
-        (thesis.utils.charuco; the GUI's lens card). "start" (camera, square_mm: the board's
+        """Calibrate a depth camera pair's lenses, or a single camera's lens (agent.mono_lens),
+        with a ChArUco board shown on a screen (thesis.utils.charuco; the GUI's lens card). "start" (camera, square_mm: the board's
         square) looks at this harness's own frames several times a second until it has enough
         pairs, or until "stop", "fit" or an episode starts; "status"; "fit" solves, starting
         from the current calibration; "save" writes the fit to this machine's
-        configs/calibration/<camera>_stereo.conf (ignored by git), which depth uses at once and
-        on every later start; "stop" drops it all. Only between episodes. Returns the status."""
-        from thesis.utils.charuco import Capture, conf_text, fit
+        configs/calibration/<camera>_stereo.conf (a single camera's <camera>_lens.yaml; ignored
+        by git), which depth and pixel maths use at once and on every later start; "stop" drops it all. Only between episodes. Returns the status."""
+        from thesis.utils.charuco import Capture, conf_text, fit, fit_mono
 
         if self.active and op != "status":
             raise RuntimeError("lenses cannot be calibrated during an episode")
         if op == "start":
-            if camera not in self.stereo_specs:
-                raise ValueError(f"no lens calibration for {camera!r}; can: {sorted(self.stereo_specs)}")
+            if camera not in self.stereo_specs and camera not in self.mono_lens:
+                raise ValueError(f"no lens calibration for {camera!r}; can: {self._lens_calibratable()}")
             if not square_mm or float(square_mm) <= 0:
                 raise ValueError("give the board's square size in mm")
             self._stop_lens()
-            right, stereo = self.arm.stereo[camera]
-            lens = {"camera": camera, "right": right, "square_m": float(square_mm) / 1000.0, "size": stereo.size,
-                    "capture": Capture(stereo.size), "result": None, "saved": None, "stop": threading.Event()}
+            if camera in self.stereo_specs:
+                right, stereo = self.arm.stereo[camera]
+                size, eyes = stereo.size, 2
+            else:
+                h, w = (int(n) for n in self.shapes[camera][:2])
+                right, size, eyes = None, (w, h), 1
+            lens = {"camera": camera, "right": right, "square_m": float(square_mm) / 1000.0, "size": size,
+                    "capture": Capture(size, eyes=eyes), "result": None, "saved": None, "stop": threading.Event()}
             lens["thread"] = threading.Thread(target=self._lens_loop, args=(lens,), name="lens", daemon=True)
             self.lens = lens
             lens["thread"].start()
@@ -759,12 +811,16 @@ class Harness:
                 raise RuntimeError("start a lens calibration first")
             if op == "fit":
                 self._stop_lens(keep=True)
-                stereo = self.arm.stereo[lens["camera"]][1]
-                lens["result"] = fit(lens["capture"].pairs, lens["square_m"], lens["size"], start=stereo.calibration)
+                if lens["right"] is None:
+                    lens["result"] = fit_mono(lens["capture"].pairs, lens["square_m"], lens["size"],
+                                              start=self.lenses.get(lens["camera"]))
+                else:
+                    stereo = self.arm.stereo[lens["camera"]][1]
+                    lens["result"] = fit(lens["capture"].pairs, lens["square_m"], lens["size"], start=stereo.calibration)
             else:
                 if lens["result"] is None:
                     raise RuntimeError("fit first")
-                path = self._save_lens(lens, conf_text)
+                path = self._save_lens(lens, conf_text) if lens["right"] is not None else self._save_mono_lens(lens)
                 lens["saved"] = str(path)
         elif op == "stop":
             self._stop_lens()
@@ -776,7 +832,7 @@ class Harness:
         capture = lens["capture"]
         while not lens["stop"].is_set() and not capture.done and not self.active:
             obs, _ = self.controller.latest_observation()
-            capture.step(obs[lens["camera"]], obs[lens["right"]])
+            capture.step(obs[lens["camera"]], obs[lens["right"]] if lens["right"] else None)
             lens["stop"].wait(0.1)
 
     def _stop_lens(self, keep=False):
@@ -808,12 +864,32 @@ class Harness:
         print(f"lens calibration of {camera} saved to {path}", flush=True)
         return path
 
+    def _save_mono_lens(self, lens):
+        from thesis.utils.charuco import lens_yaml
+
+        camera, result = lens["camera"], lens["result"]
+        path = LENS_DIR / f"{camera}_lens.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        note = (f"lens calibration of {camera}, written by the agent harness (Harness.lens_calibration) "
+                f"{time.strftime('%Y-%m-%d %H:%M')}\n{result['views']} ChArUco views, rms {result['rms']} px, "
+                f"fov {result['fov_deg'][0]} x {result['fov_deg'][1]} deg; this machine's own file, ignored by git")
+        path.write_text(lens_yaml(result["K"], result["D"], lens["size"], note))
+        with self.lock:
+            self.arm.intrinsics[camera] = np.asarray(result["K"], dtype=float)
+            self.arm.distortion[camera] = np.asarray(result["D"], dtype=float)
+            self.lenses[camera] = (self.arm.intrinsics[camera], self.arm.distortion[camera])
+        print(f"lens calibration of {camera} saved to {path}", flush=True)
+        return path
+
+    def _lens_calibratable(self):
+        return sorted({*self.stereo_specs, *self.mono_lens})
+
     def _lens_status(self):
         lens = self.lens
         if lens is None:
             return {"camera": None, "running": False}
         result = lens["result"]
-        summary = None if result is None else {k: v for k, v in result.items() if k != "calib"}
+        summary = None if result is None else {k: v for k, v in result.items() if k not in ("calib", "K", "D")}
         return {"camera": lens["camera"], "running": lens["thread"].is_alive(), "square_mm": round(lens["square_m"] * 1000, 3),
                 **lens["capture"].status(), "fit": summary, "saved": lens["saved"]}
 
@@ -853,15 +929,16 @@ class Harness:
             print("homed", flush=True)
             return {"compliant": False}
 
-    def start_episode(self, directive, goals=None, seed=None, camera_notes=None, player=None):
+    def start_episode(self, directive, goals=None, seed=None, hardware_notes=None, player=None):
         """Reset the scene, start recording, and return the first observation, with the system
         prompt and tool schema the client must send (exactly what is recorded). Everything
         about the task, the scene and the rig goes in that first user message, never in the
         system prompt: the `directive` (required: what to do, and what the goals show and what
         to do with them), stored as the episode's LeRobot task; the `goals`, an ordered list of
         {"tag", and one of "capture": id | "jpeg": bytes | "render": camera}, shown first,
-        labelled "goal <n>: <tag>"; and `camera_notes` ({camera: words}, by default
-        `agent.camera_notes`), roughly where each camera sits and points. `seed` redraws the
+        labelled "goal <n>: <tag>"; and `hardware_notes` (words, by default the embodiment's
+        `hardware_notes`), what the rig is like: where the cameras sit, what the arm can't reach,
+        what it does differently from what it's told. `seed` redraws the
         scene from it, on a robot that provides privileged.reseed (refused on any other).
         `player` ({"backend", "model"}) is recorded with the transcript, never shown."""
         if not isinstance(directive, str) or not directive.strip():
@@ -870,14 +947,10 @@ class Harness:
         directive = directive.strip()
         goals = list(goals or [])
         self._stop_lens()
-        notes = dict(self.opts.get("camera_notes") or {}) if camera_notes is None else dict(camera_notes)
+        notes = self.hardware_notes if hardware_notes is None else str(hardware_notes).strip()
         if seed is not None and "privileged.reseed" not in self.provides:
             raise ValueError(f"{self.robot.name} cannot redraw its scene from a seed (it does not provide "
                              "privileged.reseed); start the episode without one")
-        unknown = sorted(set(notes) - set(self.cameras))
-        if unknown:
-            raise ValueError(f"camera_notes name cameras the model does not have: {unknown} "
-                             f"(its cameras: {self.cameras})")
         with self.lock:
             if self.active:
                 raise RuntimeError("an episode is running: end it first (end_episode)")
@@ -900,7 +973,7 @@ class Harness:
             self.calls = 0
             text = f"Directive: {directive}\n{self._status_line()}"
             if notes:
-                text += "\nCameras:\n" + "".join(f"- {cam}: {words}\n" for cam, words in notes.items()).rstrip()
+                text += "\nHardware notes:\n" + notes
             sent, refs = self._encode([*goal_items, *self._views()])
             first = {"text": text, "images": refs, **({"player": dict(player)} if player else {})}
             self.controller.begin_recording(directive, [_row("system", SYSTEM_PROMPT), _row("user", json.dumps(first))])
@@ -1100,7 +1173,7 @@ class Harness:
                 "repo_id": self.repo_id, "episode_active": self.active, "pending": self.pending is not None,
                 "robot_verdict": self.pending["robot_verdict"] if self.pending else None,
                 "pending_frames": self.pending["frames"] if self.pending else None, "compliant": self.compliant,
-                "calibratable": sorted(self.lenses), "lens_calibratable": sorted(self.stereo_specs)}
+                "calibratable": sorted(self.lenses), "lens_calibratable": self._lens_calibratable()}
 
 
 class AgentSession:

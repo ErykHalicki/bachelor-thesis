@@ -78,14 +78,14 @@ def test_ik_gives_the_closest_pose_and_what_stops_it(arm):
     down = [0, 90, 0]
     near = arm.ik({"xyz": [0.26, 0.0, 0.15], "rpy": down})
     assert near["reached"] and near["residual_m"] < 1e-3 and near["at_limit"] == []
-    high = arm.ik({"xyz": [0.26, 0.0, 0.27], "rpy": down})
+    high = arm.ik({"xyz": [0.26, 0.0, 0.32], "rpy": down})
     assert not high["reached"] and high["residual_deg"] > arm.ik_tol_deg and "wrist_flex" in high["at_limit"]
 
 
 def test_a_pose_within_the_tolerance_counts_as_reached(arm):
-    edge = arm.ik({"xyz": [0.26, 0.0, 0.24], "rpy": [0, 90, 0]})
-    assert edge["reached"] and 0.01 < edge["residual_m"] <= arm.ik_tol_m, "3 cm off at the wrist's limit still counts"
-    assert not arm.ik({"xyz": [0.26, 0.0, 0.25], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
+    edge = arm.ik({"xyz": [0.26, 0.0, 0.27], "rpy": [0, 90, 0]})
+    assert edge["reached"] and 0.01 < edge["residual_m"] <= arm.ik_tol_m, "off at the wrist's limit but within tolerance still counts"
+    assert not arm.ik({"xyz": [0.26, 0.0, 0.29], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
 
 
 def test_tol_overrides_the_default_for_one_call(arm):
@@ -129,5 +129,6 @@ def test_an_out_of_reach_step_names_the_joint_at_its_limit_and_does_not_move(arm
 def test_a_reported_pose_says_where_the_fingers_point(arm):
     ee = arm.state()["end_effector"]
     np.testing.assert_allclose(ee["approach"], [0, 0, -1], atol=1e-3)
-    assert set(ee) == {"xyz", "rpy", "approach"}
+    assert set(ee) == {"xyz", "rpy", "approach", "closing"}
+    assert abs(np.dot(ee["approach"], ee["closing"])) < 1e-2 and abs(np.linalg.norm(ee["closing"]) - 1) < 1e-2
 

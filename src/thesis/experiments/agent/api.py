@@ -29,16 +29,16 @@ log while the `agent` session is held (the GUI does); `watch` serves only watch(
     home() -> {"compliant": False}
         Between episodes: the arm ramps home and holds there (a limp arm is held first).
     start_episode(directive: str, goals: [GOAL] | None, seed: int | None,
-                  camera_notes: dict[str, str] | None, player: dict | None) -> OBSERVATION
+                  hardware_notes: str | None, player: dict | None) -> OBSERVATION
         Resets the scene (a robot that resets itself does; otherwise the arm homes) and starts
         recording. Refused while an episode runs or waits for its verdict, and, when the
         harness records, before a dataset is open. `seed` redraws the scene, only on a robot
         that can (privileged.reseed). The system prompt is the same for every episode;
         everything about the task, the scene and the rig is in the first user message.
         `directive` (required) says what to do in words, and with goals what they show and
-        what to do with them; it is stored as the episode's LeRobot task. `camera_notes`
-        ({camera: words}, no numbers; by default the server's `agent.camera_notes`) say
-        roughly where each camera sits and points. `player` ({"backend", "model"}) is
+        what to do with them; it is stored as the episode's LeRobot task. `hardware_notes`
+        (words; by default the embodiment config's `hardware_notes`) say what the rig is like:
+        where each camera sits and points, and what the arm can't do. `player` ({"backend", "model"}) is
         recorded with the transcript and never shown to the model.
     execute_code(code: str, budget: str | None) -> RESULT
         Runs `code` in the episode's namespace (NAMESPACE_DOC). Raises when no episode is
@@ -81,7 +81,7 @@ OBSERVATION = {"system": str, "tools": [dict], "text": str, "images": [{"label":
                "episode_index": int}
     `system` is the system prompt and `tools` the tool schema, exactly as recorded: a client
     sends these, never its own copy. `text` and `images` are the first user message: the
-    directive, the status line and any camera notes; the goals in order (labels
+    directive, the status line and any hardware notes; the goals in order (labels
     "goal 1: <tag>", ...), then one view per camera (label = camera). Every image is the
     harness's JPEG, the exact bytes it recorded: pass them on unchanged.
 RESULT = {"output": str, "error": str | None, "status": str,
@@ -133,13 +133,16 @@ arm.camera_matrix(name)           3x3 pinhole intrinsics K: u = K[0][0]*x/z + K[
                                   before lens distortion, which this formula leaves out: to go between
                                   pixels and points use arm.project and arm.pixel_to_plane, which include it.
                                   Raises for a camera whose intrinsics are unknown
-arm.calibrated_cameras()          cameras whose pose relative to the base is measured (may be empty)
-arm.camera_pose(name)             4x4 camera-to-base transform T: p_base = T[:3,:3] @ p_cam + T[:3,3]
+arm.calibrated_cameras()          cameras whose pose relative to the base is known (may be empty): a fixed
+                                  camera's measured, a gripper camera's from its mount and the arm's joints
+arm.camera_pose(name)             4x4 camera-to-base transform T: p_base = T[:3,:3] @ p_cam + T[:3,3]; a
+                                  gripper camera's is where the gripper is now, so it changes with every move
 arm.project(name, xyz)            pixel [u, v] of a base-frame point (or a list of them) in that camera's
                                   full frame, lens distortion included
 arm.pixel_to_plane(name, u, v, z)
                                   base-frame [x, y, z] where the ray through pixel (u, v) of that camera's
-                                  full frame meets the horizontal plane at base-frame height z
+                                  full frame meets the horizontal plane at base-frame height z. With a
+                                  gripper camera: a pixel of its latest view to a base-frame point at a known height
 arm.annotate(name, points=None, lines=None, boxes=None, masks=None, segments=None, effector=True, label=None)
                                   show() that camera's latest frame with things drawn on it, each in its own
                                   colour; each argument is {label: item} or a list of items. points: base-frame
@@ -152,7 +155,9 @@ arm.annotate(name, points=None, lines=None, boxes=None, masks=None, segments=Non
                                   lines and the effector ("ee", "approach", "fingertips")
 arm.locate(text, name=None)       find what text names ("red cup") in that camera's latest frame (default: the
                                   first calibrated depth camera): per instance, best first, {"score", "box":
-                                  [x0, y0, x1, y1], "center_px", "pixels", "xyz": base-frame centre, "top_z":
+                                  [x0, y0, x1, y1], "center_px", "pixels", "xyz": the median of the surface the camera sees
+                                  (for a tall or round object, pulled from its true centre toward the camera, by up
+                                  to its radius), "top_z":
                                   its top, "size": [dx, dy, dz] m}; xyz, top_z and size are None without depth
 arm.segment(text, name=None)      the same instances with their masks: [{"score", "box", "mask": HxW bool}]
 arm.fk(q=None)                    end effector pose for joint vector q (default: current joints)
@@ -190,6 +195,12 @@ tol (ik, ik_line, move_ee, move_to)
                                   point on the way; None, or None in either place, is the harness's default.
                                   Tighten it for a precise grasp (tol=[0.005, 2]), loosen it to get near;
                                   arm.limits()["tol"] gives the default
+180-deg grasp flip (ik, ik_line, move_ee, move_to)
+                                  the two fingers close symmetrically, so a pose turned 180 deg about the
+                                  fingers is the same grasp. When the orientation asked for is out of reach
+                                  (e.g. wrist_roll at its +-90 deg limit) but that turn of it is not, the turned
+                                  one is used: the result's rpy differs from the request, ik says "flipped": True,
+                                  and the wrist camera image comes out rotated 180 deg
 arm.set_gripper(opening, force=None)
                                   0 closed, 1 open (fingertips about 10 cm apart, the gap even in between);
                                   blocks until done and returns arm.state(). force 0..1 is how hard it may
@@ -234,7 +245,8 @@ fingers straight forward (+x); pitch tips them down, so pitch +90 points them st
 effector is the point midway between the two fingers, at their tips. With free, the free
 angles in "rpy" are only where the search starts.
 A reported pose (arm.state(), arm.fk) also has "approach", the unit vector the fingers point
-along (the gripper's x) in the base frame. Near pitch +-90 (fingers vertical) roll and yaw are
+along (the gripper's x) in the base frame, and "closing", the one they close along (its y);
+the gripper's z is approach x closing. Near pitch +-90 (fingers vertical) roll and yaw are
 not separate: only yaw - roll (pitch +90) or yaw + roll (pitch -90) matters, so rpy that look
 far apart, such as [-25, 88, -26] and [0, 90, 0], are nearly the same pose; compare where the
 fingers point by "approach" rather than by rpy.

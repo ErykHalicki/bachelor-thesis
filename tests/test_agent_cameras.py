@@ -183,10 +183,10 @@ def test_every_image_the_model_gets_is_labelled_with_its_size():
 
 def test_the_status_line_spells_out_the_gripper_and_the_fingers():
     state = {"gripper": 0.008, "end_effector": {"xyz": [0.26, 0.0, 0.2], "rpy": [0.0, 90.0, 0.0],
-                                                 "approach": [0.0, 0.0, -1.0]}}
+                                                 "approach": [0.0, 0.0, -1.0], "closing": [0.0, 1.0, 0.0]}}
     line = Harness._status_line(SimpleNamespace(arm=SimpleNamespace(state=lambda: state)))
     assert line.startswith("gripper 0.01 (0 closed, 1 open)")
-    assert line.endswith("deg, approach [0.0, 0.0, -1.0]")
+    assert line.endswith("deg, approach [0.0, 0.0, -1.0], closing [0.0, 1.0, 0.0]")
 
 
 def test_a_shown_crop_or_scaled_image_says_what_it_came_from():

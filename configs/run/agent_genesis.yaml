@@ -13,6 +13,3 @@ defaults:
   - _self_
 agent:
   cameras: [zed_left, wrist_cam]
-  camera_notes:
-    zed_left: in front of the arm, facing it from above and tilted down at the table, so the arm's left (+y) is on the image's right and its forward (+x) points toward the camera
-    wrist_cam: on the gripper, behind the fingers and offset from them toward the gripper's +z, looking along the fingers toward their tips; it moves and turns with the gripper. Up in its image is roughly the gripper's +z, right its -y

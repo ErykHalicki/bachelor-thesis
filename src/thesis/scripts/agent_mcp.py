@@ -123,18 +123,18 @@ def _goal(spec):
 
 
 async def start_episode(directive: str, goals: list[str] | None = None,
-                        camera_notes: dict[str, str] | None = None):
+                        hardware_notes: str | None = None):
     """Reset the scene and start a recorded episode. `directive` is the task in words (with
     goal images, what they show and what to do with them). `goals` are goal images in order,
     each an image file or "render:<camera>" for a sim's own render, optionally followed by
-    "=<tag>" naming what it shows. `camera_notes` ({camera: words}) replace the server's
-    rough description of where each camera sits, for this episode. Returns the harness's
+    "=<tag>" naming what it shows. `hardware_notes` (words) replace the embodiment's
+    description of the rig (where the cameras sit, what the arm can't do), for this episode. Returns the harness's
     instructions (the system prompt it records), then the first message: its text and
     images (the goals, then one per camera)."""
     if not args.player_model:
         raise ToolError("the MCP server was started without --player-model (or AGENT_PLAYER_MODEL): every "
                         "recorded episode names the model that played it")
-    obs = await _run("start_episode", directive, [_goal(g) for g in goals or []], None, camera_notes,
+    obs = await _run("start_episode", directive, [_goal(g) for g in goals or []], None, hardware_notes,
                      {"backend": "claude-code-mcp", "model": args.player_model,
                       "weights": f"claude:{args.player_model}"})
     return [obs["system"], obs["text"], *_images(obs.get("images"))]

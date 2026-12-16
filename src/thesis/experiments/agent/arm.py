@@ -28,6 +28,8 @@ import numpy as np
 
 from thesis.utils.kinematics import FREE_DIMS, matrix_rpy, rpy_matrix
 
+FLIP = np.diag([1.0, -1.0, -1.0])  # 180 deg about the gripper's x (along the fingers)
+
 # set_gripper waits until the gripper motor turns slower than this
 HOLD_STILL_DEG_S = 20.0
 
@@ -78,7 +80,7 @@ def _free(free):
     return frozenset(out)
 
 
-POSE_KEYS = frozenset(("xyz", "rpy", "approach"))
+POSE_KEYS = frozenset(("xyz", "rpy", "approach", "closing"))
 
 
 def _check_pose(pose):
@@ -130,7 +132,7 @@ class Arm:
     """
 
     def __init__(self, controller, chain, effector, cameras, opts, stereo=None, intrinsics=None, distortion=None,
-                 segmenter=None):
+                 segmenter=None, mounts=None):
         self.controller = controller
         # utils.segment.Segmenter or RemoteSegmenter, for arm.segment / arm.locate
         self.segmenter = segmenter
@@ -171,8 +173,12 @@ class Arm:
         self.show_max_side = int(opts.get("show_max_side", 672))
         self.show_per_call = int(opts.get("show_per_call", 4))
         self.ik_tol_m = float(opts.get("ik_tol_m", 0.03))
-        self.ik_tol_deg = float(opts.get("ik_tol_deg", 5.0))
+        self.ik_tol_deg = float(opts.get("ik_tol_deg", 15.0))
         self.poses = self._camera_poses(opts.get("camera_poses") or {})
+        # {camera: 4x4 camera-to-tool}: a camera on the gripper, whose base-frame pose is the tool's
+        # (forward kinematics of the measured joints) composed with its mount
+        self.mounts = {k: np.asarray(v, dtype=float) for k, v in (mounts or {}).items()
+                       if k in self.camera_names and k in self.intrinsics and k not in self.poses}
         self.begin_call()
 
     def _camera_poses(self, poses):
@@ -231,7 +237,8 @@ class Arm:
         T = self.chain.forward(q)
         return {"xyz": [round(float(v), 4) for v in T[:3, 3]],
                 "rpy": [round(float(v), 2) for v in np.degrees(matrix_rpy(T[:3, :3]))],
-                "approach": [round(float(v), 3) + 0.0 for v in T[:3, 0]]}
+                "approach": [round(float(v), 3) + 0.0 for v in T[:3, 0]],
+                "closing": [round(float(v), 3) + 0.0 for v in T[:3, 1]]}
 
     def joint_names(self):
         """Joint names, in the order joint vectors use."""
@@ -322,18 +329,22 @@ class Arm:
         return plain(np.round(self.intrinsics[name], 4))
 
     def calibrated_cameras(self):
-        """Cameras whose pose relative to the base is measured."""
-        return [n for n in self.camera_names if n in self.poses]
+        """Cameras whose pose relative to the base is known: a fixed camera's measured, a
+        gripper camera's from its mount and the arm's joints."""
+        return [n for n in self.camera_names if n in self.poses or n in self.mounts]
 
     def _camera_T(self, name):
         self._check_camera(name)
-        if name not in self.poses:
-            raise ValueError(f"camera {name!r} is not calibrated; calibrated cameras: {self.calibrated_cameras()}")
-        return self.poses[name]
+        if name in self.poses:
+            return self.poses[name]
+        if name in self.mounts:
+            return self.chain.forward(self._joints()) @ self.mounts[name]
+        raise ValueError(f"camera {name!r} is not calibrated; calibrated cameras: {self.calibrated_cameras()}")
 
     def camera_pose(self, name):
         """4x4 camera-to-base transform T, as nested lists: p_base = T[:3,:3] @ p_cam + T[:3,3].
-        Camera axes are x right, y down, z forward."""
+        Camera axes are x right, y down, z forward. A gripper camera's is where the gripper is
+        now, so it changes with every move."""
         return plain(np.round(self._camera_T(name), 6))
 
     def project(self, name, xyz):
@@ -505,6 +516,26 @@ class Arm:
             raise ValueError(error)
         return q, res_m, res_deg, res_m <= tol_m and res_deg <= tol_deg
 
+    def _grasp(self, pos, rot, seed, free=frozenset(), tol=None):
+        """`rot`, or `rot` turned 180 deg about the fingers when only that turn of it is in
+        reach: the two fingers close symmetrically, so both are the same grasp. Left as is
+        when an angle is free, which the solver already searches."""
+        if free & {"roll", "pitch", "yaw"}:
+            return rot
+        if self._solve(pos, rot, seed, free, tol=tol)[3]:
+            return rot
+        flipped = rot @ FLIP
+        try:
+            reached = self._solve(pos, flipped, seed, free, tol=tol)[3]
+        except ValueError:
+            return rot
+        return flipped if reached else rot
+
+    def _round(self, q):
+        """Joints rounded for the wire, clipped so rounding never pushes one past a limit."""
+        lo, hi = self.limits_deg.T
+        return np.clip(np.round(q, 3), lo, hi)
+
     def _out_of_reach(self, pos, q, res_m, res_deg, free=frozenset(), tol=None):
         tol_m, tol_deg = tol or (self.ik_tol_m, self.ik_tol_deg)
         lo, hi = self.limits_deg.T
@@ -522,13 +553,16 @@ class Arm:
         closest pose found and at_limit says what stops it. Does not move the arm. `seed` (a
         joint vector) is where the search starts; default the current joints. `free` leaves
         pose dimensions unconstrained (as move_to's); the pose then needs "rpy" only for the
-        angles that are not free."""
+        angles that are not free. A pose out of reach whose turn by 180 deg about the fingers
+        (the same two-finger grasp) is in reach is solved turned, and "flipped" is True."""
         free, tol = _free(free), self._tol(tol)
         pos, rot = self._parse_pose(pose, free)
         seed = self._joints() if seed is None else self._vector(seed)
-        q, res_m, res_deg, reached = self._solve(pos, rot, seed, free, tol=tol)
-        return plain({"q": np.round(q, 3), "reached": reached, "residual_m": round(res_m, 5),
-                      "residual_deg": round(res_deg, 2), "at_limit": self._at_limit(q)})
+        grasp = self._grasp(pos, rot, seed, free, tol)
+        q, res_m, res_deg, reached = self._solve(pos, grasp, seed, free, tol=tol)
+        return plain({"q": self._round(q), "reached": reached, "residual_m": round(res_m, 5),
+                      "residual_deg": round(res_deg, 2), "at_limit": self._at_limit(q),
+                      "flipped": grasp is not rot})
 
     def ik_line(self, start, end, n=20, free=None, tol=None):
         """n joint vectors (lists, deg) along the straight line from pose `start` to pose
@@ -536,13 +570,16 @@ class Arm:
         each solved seeded from the one before (the first from the current joints). Raises
         if any point is out of reach, saying how far and which joints are at their limits.
         Does not move the arm. `free` leaves pose dimensions unconstrained and `tol` sets how
-        close each point must be (as move_to's)."""
+        close each point must be (as move_to's). Either end out of reach as asked but in reach
+        turned 180 deg about the fingers (the same two-finger grasp) is taken turned."""
         if isinstance(n, bool) or int(n) != n or n < 2:
             raise ValueError(f"n must be an integer >= 2, got {n!r}")
         free, tol = _free(free), self._tol(tol)
+        seed = self._joints()
         p0, r0 = self._parse_pose(start, free)
         p1, r1 = self._parse_pose(end, free)
-        return plain(self._line(p0, r0, p1, r1, int(n), self._joints(), free, tol))
+        r0, r1 = self._grasp(p0, r0, seed, free, tol), self._grasp(p1, r1, seed, free, tol)
+        return plain(self._line(p0, r0, p1, r1, int(n), seed, free, tol))
 
     def _line(self, p0, r0, p1, r1, n, seed, free=frozenset(), tol=None):
         from scipy.spatial.transform import Rotation, Slerp
@@ -555,7 +592,7 @@ class Arm:
             seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed, free, restarts=0, tol=tol)
             if not reached:
                 raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg, free, tol)}")
-            out.append(np.round(seed, 3))
+            out.append(self._round(seed))
         return out
 
     # motion
@@ -681,7 +718,9 @@ class Arm:
         is the base frame, the turn about the end effector point. One waypoint per cm or 5 deg.
         `free` leaves pose dimensions unconstrained along the way (as move_to's), e.g.
         move_ee([0, 0, 0.1], frame="base", free="rpy") lifts 10 cm however the gripper must turn.
-        `tol` ([metres, degrees]) sets how close each point must be (as move_to's)."""
+        `tol` ([metres, degrees]) sets how close each point must be (as move_to's). An end
+        orientation out of reach whose turn by 180 deg about the fingers is in reach (the same
+        two-finger grasp) is reached turned."""
         if frame not in ("gripper", "base"):
             raise ValueError(f'frame must be "gripper" or "base", got {frame!r}')
         free, tol = _free(free), self._tol(tol)
@@ -691,7 +730,8 @@ class Arm:
         T = self.chain.forward(start)
         p0, r0 = T[:3, 3], T[:3, :3]
         p1, r1 = (p0 + r0 @ d, r0 @ turn) if frame == "gripper" else (p0 + d, turn @ r0)
-        angle = np.degrees(np.arccos(np.clip((np.trace(turn) - 1) / 2, -1.0, 1.0)))
+        r1 = self._grasp(p1, r1, start, free, tol)
+        angle = np.degrees(np.arccos(np.clip((np.trace(r0.T @ r1) - 1) / 2, -1.0, 1.0)))
         n = 1 + max(1, int(np.ceil(np.linalg.norm(d) / 0.01)), int(np.ceil(angle / 5.0)))
         return self.move_joints(self._line(p0, r0, p1, r1, n, start, free, tol)[1:], speed=speed)
 
@@ -716,7 +756,10 @@ class Arm:
         from the current joints, the closest the arm gets with those dimensions free, and the
         legs head for that pose, still free along the way. `tol` = [metres, degrees] is how close
         the goal and every point on the way must be reached, either None for the harness's
-        default (ik_tol_m, ik_tol_deg): tighter for a precise grasp, looser to get near."""
+        default (ik_tol_m, ik_tol_deg): tighter for a precise grasp, looser to get near.
+        A goal orientation out of reach whose turn by 180 deg about the fingers is in reach (the
+        same two-finger grasp, e.g. with wrist_roll at its limit) is reached turned: check the
+        returned rpy."""
         if path not in ("line", "joint"):
             raise ValueError(f'path must be "line" or "joint", got {path!r}')
         if isinstance(approach, bool) or not isinstance(approach, int | float | np.number) \
@@ -732,6 +775,7 @@ class Arm:
         goal = _vector3(pose["xyz"], "pose 'xyz'")
         rot = r0 if pose.get("rpy") is None else self._rotation(pose)
         free, tol = _free(free), self._tol(tol)
+        rot = self._grasp(goal, rot, start, free, tol)
         if free:
             q, res_m, res_deg, reached = self._solve(goal, rot, start, free, tol=tol)
             if not reached:
@@ -760,7 +804,7 @@ class Arm:
                 q, res_m, res_deg, reached = self._solve(p1, r1, q, free, tol=tol)
                 if not reached:
                     raise ValueError(f"the transit's end is {self._out_of_reach(p1, q, res_m, res_deg, free, tol)}")
-                waypoints.append(np.round(q, 3))
+                waypoints.append(self._round(q))
             else:
                 n = 1 + max(1, int(np.ceil(np.linalg.norm(p1 - p) / 0.01)), int(np.ceil(angle / 5.0)))
                 try:
@@ -981,6 +1025,19 @@ PALETTE = [((0, 230, 0), "green"), ((255, 140, 0), "orange"), ((40, 120, 255), "
            ((255, 40, 40), "red"), ((150, 90, 255), "purple")]
 EFFECTOR_COLOURS = {"ee": ((255, 0, 255), "magenta"), "approach": ((255, 255, 0), "yellow"),
                     "fingertips": ((0, 255, 255), "cyan")}
+
+
+def mount_pose(pos, lookat, up):
+    """4x4 camera-to-link transform (camera axes x right, y down, z forward) of a camera at `pos`
+    looking at `lookat` with `up` roughly up in its image, all in the link's frame."""
+    z = np.subtract(lookat, pos).astype(float)
+    z /= np.linalg.norm(z)
+    x = np.cross(z, up)
+    x /= np.linalg.norm(x)
+    T = np.eye(4)
+    T[:3, :3] = np.stack([x, np.cross(z, x), z], axis=1)
+    T[:3, 3] = pos
+    return T
 
 
 def _axis(T, spec):

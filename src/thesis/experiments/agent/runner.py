@@ -124,7 +124,7 @@ def partial_string(args, key="code"):
 
 def read_stream(resp, on_delta):
     """An OpenAI chat-completion stream read into the non-streamed response's shape, with
-    `on_delta(style, text)` called for each piece of reasoning, text and code."""
+    `on_delta(style, text)` called for each piece of reasoning, text, intent and code."""
     content, reasoning, calls, finish, usage, timings = [], [], {}, None, None, None
     sent_code = sent_intent = 0
     for raw in resp:
@@ -157,7 +157,7 @@ def read_stream(resp, on_delta):
                 if slot["function"]["name"] == "execute_code":
                     intent = partial_string(slot["function"]["arguments"], "intent")
                     if len(intent) > sent_intent:
-                        on_delta("content", intent[sent_intent:])
+                        on_delta("intent", intent[sent_intent:])
                         sent_intent = len(intent)
                     code = partial_string(slot["function"]["arguments"])
                     if len(code) > sent_code:

@@ -29,3 +29,4 @@ weights/
 src/thesis/scripts/b601/.env
 configs/calibration/cameras.yaml
 configs/calibration/*_stereo.conf
+configs/calibration/*_lens.yaml

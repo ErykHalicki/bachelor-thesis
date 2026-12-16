@@ -54,3 +54,23 @@ def test_fit_recovers_a_known_pair_and_the_conf_loads(tmp_path):
     stereo = Stereo.from_zed_conf(path, *SIZE, matcher="sgbm")
     assert abs(stereo.baseline - BASELINE) < 3e-4
     assert abs(stereo.K[0, 0] - K[0, 0]) < 3
+
+
+def test_one_camera_capture_and_fit_recover_a_known_lens_and_the_yaml_loads(tmp_path):
+    import pytest
+
+    capture = charuco.Capture(SIZE, target=1, coverage=0.0, eyes=1)
+    left, _ = next(views(1))
+    assert [capture.step(left) for _ in range(3)][-1] == "kept view 1"
+    assert capture.step(np.full_like(left, 255)) == "board not seen"
+    det = charuco.detector()
+    seen = [(charuco.detect(det, a), None) for a, _ in views(14)]
+    result = charuco.fit_mono(seen, SQUARE, SIZE)
+    assert result["views"] >= 12 and result["rms"] < 0.5
+    np.testing.assert_allclose(result["K"], K, atol=4)
+    path = tmp_path / "wrist_cam_lens.yaml"
+    path.write_text(charuco.lens_yaml(result["K"], result["D"], SIZE, "test"))
+    K2, D2 = charuco.read_lens_yaml(path, SIZE)
+    np.testing.assert_allclose(K2, result["K"]) and np.testing.assert_allclose(D2, result["D"])
+    with pytest.raises(ValueError, match="fitted at"):
+        charuco.read_lens_yaml(path, (640, 360))

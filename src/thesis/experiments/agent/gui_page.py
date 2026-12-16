@@ -62,6 +62,7 @@ details summary { cursor: pointer; font-weight: 600; }
 .entry.code pre, .entry.result pre { margin: 3px 0 0; padding: 6px 8px; background: var(--green-tint); border-radius: 4px;
        white-space: pre-wrap; font: inherit; }
 .entry.result pre { background: #f6f6f6; }
+.entry .intent { margin: 3px 0 0; padding: 6px 8px; background: var(--lavender-tint); border-radius: 4px; }
 .entry.result pre.err { background: var(--pink-tint); }
 .entry.ep { background: var(--lavender-tint); padding: 6px 8px; border-radius: 4px; }
 .entry .imgs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
@@ -446,7 +447,7 @@ function addEntry(e) {
     if (!streamBox) { streamBox = el("div", "entry"); streamBox.appendChild(el("div", "who", "streaming")); T.appendChild(streamBox); }
     let last = streamBox.lastChild;
     if (!last || last.dataset.style !== e.style) {
-      last = el(e.style === "code" ? "pre" : "div", e.style === "reasoning" ? "reasoning" : null); last.dataset.style = e.style; streamBox.appendChild(last);
+      last = el(e.style === "code" ? "pre" : "div", e.style === "reasoning" || e.style === "intent" ? e.style : null); last.dataset.style = e.style; streamBox.appendChild(last);
     }
     last.textContent += e.text;
   } else if (e.kind === "message") {
@@ -458,7 +459,7 @@ function addEntry(e) {
   } else if (e.kind === "code") {
     dropStream();
     node = el("div", "entry code"); node.appendChild(el("div", "who", "code"));
-    if (e.intent) node.appendChild(el("div", null, e.intent));
+    if (e.intent) node.appendChild(el("div", "intent", e.intent));
     node.appendChild(el("pre", null, e.code));
   } else if (e.kind === "result") {
     node = el("div", "entry result"); node.appendChild(el("div", "who", "result"));
@@ -611,7 +612,10 @@ function lensText(st) {
     (st.running ? ` - ${st.message}` : (st.done ? " - enough: fit it" : " - stopped")) +
     (st.missing && st.missing.length && !st.fit ? `; still needed near: ${st.missing.join(", ")}` : "") +
     ` (square ${st.square_mm} mm)`;
-  if (st.fit) {
+  if (st.fit && st.fit.fov_deg) {
+    const f = st.fit;
+    text += ` | fit: ${f.views} views (${f.dropped} dropped), rms ${f.rms} px, field of view ${f.fov_deg[0]} x ${f.fov_deg[1]} deg`;
+  } else if (st.fit) {
     const f = st.fit, rows = f.row_error;
     text += ` | fit: ${f.pairs} pairs (${f.dropped} dropped), stereo rms ${f.rms} px, baseline ${f.baseline_mm} mm, ` +
       `rectified row error median/p90 ${rows.fit[0]}/${rows.fit[1]} px` + (rows.start ? ` (current calibration ${rows.start[0]}/${rows.start[1]} px)` : "");

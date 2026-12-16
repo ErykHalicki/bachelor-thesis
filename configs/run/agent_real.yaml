@@ -12,9 +12,6 @@ defaults:
   - _self_
 agent:
   cameras: [zed_left, wrist_cam]
-  camera_notes:                # where the cameras sit now, in words; update when one moves
-    zed_left: above the arm and a little to its right, facing the way the arm faces and tilted down
-    wrist_cam: on the gripper behind the fingers, looking along them toward their tips, and moving with the gripper
   show_max_side: 640           # the ZED runs at 1280x720: the model's views are half of it, and arm.show crops get its native pixels
   record_max_side: 640         # and so is what gets recorded (the wrist camera is 640x360 already)
   keepout:                     # the ZED and its mount: 10 cm around the camera (at -0.02, -0.336, 0.565 after levelling), down to the table

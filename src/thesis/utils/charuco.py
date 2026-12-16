@@ -1,12 +1,12 @@
-"""Stereo (lens) calibration of a camera pair with a ChArUco board shown full screen on a
-laptop: the board, finding it in a frame, choosing which pairs to keep while it is moved
-around, and the fit. The agent harness runs a Capture on its own frames
+"""Lens calibration of a stereo pair or a single camera with a ChArUco board shown full screen
+on a laptop: the board, finding it in a frame, choosing which views to keep while it is moved
+around, and the fit (fit for a pair, fit_mono for one camera). The agent harness runs a Capture on its own frames
 (Harness.lens_calibration, the GUI's lens card), so nothing else has to open the camera.
 
 The board is drawn at SQUARE_CSS CSS pixels a square, so its size in mm is SQUARE_CSS times
 the screen's width in mm over its width in CSS pixels. The result is written in the layout of
 a ZED factory .conf (one resolution's sections), in the R, T convention
-thesis.utils.stereo.Stereo.from_zed_conf reads.
+thesis.utils.stereo.Stereo.from_zed_conf reads; a single camera's as lens_yaml's YAML.
 """
 
 import cv2
@@ -54,18 +54,21 @@ REGIONS = {(r, c): f"{['top', 'middle', 'bottom'][r]}-{['left', 'centre', 'right
 
 
 class Capture:
-    """Keeps a pair whenever the board, seen by both eyes, has held still (corners moving at
+    """Keeps a pair (with `eyes=1`, one camera's view: right is then None) whenever the board,
+    seen by every eye, has held still (corners moving at
     most `still_px` between looks; 2.5 px at 1280 wide by default, as steady as a hand holds a
     laptop) for two looks in a row somewhere new (its corners at least `new_px` from every kept pair's), and tracks which
     cells of a 9x6 grid over each eye have held a corner. Done at `target` pairs and
     `coverage` of the grid."""
 
-    def __init__(self, size, target=30, coverage=0.85, still_px=None, new_px=None):
-        self.size, self.target, self.min_coverage = tuple(size), int(target), float(coverage)
+    def __init__(self, size, target=30, coverage=0.85, still_px=None, new_px=None, eyes=2):
+        if eyes not in (1, 2):
+            raise ValueError(f"eyes is 1 (one camera) or 2 (a stereo pair), got {eyes!r}")
+        self.size, self.target, self.min_coverage, self.eyes = tuple(size), int(target), float(coverage), eyes
         self.still_px = float(still_px) if still_px is not None else 2.5 * size[0] / 1280
         self.new_px = float(new_px) if new_px is not None else 60.0 * size[0] / 1280
         self.det, self.pairs, self.previous, self.still = detector(), [], {}, 0
-        self.cells = {"left": np.zeros((6, 9), bool), "right": np.zeros((6, 9), bool)}
+        self.cells = {eye: np.zeros((6, 9), bool) for eye in ("left", "right")[:eyes]}
         self.message = "show the board to the camera"
 
     def coverage(self):
@@ -79,15 +82,16 @@ class Capture:
     def done(self):
         return len(self.pairs) >= self.target and self.coverage() >= self.min_coverage
 
-    def step(self, left, right):
-        """Look at one stereo pair; keep it if it qualifies. Returns the message to show."""
-        dl, dr = detect(self.det, left), detect(self.det, right)
-        seen = len(set(dl) & set(dr)) >= MIN_CORNERS
+    def step(self, left, right=None):
+        """Look at one stereo pair (or one view); keep it if it qualifies. Returns the message to show."""
+        dl = detect(self.det, left)
+        dr = detect(self.det, right) if self.eyes == 2 else None
+        seen = len(set(dl) & set(dr) if dr is not None else dl) >= MIN_CORNERS
         still = seen and _shift(dl, self.previous) <= self.still_px
         self.previous, self.still = dl, (self.still + 1 if still else 0)
         near = min((_shift(dl, kept) for kept, _ in self.pairs), default=np.inf)
         if not seen:
-            self.message = "board not seen by both eyes"
+            self.message = "board not seen by both eyes" if self.eyes == 2 else "board not seen"
         elif near < self.new_px:
             self.message = "move the board somewhere new or tilt it"
         elif self.still < 2:
@@ -95,11 +99,11 @@ class Capture:
         else:
             self.pairs.append((dl, dr))
             w, h = self.size
-            for eye, found in (("left", dl), ("right", dr)):
+            for eye, found in zip(self.cells, (dl, dr)):
                 for u, v in found.values():
                     self.cells[eye][min(5, int(v / h * 6)), min(8, int(u / w * 9))] = True
             self.still = 0
-            self.message = f"kept pair {len(self.pairs)}"
+            self.message = f"kept {'pair' if self.eyes == 2 else 'view'} {len(self.pairs)}"
         return self.message
 
     def status(self):
@@ -154,6 +158,61 @@ def fit(pairs, square_m, size, start=None):
             "baseline_mm": round(float(-T[0, 0] * 1000), 2),
             "row_error": {"start": _row_error(start, L, Rr, size) if start is not None else None,
                           "fit": _row_error(calib, L, Rr, size)}}
+
+
+def fit_mono(views, square_m, size, start=None):
+    """Calibrate one camera from Capture.pairs (eyes=1: (corners, None)), with the board's
+    squares `square_m` metres. `start` (K, D) seeds the fit. Views whose error is over three
+    times the median are dropped and the fit redone once. Returns {"K", "D": OpenCV's five
+    coefficients, "rms", "views", "dropped", "fov_deg": [horizontal, vertical] of the fitted
+    pinhole}."""
+    ref = board(float(square_m))
+    obj, img = [], []
+    for found, _ in views:
+        ids = sorted(found)
+        pts = np.array([found[i] for i in ids], np.float32).reshape(-1, 1, 2)
+        o, _ = ref.matchImagePoints(pts, np.array(ids).reshape(-1, 1))
+        obj.append(o.astype(np.float32))
+        img.append(pts)
+    if len(obj) < 8:
+        raise ValueError(f"{len(obj)} views is too few to calibrate; keep at least 8")
+    crit = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-9)
+    K0 = None if start is None else np.array(start[0], float)
+    D0 = None if start is None else np.array(start[1], float).reshape(1, -1)
+    flags = cv2.CALIB_USE_INTRINSIC_GUESS if start is not None else 0
+    keep = list(range(len(obj)))
+    for attempt in range(2):
+        rms, K, D, _, _, _, _, per_view = cv2.calibrateCameraExtended(
+            [obj[i] for i in keep], [img[i] for i in keep], tuple(size), K0, D0, flags=flags, criteria=crit)
+        worst = per_view.ravel()
+        bad = worst > max(3 * np.median(worst), 0.5)
+        if attempt or not bad.any():
+            break
+        keep = [k for k, b in zip(keep, bad) if not b]
+    w, h = size
+    fov = [round(float(np.degrees(2 * np.arctan(n / 2 / f))), 2) for n, f in ((w, K[0, 0]), (h, K[1, 1]))]
+    return {"K": K, "D": D.ravel()[:5], "rms": round(float(rms), 3), "views": len(keep),
+            "dropped": len(obj) - len(keep), "fov_deg": fov}
+
+
+def lens_yaml(K, D, size, note=""):
+    """One camera's fit as YAML: size [w, h], K (3x3), D (OpenCV's five coefficients)."""
+    lines = [f"# {line}" for line in str(note).splitlines()]
+    lines += [f"size: [{int(size[0])}, {int(size[1])}]",
+              "K: [" + ", ".join("[" + ", ".join(_num(v) for v in row) + "]" for row in np.asarray(K, float)) + "]",
+              "D: [" + ", ".join(_num(v) for v in np.asarray(D, float).ravel()) + "]"]
+    return "\n".join(lines) + "\n"
+
+
+def read_lens_yaml(path, size):
+    """(K, D) from lens_yaml's file, for a camera running at `size` (w, h); raises if the file
+    was fitted at another size."""
+    import yaml
+
+    data = yaml.safe_load(open(path).read())
+    if tuple(data["size"]) != tuple(size):
+        raise ValueError(f"{path} was fitted at {data['size']}, the camera runs at {list(size)}")
+    return np.array(data["K"], float), np.array(data["D"], float)
 
 
 def _num(x):

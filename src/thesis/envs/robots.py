@@ -33,6 +33,7 @@ def decode_robot_config(raw):
     raw = dict(raw)
     # the kinematic chains an embodiment declares are read by whoever steers them, not by lerobot
     raw.pop("effectors", None)
+    raw.pop("hardware_notes", None)  # words for the agent harness's model (experiments/agent/server.py)
     raw.pop("stereo", None)
     if raw.get("twin"):
         # `twin: {shadow, pacing, log_path}` on any robot config makes it a twin's primary
