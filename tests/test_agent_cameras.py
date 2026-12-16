@@ -2,12 +2,13 @@
 points, intrinsics, and for a calibrated camera (agent.camera_poses) its pose, base-frame points,
 projection and pixel rays."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from thesis.experiments.agent.api import SYSTEM_PROMPT
+from thesis.experiments.agent.api import EXECUTE_CODE_SCHEMA, SYSTEM_PROMPT
 from thesis.experiments.agent.arm import Arm, to_rgb
 from thesis.experiments.agent.server import Harness
 from thesis.utils.stereo import Stereo
@@ -147,7 +148,8 @@ def test_velocity_and_torque_come_from_the_motors():
 
 def test_limits_list_the_joints_the_workspace_and_the_speed():
     arm = make_arm({})
-    assert arm.limits() == {"joints": {"a": [-180.0, 180.0]}, "workspace": {}, "speed_deg_s": 45.0}
+    assert arm.limits() == {"joints": {"a": [-180.0, 180.0]}, "workspace": {}, "speed_deg_s": 45.0,
+                            "tol": [arm.ik_tol_m, arm.ik_tol_deg]}
 
 
 def test_show_takes_any_image_array():
@@ -235,3 +237,18 @@ def test_call_views_true_returns_the_views_even_when_nothing_moved():
     out = Harness.execute_code(_calling_harness(call_views=True, moved=False), "print('ok')")
     assert [i["label"] for i in out["images"]][1:] == ["zed_left after the call (672x376)",
                                                        "wrist_cam after the call (640x376)"]
+
+
+def test_a_calls_intent_is_recorded_before_its_code_and_a_missing_one_is_asked_for():
+    rows, live = [], []
+    fake = _calling_harness()
+    fake.controller.enqueue_events = rows.extend
+    fake._live = live.append
+    out = Harness.execute_code(fake, "print('ok')", None, "The cup is upright. I'll look first.")
+    args = json.loads(rows[0]["tool_calls"][0]["function"]["arguments"])
+    assert list(args) == ["intent", "code"] and args["intent"] == "The cup is upright. I'll look first."
+    assert live[0]["intent"] == "The cup is upright. I'll look first."
+    assert "intent" not in out["output"]
+    assert "takes an \"intent\"" in Harness.execute_code(_calling_harness(), "print('ok')", None, "  ")["output"]
+    assert "intent" not in Harness.execute_code(_calling_harness(), "print('ok')")["output"]
+    assert EXECUTE_CODE_SCHEMA["function"]["parameters"]["required"] == ["intent", "code"]

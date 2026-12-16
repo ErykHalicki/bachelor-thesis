@@ -79,13 +79,34 @@ def test_ik_gives_the_closest_pose_and_what_stops_it(arm):
     near = arm.ik({"xyz": [0.26, 0.0, 0.15], "rpy": down})
     assert near["reached"] and near["residual_m"] < 1e-3 and near["at_limit"] == []
     high = arm.ik({"xyz": [0.26, 0.0, 0.27], "rpy": down})
-    assert not high["reached"] and high["residual_m"] > 0.01 and "wrist_flex" in high["at_limit"]
+    assert not high["reached"] and high["residual_deg"] > arm.ik_tol_deg and "wrist_flex" in high["at_limit"]
 
 
 def test_a_pose_within_the_tolerance_counts_as_reached(arm):
-    edge = arm.ik({"xyz": [0.26, 0.0, 0.20], "rpy": [0, 90, 0]})
-    assert edge["reached"] and 1e-3 < edge["residual_m"] <= arm.ik_tol_m, "2 mm off at the wrist's limit still counts"
-    assert not arm.ik({"xyz": [0.26, 0.0, 0.206], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
+    edge = arm.ik({"xyz": [0.26, 0.0, 0.24], "rpy": [0, 90, 0]})
+    assert edge["reached"] and 0.01 < edge["residual_m"] <= arm.ik_tol_m, "3 cm off at the wrist's limit still counts"
+    assert not arm.ik({"xyz": [0.26, 0.0, 0.25], "rpy": [0, 90, 0]}, seed=edge["q"])["reached"]
+
+
+def test_tol_overrides_the_default_for_one_call(arm):
+    pose = {"xyz": [0.26, 0.0, 0.24], "rpy": [0, 90, 0]}
+    assert arm.ik(pose)["reached"]
+    tight = arm.ik(pose, tol=[0.005, 1])
+    assert not tight["reached"]
+    # the solver trades position for orientation at the tolerances' ratio: a loose angle buys position
+    loose_angle = arm.ik({"xyz": [0.26, 0.0, 0.27], "rpy": [0, 90, 0]}, tol=[None, 20])
+    assert loose_angle["reached"] and loose_angle["residual_m"] < 0.01 and loose_angle["residual_deg"] > 5
+    with pytest.raises(ValueError, match=r"tolerance 0\.5 cm and 1\.0 deg; tol="):
+        arm.move_to(pose, tol=[0.005, 1])
+    assert arm.controller.played == []
+    arm.move_to(pose)
+    assert arm.controller.played
+
+
+@pytest.mark.parametrize("tol", [[0.01], "x", [0, 5], [0.01, -1]])
+def test_a_bad_tol_is_refused(arm, tol):
+    with pytest.raises(ValueError, match="tol must be"):
+        arm.ik({"xyz": [0.26, 0.0, 0.15], "rpy": [0, 90, 0]}, tol=tol)
 
 
 @pytest.mark.parametrize("free", [None, "yaw"])
@@ -93,7 +114,8 @@ def test_a_far_miss_from_a_bad_seed_reports_the_true_closest_pose(arm, free):
     """Fingers down over a cup 0.49 m out, seeded from the arm stretched forward: the target is
     just out of reach (wrist_flex at its limit), not 30 cm away with the base turned round."""
     forward = arm.chain.closest([0.2586, -0.0012, 0.2128], rpy_matrix(0, 0, 0), np.zeros(6))[0]
-    far = arm.ik({"xyz": [0.4373, -0.2304, 0.1184], "rpy": [0, 90, 0]}, seed=forward.tolist(), free=free)
+    far = arm.ik({"xyz": [0.4373, -0.2304, 0.1184], "rpy": [0, 90, 0]}, seed=forward.tolist(), free=free,
+                 tol=[0.005, 1])
     assert not far["reached"] and far["residual_m"] < 0.02 and far["residual_deg"] < 10
     assert "wrist_flex" in far["at_limit"]
 

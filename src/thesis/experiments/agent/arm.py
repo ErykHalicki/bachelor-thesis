@@ -170,8 +170,8 @@ class Arm:
         self.max_wait_s = float(opts.get("max_wait_s", 30.0))
         self.show_max_side = int(opts.get("show_max_side", 672))
         self.show_per_call = int(opts.get("show_per_call", 4))
-        self.ik_tol_m = float(opts.get("ik_tol_m", 0.005))
-        self.ik_tol_deg = float(opts.get("ik_tol_deg", 1.0))
+        self.ik_tol_m = float(opts.get("ik_tol_m", 0.03))
+        self.ik_tol_deg = float(opts.get("ik_tol_deg", 5.0))
         self.poses = self._camera_poses(opts.get("camera_poses") or {})
         self.begin_call()
 
@@ -256,10 +256,11 @@ class Arm:
     def limits(self):
         """{"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m} (the box the
         end effector's position must stay in; not every orientation reaches all of it),
-        "speed_deg_s": the joint speed of a move at speed=1}."""
+        "speed_deg_s": the joint speed of a move at speed=1, "tol": the default [metres, degrees] a
+        pose must be reached within (a move's or ik's `tol` overrides it)}."""
         return plain({"joints": {n: [round(float(a), 2), round(float(b), 2)] for n, (a, b) in zip(self.names, self.limits_deg)},
                       "workspace": {axis: list(box) for axis, box in self.workspace.items()},
-                      "speed_deg_s": self.max_speed})
+                      "speed_deg_s": self.max_speed, "tol": [self.ik_tol_m, self.ik_tol_deg]})
 
     def _motor_values(self, suffix, what):
         obs = self._observation()[0]
@@ -472,56 +473,78 @@ class Arm:
         lo, hi = self.limits_deg.T
         return [n for n, v, a, b in zip(self.names, q, lo, hi) if v - a < 1.0 or b - v < 1.0]
 
-    def _solve(self, pos, rot, seed, free=frozenset(), restarts=16):
+    def _tol(self, tol):
+        """(metres, degrees) a pose must be reached within: `tol` is None (the harness's
+        ik_tol_m and ik_tol_deg) or [metres, degrees], either of which may be None to keep
+        the harness's."""
+        if tol is None:
+            return self.ik_tol_m, self.ik_tol_deg
+        try:
+            m, deg = tol
+            m = self.ik_tol_m if m is None else float(m)
+            deg = self.ik_tol_deg if deg is None else float(deg)
+        except (TypeError, ValueError):
+            raise ValueError(f"tol must be [metres, degrees] (either may be None for the default), got {tol!r}") from None
+        if not (np.isfinite(m) and np.isfinite(deg) and m > 0 and deg > 0):
+            raise ValueError(f"tol must be two positive numbers [metres, degrees], got {tol!r}")
+        return m, deg
+
+    def _solve(self, pos, rot, seed, free=frozenset(), restarts=16, tol=None):
         """(joints, residual m, residual deg, reached): the closest the arm gets to the pose
-        from `seed`, leaving the `free` dimensions unconstrained, reached when within
-        ik_tol_m and ik_tol_deg. The solver trades position for orientation error at the
-        tolerances' ratio, so a miss is spread over both as the reached test weighs them.
-        A miss from `seed` is retried from `restarts` random seeds (Chain.closest)."""
+        from `seed`, leaving the `free` dimensions unconstrained, reached when within `tol`
+        (metres, degrees; default ik_tol_m and ik_tol_deg). The solver trades position for
+        orientation error at the tolerances' ratio, so a miss is spread over both as the
+        reached test weighs them. A miss from `seed` is retried from `restarts` random seeds
+        (Chain.closest)."""
+        tol_m, tol_deg = tol or (self.ik_tol_m, self.ik_tol_deg)
         q, res_m, res_rad = self.chain.closest(pos, rot, seed, free=free, restarts=restarts,
-                                               rot_weight=self.ik_tol_m / np.radians(self.ik_tol_deg))
+                                               rot_weight=tol_m / np.radians(tol_deg))
         res_deg = float(np.degrees(res_rad))
         error = self._keepout_error(q, f"the pose at xyz {np.round(pos, 4).tolist()}")
         if error:
             raise ValueError(error)
-        return q, res_m, res_deg, res_m <= self.ik_tol_m and res_deg <= self.ik_tol_deg
+        return q, res_m, res_deg, res_m <= tol_m and res_deg <= tol_deg
 
-    def _out_of_reach(self, pos, q, res_m, res_deg, free=frozenset()):
+    def _out_of_reach(self, pos, q, res_m, res_deg, free=frozenset(), tol=None):
+        tol_m, tol_deg = tol or (self.ik_tol_m, self.ik_tol_deg)
         lo, hi = self.limits_deg.T
         limits = [f"{n} at its limit ({a if v - a < 1.0 else b:.1f})" for n, v, a, b in zip(self.names, q, lo, hi)
                   if v - a < 1.0 or b - v < 1.0]
         return (f"out of reach: the closest the arm gets to xyz {np.round(pos, 4).tolist()} at that orientation"
                 f"{' (' + ', '.join(sorted(free)) + ' free)' if free else ''} is "
-                f"{res_m * 100:.1f} cm and {res_deg:.1f} deg off" + (f", with {', '.join(limits)}" if limits else ""))
+                f"{res_m * 100:.1f} cm and {res_deg:.1f} deg off" + (f", with {', '.join(limits)}" if limits else "")
+                + f" (tolerance {tol_m * 100:.1f} cm and {tol_deg:.1f} deg; tol=[metres, degrees] changes it)")
 
-    def ik(self, pose, seed=None, free=None):
+    def ik(self, pose, seed=None, free=None, tol=None):
         """The closest the arm gets to `pose`: {"q": [deg], "reached": bool, "residual_m",
         "residual_deg", "at_limit": [joint names within 1 deg of a limit]}. reached is True
-        within ik_tol_m and ik_tol_deg; otherwise q is the closest pose found and at_limit says
-        what stops it. Does not move the arm. `seed` (a joint vector) is where the search
-        starts; default the current joints. `free` leaves pose dimensions unconstrained (as
-        move_to's); the pose then needs "rpy" only for the angles that are not free."""
-        free = _free(free)
+        within `tol` ([metres, degrees]; default ik_tol_m and ik_tol_deg); otherwise q is the
+        closest pose found and at_limit says what stops it. Does not move the arm. `seed` (a
+        joint vector) is where the search starts; default the current joints. `free` leaves
+        pose dimensions unconstrained (as move_to's); the pose then needs "rpy" only for the
+        angles that are not free."""
+        free, tol = _free(free), self._tol(tol)
         pos, rot = self._parse_pose(pose, free)
         seed = self._joints() if seed is None else self._vector(seed)
-        q, res_m, res_deg, reached = self._solve(pos, rot, seed, free)
+        q, res_m, res_deg, reached = self._solve(pos, rot, seed, free, tol=tol)
         return plain({"q": np.round(q, 3), "reached": reached, "residual_m": round(res_m, 5),
                       "residual_deg": round(res_deg, 2), "at_limit": self._at_limit(q)})
 
-    def ik_line(self, start, end, n=20, free=None):
+    def ik_line(self, start, end, n=20, free=None, tol=None):
         """n joint vectors (lists, deg) along the straight line from pose `start` to pose
         `end`, endpoints included: positions interpolated linearly, orientation by slerp,
         each solved seeded from the one before (the first from the current joints). Raises
         if any point is out of reach, saying how far and which joints are at their limits.
-        Does not move the arm. `free` leaves pose dimensions unconstrained (as move_to's)."""
+        Does not move the arm. `free` leaves pose dimensions unconstrained and `tol` sets how
+        close each point must be (as move_to's)."""
         if isinstance(n, bool) or int(n) != n or n < 2:
             raise ValueError(f"n must be an integer >= 2, got {n!r}")
-        free = _free(free)
+        free, tol = _free(free), self._tol(tol)
         p0, r0 = self._parse_pose(start, free)
         p1, r1 = self._parse_pose(end, free)
-        return plain(self._line(p0, r0, p1, r1, int(n), self._joints(), free))
+        return plain(self._line(p0, r0, p1, r1, int(n), self._joints(), free, tol))
 
-    def _line(self, p0, r0, p1, r1, n, seed, free=frozenset()):
+    def _line(self, p0, r0, p1, r1, n, seed, free=frozenset(), tol=None):
         from scipy.spatial.transform import Rotation, Slerp
 
         slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([r0, r1])))
@@ -529,9 +552,9 @@ class Arm:
         for i, s in enumerate(np.linspace(0.0, 1.0, n)):
             pos = p0 + s * (p1 - p0)
             # no restarts along a line: one could land on another arm configuration mid-line
-            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed, free, restarts=0)
+            seed, res_m, res_deg, reached = self._solve(pos, slerp([s]).as_matrix()[0], seed, free, restarts=0, tol=tol)
             if not reached:
-                raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg, free)}")
+                raise ValueError(f"point {i} of {n} on the line is {self._out_of_reach(pos, seed, res_m, res_deg, free, tol)}")
             out.append(np.round(seed, 3))
         return out
 
@@ -650,17 +673,18 @@ class Arm:
         ticks += [ticks[-1]] * int(round(self.settle_s * self.fps))
         return self._execute(ticks)
 
-    def move_ee(self, dxyz=(0.0, 0.0, 0.0), drpy=(0.0, 0.0, 0.0), frame="gripper", speed=None, free=None):
+    def move_ee(self, dxyz=(0.0, 0.0, 0.0), drpy=(0.0, 0.0, 0.0), frame="gripper", speed=None, free=None, tol=None):
         """Step the end effector from where it was commanded to be, in a straight line by `dxyz` (m) while
         turning it by `drpy` (deg; roll, pitch, yaw about the frame's x, y, z), blocking until the
         commanded motion is done; returns arm.state(). Frame "gripper" is the gripper's own (x along the fingers
         toward their tips, y the way they close, z = x cross y) and turns with it; frame "base"
         is the base frame, the turn about the end effector point. One waypoint per cm or 5 deg.
         `free` leaves pose dimensions unconstrained along the way (as move_to's), e.g.
-        move_ee([0, 0, 0.1], frame="base", free="rpy") lifts 10 cm however the gripper must turn."""
+        move_ee([0, 0, 0.1], frame="base", free="rpy") lifts 10 cm however the gripper must turn.
+        `tol` ([metres, degrees]) sets how close each point must be (as move_to's)."""
         if frame not in ("gripper", "base"):
             raise ValueError(f'frame must be "gripper" or "base", got {frame!r}')
-        free = _free(free)
+        free, tol = _free(free), self._tol(tol)
         d = _vector3(dxyz, "dxyz")
         turn = rpy_matrix(*np.radians(_vector3(drpy, "drpy")))
         start = self._commanded_joints()
@@ -669,9 +693,9 @@ class Arm:
         p1, r1 = (p0 + r0 @ d, r0 @ turn) if frame == "gripper" else (p0 + d, turn @ r0)
         angle = np.degrees(np.arccos(np.clip((np.trace(turn) - 1) / 2, -1.0, 1.0)))
         n = 1 + max(1, int(np.ceil(np.linalg.norm(d) / 0.01)), int(np.ceil(angle / 5.0)))
-        return self.move_joints(self._line(p0, r0, p1, r1, n, start, free)[1:], speed=speed)
+        return self.move_joints(self._line(p0, r0, p1, r1, n, start, free, tol)[1:], speed=speed)
 
-    def move_to(self, pose, path="line", approach=0.0, clearance=None, speed=None, free=None):
+    def move_to(self, pose, path="line", approach=0.0, clearance=None, speed=None, free=None, tol=None):
         """Move the end effector to `pose` in one motion, blocking until the commanded motion is
         done; returns arm.state(). Leaving "rpy" out of the pose keeps the commanded orientation.
         The motion is a chain of legs from where the arm was commanded to be:
@@ -690,7 +714,9 @@ class Arm:
         "yaw" (or "xyz", "rpy" for all three), e.g. free="rpy" to reach a position however the
         gripper must turn, or free="yaw" to keep only roll and pitch. The goal is solved first
         from the current joints, the closest the arm gets with those dimensions free, and the
-        legs head for that pose, still free along the way."""
+        legs head for that pose, still free along the way. `tol` = [metres, degrees] is how close
+        the goal and every point on the way must be reached, either None for the harness's
+        default (ik_tol_m, ik_tol_deg): tighter for a precise grasp, looser to get near."""
         if path not in ("line", "joint"):
             raise ValueError(f'path must be "line" or "joint", got {path!r}')
         if isinstance(approach, bool) or not isinstance(approach, int | float | np.number) \
@@ -705,11 +731,11 @@ class Arm:
         _check_pose(pose)
         goal = _vector3(pose["xyz"], "pose 'xyz'")
         rot = r0 if pose.get("rpy") is None else self._rotation(pose)
-        free = _free(free)
+        free, tol = _free(free), self._tol(tol)
         if free:
-            q, res_m, res_deg, reached = self._solve(goal, rot, start, free)
+            q, res_m, res_deg, reached = self._solve(goal, rot, start, free, tol=tol)
             if not reached:
-                raise ValueError(f"the goal is {self._out_of_reach(goal, q, res_m, res_deg, free)}")
+                raise ValueError(f"the goal is {self._out_of_reach(goal, q, res_m, res_deg, free, tol)}")
             T = self.chain.forward(q)
             goal, rot = T[:3, 3], T[:3, :3]
         pre = goal - float(approach) * rot[:, 0]
@@ -731,14 +757,14 @@ class Arm:
             if np.linalg.norm(p1 - p) < 1e-6 and angle < 1e-3:
                 continue
             if name == "transit" and path == "joint":
-                q, res_m, res_deg, reached = self._solve(p1, r1, q, free)
+                q, res_m, res_deg, reached = self._solve(p1, r1, q, free, tol=tol)
                 if not reached:
-                    raise ValueError(f"the transit's end is {self._out_of_reach(p1, q, res_m, res_deg, free)}")
+                    raise ValueError(f"the transit's end is {self._out_of_reach(p1, q, res_m, res_deg, free, tol)}")
                 waypoints.append(np.round(q, 3))
             else:
                 n = 1 + max(1, int(np.ceil(np.linalg.norm(p1 - p) / 0.01)), int(np.ceil(angle / 5.0)))
                 try:
-                    line = self._line(p, r, p1, r1, n, q, free)[1:]
+                    line = self._line(p, r, p1, r1, n, q, free, tol)[1:]
                 except ValueError as err:
                     raise ValueError(f"the {name} leg: {err}") from None
                 waypoints += line

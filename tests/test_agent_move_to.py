@@ -136,10 +136,10 @@ def test_a_lift_that_keeps_the_orientation_is_out_of_reach_and_free_rpy_makes_it
     arm.move_to(target)
     p, r = pose(arm)
     with pytest.raises(ValueError, match="out of reach"):
-        arm.move_ee([0, 0, 0.1], frame="base")
-    arm.move_ee([0, 0, 0.1], frame="base", free="rpy")
+        arm.move_ee([0, 0, 0.15], frame="base")
+    arm.move_ee([0, 0, 0.15], frame="base", free="rpy")
     p1, r1 = pose(arm)
-    np.testing.assert_allclose(p1, p + [0, 0, 0.1], atol=3e-3)
+    np.testing.assert_allclose(p1, p + [0, 0, 0.15], atol=3e-3)
     assert np.degrees(np.arccos(np.clip((np.trace(r.T @ r1) - 1) / 2, -1, 1))) > 3
 
 

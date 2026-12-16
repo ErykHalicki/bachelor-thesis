@@ -115,7 +115,8 @@ arm.state()                       {"joints": {name: deg} as measured, "gripper":
                                   "end_effector": pose}
 arm.limits()                      {"joints": {name: [min, max] deg}, "workspace": {axis: [min, max] m}, the box
                                   the end effector's position must stay in (not every orientation reaches all
-                                  of it), "speed_deg_s": the joint speed of a move at speed=1}
+                                  of it), "speed_deg_s": the joint speed of a move at speed=1, "tol": the
+                                  default [metres, degrees] a pose must be reached within (see tol)}
 arm.velocity()                    {name: deg/s} for the joints and the gripper, as the motors report it
 arm.torque()                      {name: N.m} for the joints and the gripper, as the motors report it;
                                   the gripper's rises when it squeezes something. The gripper's opening
@@ -155,24 +156,24 @@ arm.locate(text, name=None)       find what text names ("red cup") in that camer
                                   its top, "size": [dx, dy, dz] m}; xyz, top_z and size are None without depth
 arm.segment(text, name=None)      the same instances with their masks: [{"score", "box", "mask": HxW bool}]
 arm.fk(q=None)                    end effector pose for joint vector q (default: current joints)
-arm.ik(pose, seed=None, free=None)
+arm.ik(pose, seed=None, free=None, tol=None)
                                   the closest the arm gets to pose: {"q": [deg], "reached": bool, "residual_m",
                                   "residual_deg", "at_limit": [joints within 1 deg of a limit]}; reached is
-                                  whether q is within the harness's tolerance, which moves need too; the
+                                  whether q is within the tolerance (see tol), which moves need too; the
                                   residuals say how close it is. Does not move the arm
-arm.ik_line(start, end, n=20, free=None)
+arm.ik_line(start, end, n=20, free=None, tol=None)
                                   n joint vectors along the straight line between two poses; raises if a
                                   point is out of reach
 arm.move_joints(q, relative=False, speed=None)
                                   move through one joint vector or a list of them (waypoints);
                                   blocks until the commanded motion is done. `speed` scales the default (<= 1)
-arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None, free=None)
+arm.move_ee(dxyz, drpy=[0, 0, 0], frame="gripper", speed=None, free=None, tol=None)
                                   step the end effector from where it was commanded to be: straight by dxyz
                                   (m), turning by drpy (deg, about the frame's x, y, z); blocks until the
                                   commanded motion is done. The gripper frame moves with it: x along the
                                   fingers toward their tips, y the way they close, z = x cross y.
                                   frame="base" steps in the base frame instead
-arm.move_to(pose, path="line", approach=0, clearance=None, speed=None, free=None)
+arm.move_to(pose, path="line", approach=0, clearance=None, speed=None, free=None, tol=None)
                                   move the end effector to a pose in one motion (leave out "rpy" to keep the
                                   orientation); blocks until done. approach (m): arrive the last stretch
                                   straight along the fingers. clearance (base z, m): first rise to that
@@ -184,6 +185,11 @@ free (ik, ik_line, move_ee, move_to)
                                   reach a position however the gripper must turn (move_ee([0, 0, 0.1],
                                   frame="base", free="rpy") lifts 10 cm where keeping the orientation is out
                                   of reach); free="yaw" keeps only roll and pitch
+tol (ik, ik_line, move_ee, move_to)
+                                  how close a pose must be reached, [metres, degrees], on the goal and every
+                                  point on the way; None, or None in either place, is the harness's default.
+                                  Tighten it for a precise grasp (tol=[0.005, 2]), loosen it to get near;
+                                  arm.limits()["tol"] gives the default
 arm.set_gripper(opening, force=None)
                                   0 closed, 1 open (fingertips about 10 cm apart, the gap even in between);
                                   blocks until done and returns arm.state(). force 0..1 is how hard it may
@@ -203,10 +209,17 @@ done(success, summary="")         end the episode, saying whether the directive 
 np, cv2, scipy                    numpy, OpenCV and SciPy, already imported
 
 A calibrated camera's pose is measured roughly: arm.points(name, "base"), arm.project and
-arm.pixel_to_plane turn what it sees into base-frame positions and back. Still
-check what you do against the images as you go: move, look, correct. Take a large move when
-you are sure where it should go, and smaller ones as you get close or when you are unsure.
-Prefer acting and looking to long analysis. arm.locate is the quick way to find an object by
+arm.pixel_to_plane turn what it sees into base-frame positions and back. Every position the
+cameras give (arm.locate, arm.points, arm.depth, arm.project, arm.pixel_to_plane) is a rough
+estimate: stereo depth is noisy and the camera poses are approximate, so it can be off by a
+few centimetres, most of all along the camera's line of sight. Use it to get near, never to make
+contact blind. Move in one go to a few cm short of or above the target, then close the loop:
+look (the wrist camera sees the fingers and the object together up close), correct by a small
+step, look again, and only grasp, place or push once the images show the gripper where it
+should be. A loop can also run inside one call, e.g. re-locating the object in the wrist
+camera after each small step. After a grasp, check that the object is between the fingers
+before carrying it. Take a large move when you are sure where it should go, and smaller ones
+as you get close or when you are unsure. Prefer acting and looking to long analysis. arm.locate is the quick way to find an object by
 name: one call gives where it is and how big, so segmenting by colour is rarely needed. A spot
 you can see in an image can also be read straight off it: arm.points(name, "base") at that
 pixel gives its position. The first message may say roughly, in words, where each camera is and which
@@ -251,11 +264,17 @@ what it shows and what to do with it. The message also has the arm's state and t
 view of each camera (labelled with the camera's name), and may say roughly where the cameras
 are.
 
-You act only by calling the execute_code tool with Python source. Each call runs your code on
+You act only by calling the execute_code tool with Python source, after its intent: 1 to 6
+sentences on what you see and why you make this call. Each call runs your code on
 the robot and returns what it printed, any error, the images it showed you, and the current
 view of each camera. Keep
 calling it until the directive is carried out, then end the episode from your code with
 done(True, summary), or with done(False, summary) if you cannot."""
+
+# execute_code's first argument, written before the code: the reasoning behind the call
+INTENT_DOC = ("1 to 6 sentences, before the code: what you see now and your reasoning for this call, "
+              "what the code will do and why. E.g. \"The cup is knocked over on its side left of the arm. "
+              "I'll move above its middle, open the gripper and come straight down to grasp it.\"")
 
 # the system message of a model driving the harness (the runner sends it, the recorder stores it)
 SYSTEM_PROMPT = ROLE + "\n\n" + NAMESPACE_DOC
@@ -269,8 +288,11 @@ EXECUTE_CODE_SCHEMA = {
                        "camera's view as it ended.\n\n" + NAMESPACE_DOC,
         "parameters": {
             "type": "object",
-            "properties": {"code": {"type": "string", "description": "Python source to run."}},
-            "required": ["code"],
+            "properties": {
+                "intent": {"type": "string", "description": INTENT_DOC},
+                "code": {"type": "string", "description": "Python source to run."},
+            },
+            "required": ["intent", "code"],
         },
     },
 }

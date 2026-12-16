@@ -457,7 +457,9 @@ function addEntry(e) {
     if (e.content) node.appendChild(el("div", null, e.content));
   } else if (e.kind === "code") {
     dropStream();
-    node = el("div", "entry code"); node.appendChild(el("div", "who", "code")); node.appendChild(el("pre", null, e.code));
+    node = el("div", "entry code"); node.appendChild(el("div", "who", "code"));
+    if (e.intent) node.appendChild(el("div", null, e.intent));
+    node.appendChild(el("pre", null, e.code));
   } else if (e.kind === "result") {
     node = el("div", "entry result"); node.appendChild(el("div", "who", "result"));
     if (e.output) node.appendChild(el("pre", null, e.output));

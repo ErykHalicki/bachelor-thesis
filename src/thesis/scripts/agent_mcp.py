@@ -30,13 +30,16 @@ import logging
 import os
 import sys
 
+from typing import Annotated
+
 import anyio
+from pydantic import Field
 from lerobot.transport.protocol import ProtocolError
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from PIL import Image as PILImage
 
-from thesis.experiments.agent.api import EXECUTE_CODE_SCHEMA
+from thesis.experiments.agent.api import EXECUTE_CODE_SCHEMA, INTENT_DOC
 from thesis.utils.wire import Session
 
 log = logging.getLogger("agent_mcp")
@@ -137,11 +140,12 @@ async def start_episode(directive: str, goals: list[str] | None = None,
     return [obs["system"], obs["text"], *_images(obs.get("images"))]
 
 
-async def execute_code(code: str):
+async def execute_code(intent: Annotated[str, Field(description=INTENT_DOC)],
+                       code: Annotated[str, Field(description="Python source to run.")]):
     global _turns
     _turns += 1
     budget = f"turn {_turns} of at most {args.max_turns}" if args.max_turns else None
-    result = await _run("execute_code", code, budget)
+    result = await _run("execute_code", code, budget, intent or "")
     content = []
     if result.get("output"):
         content.append(result["output"])

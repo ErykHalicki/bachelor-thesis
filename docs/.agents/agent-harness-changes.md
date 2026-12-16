@@ -113,7 +113,7 @@ Change:
 
 - `move_ee` is documented as stepping from where the end effector was *commanded* to be, matching item 1.
 - `pixel_to_plane` takes `z` explicitly. The prompt makes no claim about what lies at any height.
-- The prompt gives no IK tolerance numbers: `reached` is "within the harness's tolerance" (`agent.ik_tol_m` 5 mm, `agent.ik_tol_deg` 1°).
+- The prompt gives no IK tolerance numbers: `reached` is "within the harness's tolerance" (`agent.ik_tol_m` 3 cm and `agent.ik_tol_deg` 5°, raised from 5 mm and 1° on 2026-12-16).
 - `camera_matrix` says K leaves out lens distortion, and points to `project` / `pixel_to_plane`, which include it.
 - Image labels: a `show()` crop names its box in the full frame (`zed_left, crop [x0, y0, x1, y1] of 672x376 (100x50)`), and any image scaled down to be sent names the size it came from.
 - Camera notes in words give way to a calibrated camera's measured pose.

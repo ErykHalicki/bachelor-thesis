@@ -32,8 +32,8 @@ agent:
   reopen_after_episode: true   # finalize and resume the dataset after each saved episode, so its files are complete on disk
   call_views: moved            # a call that moved the arm or gripper also returns each camera's view as it ended; true: every call; false: never (never after done())
   record_thinking: null        # record every tick while the model thinks (the scene goes on); false: only motion ticks, and a robot that can pause freezes meanwhile; null = on, off for a robot that can pause (privileged.pause)
-  ik_tol_m: 0.005              # an IK solution counts as reaching a pose within this distance...
-  ik_tol_deg: 1.0              # ...and this turn; otherwise arm.ik says reached: false and moves refuse it
+  ik_tol_m: 0.03               # an IK solution counts as reaching a pose within this distance...
+  ik_tol_deg: 5.0              # ...and this turn (the wrist settles 3-4 deg short under load, so tighter is false precision); otherwise arm.ik says reached: false and moves refuse it
   camera_notes: {}             # {camera: words}: roughly where each camera sits and points, no numbers; shown with each episode's first observation
   camera_poses: {}             # {camera: {pose: 4x4 camera-to-base, metres, calibrated: when and how well}}, from configs/calibration/cameras.yaml, which the harness writes when a camera is calibrated (calibrate_camera.py, the GUI); the model gets them through arm.camera_pose, points(frame="base"), project and pixel_to_plane
   segment: null                # SAM3 for arm.segment/arm.locate: {server: host:port of a scripts/serve.py, or null to run here; threshold; model; warmup}; null = off

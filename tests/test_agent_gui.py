@@ -78,8 +78,8 @@ class FakeHarness:
                                                                                     "directive": directive, "images": []}]
         return {"system": "prompt", "tools": [], "text": "go", "images": [], "episode_index": len(self.episodes)}
 
-    def execute_code(self, code, budget=None):
-        self.calls.append(("execute_code", code, budget))
+    def execute_code(self, code, budget=None, intent=None):
+        self.calls.append(("execute_code", code, budget, intent))
         self.live_log.append({"kind": "code", "code": code})
         self.live_log.append({"kind": "result", "output": "ok", "error": None, "status": f"gripper 0.5\n{budget}",
                               "images": [{"label": "front", "jpeg": gui.jpeg_bytes(np.full((24, 32, 3), 60, np.uint8))}]})
@@ -182,7 +182,7 @@ class FakeChat:
         if on_delta is not None:
             on_delta("reasoning", "thinking")
         return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
-            {"id": "c", "type": "function", "function": {"name": "execute_code", "arguments": json.dumps({"code": code})}}]},
+            {"id": "c", "type": "function", "function": {"name": "execute_code", "arguments": json.dumps({"intent": f"run {code}", "code": code})}}]},
             "finish_reason": "tool_calls"}], "usage": {"total_tokens": 100}}
 
 
@@ -211,6 +211,7 @@ def test_an_episode_runs_to_its_verdict_and_into_the_history(served, monkeypatch
     assert start[3]["run"]["token_budget"] == 65536
     budgets = [c[2] for c in harness.calls if c[0] == "execute_code"]
     assert budgets[0].startswith("turn 1 of at most 60")
+    assert [c[3] for c in harness.calls if c[0] == "execute_code"] == ["run x = 1", "run done(True)"]
     app.verdict("success")
     assert ("finish_episode", True) in harness.calls and app.phase == "idle"
     assert app.history[0]["verdict"] == "success" and app.history[0]["episode_index"] == 0

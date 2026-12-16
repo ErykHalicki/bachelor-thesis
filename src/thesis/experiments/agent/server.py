@@ -96,8 +96,8 @@ DEFAULTS = {
     "gripper_wait_s": 1.5,
     "gripper_max_torque_ratio": 0.07,
     "max_wait_s": 30.0,
-    "ik_tol_m": 0.005,
-    "ik_tol_deg": 1.0,
+    "ik_tol_m": 0.03,
+    "ik_tol_deg": 5.0,
     "show_max_side": 672,
     "record_max_side": None,
     "keepout": [],
@@ -914,21 +914,26 @@ class Harness:
             return {"system": SYSTEM_PROMPT, "tools": [EXECUTE_CODE_SCHEMA], "text": text, "images": sent,
                     "episode_index": int(self.episode_index)}
 
-    def execute_code(self, code, budget=None):
+    def execute_code(self, code, budget=None, intent=None):
         """Run `code` in the episode's namespace and return what it printed, its error, a
         status line and the views it showed. `budget` (the client's turn and context use
         against their limits, one line) is appended to the status line, so the model sees it
-        and the transcript records it. A call that ran done() ends the episode."""
+        and the transcript records it. `intent` is the call's stated reasoning (the tool's
+        first argument), recorded with the code; a model's call without one still runs, with a
+        note asking for it (`intent=""`), while None (a person at a REPL) asks for nothing.
+        A call that ran done() ends the episode."""
         with self.lock:
             if not self.active:
                 raise RuntimeError("no active episode: call start_episode first")
             code = str(_joined(code))
             self.calls += 1
             note = self._surface_control_error()
-            call = {"type": "function", "function": {"name": "execute_code", "arguments": json.dumps({"code": code})}}
+            intent = None if intent is None else str(intent).strip()
+            arguments = {"code": code} if intent is None else {"intent": intent, "code": code}
+            call = {"type": "function", "function": {"name": "execute_code", "arguments": json.dumps(arguments)}}
             self.controller.enqueue_events([_row("assistant", None, [call])])
             self.arm.begin_call()
-            self._live({"kind": "code", "code": code})
+            self._live({"kind": "code", "code": code, **({"intent": intent} if intent else {})})
             t0 = time.monotonic()
             think = t0 - (self.last_return or t0)
             try:
@@ -945,6 +950,9 @@ class Harness:
             sent, refs = self._encode(shown)
             later = self._surface_control_error()
             notes = [n for n in (note, later) if n]
+            if intent == "":
+                notes.append('[harness] the call ran, but execute_code takes an "intent" before the code: '
+                             "1 to 6 sentences on what you see and why you make the call")
             if timed_out:
                 self.controller.stop()
                 notes.append(f"[harness] the call timed out after {self.opts['exec_timeout_s']:g} s; the arm was stopped")

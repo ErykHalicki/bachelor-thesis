@@ -126,7 +126,7 @@ def read_stream(resp, on_delta):
     """An OpenAI chat-completion stream read into the non-streamed response's shape, with
     `on_delta(style, text)` called for each piece of reasoning, text and code."""
     content, reasoning, calls, finish, usage, timings = [], [], {}, None, None, None
-    sent_code = 0
+    sent_code = sent_intent = 0
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
@@ -155,6 +155,10 @@ def read_stream(resp, on_delta):
                 slot["function"]["name"] += function.get("name") or ""
                 slot["function"]["arguments"] += function.get("arguments") or ""
                 if slot["function"]["name"] == "execute_code":
+                    intent = partial_string(slot["function"]["arguments"], "intent")
+                    if len(intent) > sent_intent:
+                        on_delta("content", intent[sent_intent:])
+                        sent_intent = len(intent)
                     code = partial_string(slot["function"]["arguments"])
                     if len(code) > sent_code:
                         on_delta("code", code[sent_code:])
@@ -427,22 +431,24 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=65
             call = calls[0]
             call_id = call.get("id") or f"call_{turn}"
             try:
-                code = json.loads(call["function"].get("arguments") or "{}").get("code", "")
+                parsed = json.loads(call["function"].get("arguments") or "{}")
+                code, intent = parsed.get("code", ""), parsed.get("intent") or ""
             except (json.JSONDecodeError, AttributeError):
-                code = None
+                code, intent = None, ""
             assistant["tool_calls"] = [{"id": call_id, "type": "function",
                                         "function": {"name": "execute_code",
                                                      "arguments": call["function"].get("arguments") or "{}"}}]
             messages.append(assistant)
             if not isinstance(code, str):
-                text = "Error:\nexecute_code takes JSON arguments {\"code\": \"<python source>\"}"
+                text = "Error:\nexecute_code takes JSON arguments {\"intent\": \"<1 to 6 sentences>\", \"code\": \"<python source>\"}"
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
                 harness.call("log_message", "tool", text)
                 rec["turns"].append(info)
                 continue
             t1 = time.monotonic()
             budget = budget_line(turn + 1, max_turns, rec["context_tokens"], token_budget)
-            result = harness.call("execute_code", code if len(code) <= 3000 else pieces(code), budget)
+            result = harness.call("execute_code", code if len(code) <= 3000 else pieces(code), budget,
+                                  intent if isinstance(intent, str) else str(intent))
             rec["calls"] += 1
             info.update(exec_s=round(time.monotonic() - t1, 2), error=bool(result.get("error")),
                         shown=len(result.get("images") or []))

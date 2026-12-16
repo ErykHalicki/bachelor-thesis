@@ -46,7 +46,12 @@ def call_code(tool_calls):
         args = call.get("function", {}).get("arguments", "")
         try:
             parsed = json.loads(args) if isinstance(args, str) else args
-            parts.append(parsed.get("code", json.dumps(parsed)) if isinstance(parsed, dict) else str(parsed))
+            if isinstance(parsed, dict):
+                intent = (parsed.get("intent") or "").strip()
+                code = parsed.get("code", json.dumps(parsed))
+                parts.append("".join(f"# {line}\n" for line in intent.splitlines()) + code if intent else code)
+            else:
+                parts.append(str(parsed))
         except json.JSONDecodeError:
             parts.append(str(args))
     return "\n".join(parts)
