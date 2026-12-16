@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any
 
 
+# LeRobot's own per-frame outcome columns (lerobot.utils.constants DONE, SUCCESS): False on
+# every frame but the episode's last, which carries the verdict (none: no done frame)
+OUTCOME_FEATURES = {"next.done": {"dtype": "bool", "shape": (1,), "names": None},
+                    "next.success": {"dtype": "bool", "shape": (1,), "names": None}}
+# LeRobot's per-frame reward (lerobot.utils.constants REWARD): from a simulator, 1.0 on every
+# frame after whose action its own check calls the task solved, else 0.0
+REWARD_FEATURE = {"next.reward": {"dtype": "float32", "shape": (1,), "names": None}}
+
+
 def jsonable(value: Any) -> Any:
     """Best-effort conversion of a config value to something json can write.
 

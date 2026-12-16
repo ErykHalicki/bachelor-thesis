@@ -181,6 +181,32 @@ def test_a_privileged_expert_runs_unattended_in_a_simulator(monkeypatch, fake_ex
     assert len(robot.sent) == 6
 
 
+def test_a_simulator_records_its_verdicts_in_lerobots_own_columns(tmp_path, monkeypatch, fake_expert):
+    """next.success on each episode's last frame (next.done), the sim's per-frame judgement
+    in next.reward, failures kept: what agent_transcripts.episode_outcomes reads back."""
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    from thesis.datasets.agent_transcripts import episode_outcomes
+
+    class Judged(FakeSim):
+        """Solved only from the second episode's third action on."""
+
+        def task_success(self):
+            return len(self.sent) >= 6
+
+    root = tmp_path / "me" / "sim"
+    cfg = _cfg(actor={"type": "scripted", "name": "fake_expert", "steps": 3}, success="env",
+               record_dataset=True, record_failures=True, repo_id="me/sim", record_root=str(root),
+               push_to_hub="never", record_vcodec="h264")
+    run_session(cfg, Judged(), monkeypatch)
+    ds = LeRobotDataset("me/sim", root=root)
+    assert ds.num_episodes == 2
+    assert episode_outcomes(root) == {0: False, 1: True}
+    t = ds.hf_dataset.with_format(None)
+    assert [float(np.ravel(r)[0]) for r in t["next.reward"]] == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert [bool(np.ravel(d)[0]) for d in t["next.done"]] == [False, False, True, False, False, True]
+
+
 def test_the_real_follower_provides_no_privileged_state():
     pytest.importorskip("motorbridge")
     from lerobot.robots.rebot_b601_follower import RebotB601Follower, RebotB601FollowerRobotConfig

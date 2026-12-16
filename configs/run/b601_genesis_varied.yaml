@@ -8,9 +8,8 @@
 #   python main.py run=b601_genesis_varied                                    # place, 1000 episodes
 #   python main.py run=b601_genesis_varied eval.robot.scene.task=bin eval.repo_id=local/b601_genesis_varied_bin
 #
-# Besides the dataset, meta/episode_outcomes.jsonl holds per episode the simulator's verdict,
-# what the expert did (mode, mistakes, the step each phase began) and a step-by-step trace
-# of the cube's distance to the target: labels for judging a value function, never inputs.
+# The simulator's verdicts are LeRobot's own columns: next.success on each episode's last
+# frame (next.done), and next.reward 1.0 on every frame after which the task stood solved.
 defaults:
   - override /eval: b601_genesis_room
 experiment:

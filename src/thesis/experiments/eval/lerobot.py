@@ -55,6 +55,7 @@ from ...utils.session import (
     prompt,
     quiet_console_logging,
 )
+from thesis.datasets.recording import OUTCOME_FEATURES, REWARD_FEATURE
 from thesis.envs.robots import make_robot, observation_features, privileged_frame, provides, sensor_features
 from thesis.utils.spec import check_requirements
 
@@ -65,7 +66,6 @@ SLOW_TICK_WARN_FRACTION = 0.30
 
 
 SESSION_LOG = "eval_session.json"
-OUTCOMES = "meta/episode_outcomes.jsonl"
 
 
 def read_session_log(record_root):
@@ -93,20 +93,6 @@ def _save_session_log(record_root, rows, wandb_run_id):
     Path(record_root, SESSION_LOG).write_text(
         json.dumps({"wandb_run_id": wandb_run_id, "episodes": rows}, indent=2)
     )
-
-
-def _append_outcome(record_root, episode_index, row, trace):
-    """One line of OUTCOMES per saved episode, beside the dataset's own meta: its score, the
-    robot's report, what the actor says it did (a scripted expert's mode and mistakes) and
-    a simulator's step-by-step trace. Labels for judging a value or reward model on the
-    recording; nothing in it is an observation, and a named dataset keeps no session log."""
-    line = {"episode_index": int(episode_index)} | {k: v for k, v in row.items() if k != "episode"}
-    if trace:
-        line["trace"] = trace
-    path = Path(record_root, OUTCOMES)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as f:
-        f.write(json.dumps(line) + "\n")
 
 
 def _concat_episode_videos(dataset_root, camera):
@@ -555,10 +541,8 @@ class LeRobotEval:
         # clock did, so pacing it to real time only waits; `realtime` forces either way
         # TODO: mirror experiments/agent/controller.py: tick and record every frame at fps on a
         # control thread while the policy infers, so a sim keeps stepping (arm holding) and a
-        # real arm's frames don't skip what happened during a slow prediction. Also store each
-        # episode's outcome as LeRobot's native next.done / next.success on its last frame (as
-        # the agent harness does, with its sim / operator judge) instead of the SESSION_LOG
-        # sidecar, and read success rates back from the dataset.
+        # real arm's frames don't skip what happened during a slow prediction. Also read success
+        # rates back from the dataset's next.success instead of the SESSION_LOG sidecar.
         realtime = cfg.get("realtime")
         if realtime is None:
             realtime = not any(k.startswith("privileged.") for k in provides(robot))
@@ -571,7 +555,14 @@ class LeRobotEval:
 
         # recorded as a real LeRobotDataset; the writer's per-episode h264 becomes the
         # wandb video and nothing buffers in RAM. Privileged values are never recorded
-        recorder, record_root = self._open_recorder(robot, actor, {**obs_features, **action_features}, fps)
+        # an episode's verdict in LeRobot's own next.done / next.success on its last frame, and a
+        # simulator's per-frame judgement in next.reward; a dataset begun without them stays so
+        outcome_features = {} if success_mode == "none" else dict(OUTCOME_FEATURES)
+        if success_mode == "env":
+            outcome_features |= REWARD_FEATURE
+        recorder, record_root = self._open_recorder(robot, actor, {**obs_features, **action_features,
+                                                                   **outcome_features}, fps)
+        outcome_cols = set(outcome_features) & set(recorder.features) if recorder is not None else set()
         named = bool(cfg.get("repo_id")) and recorder is not None
         task = str(cfg.get("record_task") or ("" if cfg.get("task_picker") else "eval rollout")) or None
         tasks_seen = [task] if task else []
@@ -680,8 +671,11 @@ class LeRobotEval:
                     if records:
                         steps += 1
                         if recorder is not None:
+                            outcome = {k: np.array([False]) for k in outcome_cols if k != "next.reward"}
+                            if "next.reward" in outcome_cols:
+                                outcome["next.reward"] = np.array([float(robot.task_success())], dtype=np.float32)
                             recorder.add_frame({**frame, "action": np.asarray(action, dtype=np.float32),
-                                                "task": task or "eval rollout"})
+                                                "task": task or "eval rollout"} | outcome)
                         if observations is not None and steps % metric_stride == 0:
                             observations.push_step(frame, action)
                     if latency is not None and hasattr(actor, "take_latency"):
@@ -727,8 +721,6 @@ class LeRobotEval:
                 # judged before homing: a simulator puts its scene back on the next observation
                 succeeded = robot.task_success() if success_mode == "env" else None
                 report = robot.episode_report() if hasattr(robot, "episode_report") else None
-                trace = robot.episode_trace() if hasattr(robot, "episode_trace") else None
-                actor_info = actor.episode_info() if hasattr(actor, "episode_info") else None
                 if (operator_resets and recorder is not None and not events["stop_recording"]
                         and (ep + 1 < episodes or events["rerecord_episode"])):
                     # the operator puts the scene back with the arm itself; nothing is recorded
@@ -762,12 +754,15 @@ class LeRobotEval:
                         "success": succeeded,
                         "steps": steps,
                         "seconds": round(time.perf_counter() - t_start, 1),
-                    } | ({"report": report} if report else {}) | ({"actor": actor_info} if actor_info else {}))
+                    } | ({"report": report} if report else {}))
                     if recorder is not None and recorder.has_pending_frames():
                         # encoding runs now, while the arm homes and the operator resets the scene
+                        if "next.done" in outcome_cols and succeeded is not None:
+                            buffer = recorder.writer.episode_buffer
+                            buffer["next.done"][-1] = np.array([True])
+                            buffer["next.success"][-1] = np.array([bool(succeeded)])
                         recorder.save_episode()
                         recorded += 1
-                        _append_outcome(record_root, recorder.num_episodes - 1, rows[-1], trace)
                     _save_session_log(log_root, rows, run_id)
                     if named:
                         from thesis.datasets.recording import recorded_duration

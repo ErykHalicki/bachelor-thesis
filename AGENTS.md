@@ -43,6 +43,15 @@ A new environment declares what it provides, and a new actor or task declares wh
 
 CI checks the layer rule with lint-imports.
 
+# Episode outcomes in recordings
+
+A recorded LeRobotDataset keeps its outcomes in LeRobot's own per-frame columns, never in a JSON or JSONL sidecar beside it (no `meta/*.jsonl`, no extra files):
+
+- `next.done` and `next.success`: False on every frame but an episode's last, which is done and carries the verdict. The rollout session (`experiments/eval/lerobot.py`) and the agent harness (`experiments/agent/controller.py`) both write them, and `thesis.datasets.agent_transcripts.episode_outcomes` reads them back and checks them.
+- `next.reward`: a per-frame reward, such as a simulator's own success check after each action.
+
+The column definitions live in `thesis.datasets.recording` (`OUTCOME_FEATURES`, `REWARD_FEATURE`). If a label has no native column, ask before inventing a place for it.
+
 # Reference docs
 
 `docs/.agents/` holds agent-facing references for specific parts of the system: the config and modality spec, the rollout (`backend: lerobot`) eval keys, running on a V100, the B601 operator scripts, B601 hardware lessons (motor, leader and recording failure modes and their fixes, and the ZED lens and pose calibration), and working plans. Read the relevant one when you need detail on that part; you don't need to read them all up front.

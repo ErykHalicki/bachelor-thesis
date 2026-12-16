@@ -56,6 +56,8 @@ from collections import deque
 import cv2
 import numpy as np
 
+from thesis.datasets.recording import OUTCOME_FEATURES  # noqa: F401 - re-exported for server.py
+
 
 class Stopped(RuntimeError):
     """The motion was interrupted by stop() before it finished."""
@@ -66,10 +68,6 @@ class ControlError(RuntimeError):
 
 
 EVENTS_FEATURE = {"dtype": "language", "shape": (1,), "names": None}
-# LeRobot's own per-frame outcome columns (lerobot.utils.constants DONE, SUCCESS): False on
-# every frame but the episode's last, which carries the verdict (none: no done frame)
-OUTCOME_FEATURES = {"next.done": {"dtype": "bool", "shape": (1,), "names": None},
-                    "next.success": {"dtype": "bool", "shape": (1,), "names": None}}
 
 
 class Controller:
