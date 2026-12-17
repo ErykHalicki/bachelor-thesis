@@ -35,6 +35,11 @@ from pathlib import Path
 
 import numpy as np
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+FFS_CODE = REPO_ROOT / "external" / "fast-foundationstereo"
+FFS_CHECKPOINT = REPO_ROOT / "weights" / "fast_foundationstereo" / "23-36-37" / "model_best_bp2_serialize.pth"
+
+
 class SGBM:
     """OpenCV semi-global block matching on the grey rectified pair."""
 
