@@ -28,6 +28,7 @@ agent_outcomes.py              success rates of recorded agent episodes, read an
 fetch_stereo_weights.py        Fast-FoundationStereo checkpoints into weights/ (the agent harness's arm.depth())
 data/              LeRobot dataset maintenance and one-time conversions of external data into LeRobot v3
   reencode_dataset.py          re-encode a dataset's videos to short-GOP h264, optionally resized
+  repair_dropped_frames.py     refill frames a recorder's encoder dropped, so each video has one frame per row
   collect_ocbench_visual.py    OCBench scripted demos (MJWarp; a V100 needs docs/.agents/v100.md)
   convert_ocbench_to_lerobot.py  OCBench visual shards -> LeRobot v3 (NVENC HEVC)
   convert_pusht_to_lerobot.py  LeWM / H-JEPA Push-T HDF5 -> LeRobot v3 (inline PNG frames)
