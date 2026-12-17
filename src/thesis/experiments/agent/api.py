@@ -192,9 +192,11 @@ free (ik, ik_line, move_ee, move_to)
                                   of reach); free="yaw" keeps only roll and pitch
 tol (ik, ik_line, move_ee, move_to)
                                   how close a pose must be reached, [metres, degrees], on the goal and every
-                                  point on the way; None, or None in either place, is the harness's default.
-                                  Tighten it for a precise grasp (tol=[0.005, 2]), loosen it to get near;
-                                  arm.limits()["tol"] gives the default
+                                  point on the way; None, or None in either place, is the harness's default
+                                  (arm.limits()["tol"]). Leave it out: the solver always gets as close as the
+                                  arm can, so a tighter tol never makes a move more precise, it only refuses
+                                  poses the default would accept. Change it only in an edge case, never as
+                                  a habit
 180-deg grasp flip (ik, ik_line, move_ee, move_to)
                                   the two fingers close symmetrically, so a pose turned 180 deg about the
                                   fingers is the same grasp. When the orientation asked for is out of reach
@@ -288,7 +290,8 @@ INTENT_DOC = ("1 to 6 sentences, before the code: what you see now and your reas
               "what the code will do and why. E.g. \"The cup is knocked over on its side left of the arm. "
               "I'll move above its middle, open the gripper and come straight down to grasp it.\"")
 
-# the system message of a model driving the harness (the runner sends it, the recorder stores it)
+# the system message of a model driving the harness (the runner sends it, the recorder stores it).
+# It alone carries NAMESPACE_DOC: the tool description points to it, so the doc is not sent twice
 SYSTEM_PROMPT = ROLE + "\n\n" + NAMESPACE_DOC
 
 EXECUTE_CODE_SCHEMA = {
@@ -297,7 +300,8 @@ EXECUTE_CODE_SCHEMA = {
         "name": "execute_code",
         "description": "Run Python on the robot harness and get back its printed output, any "
                        "traceback, a status line, the images it show()ed and, if it moved the arm, each "
-                       "camera's view as it ended.\n\n" + NAMESPACE_DOC,
+                       "camera's view as it ended. The namespace it runs in (arm, show, done) is described "
+                       "in the system prompt.",
         "parameters": {
             "type": "object",
             "properties": {

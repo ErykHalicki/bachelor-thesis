@@ -756,7 +756,7 @@ class Arm:
         from the current joints, the closest the arm gets with those dimensions free, and the
         legs head for that pose, still free along the way. `tol` = [metres, degrees] is how close
         the goal and every point on the way must be reached, either None for the harness's
-        default (ik_tol_m, ik_tol_deg): tighter for a precise grasp, looser to get near.
+        default (ik_tol_m, ik_tol_deg). Tighter never moves more precisely, it only refuses more.
         A goal orientation out of reach whose turn by 180 deg about the fingers is in reach (the
         same two-finger grasp, e.g. with wrist_roll at its limit) is reached turned: check the
         returned rpy."""
