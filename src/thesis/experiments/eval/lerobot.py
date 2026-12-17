@@ -387,6 +387,9 @@ class LeRobotEval:
             image_writer_processes=int(cfg.get("record_image_writer_processes") or 0),
             encoder_threads=cfg.get("record_encoder_threads"),
             streaming_encoding=bool(cfg.get("record_streaming_encoding", True)),
+            encoder_queue_maxsize=int(cfg.get("record_encoder_queue_maxsize") or 30),
+            # a full queue drops the frame: waiting instead would stall the control loop that feeds it
+            encoder_drop_on_full=True,
             rgb_encoder=RGBEncoderConfig(vcodec=vcodec, preset=preset) if vcodec else None,
             image_suffix=f".{cfg.get('record_image_format', 'jpg')}",
             jpeg_quality=int(cfg.get("record_jpeg_quality", 90)),
