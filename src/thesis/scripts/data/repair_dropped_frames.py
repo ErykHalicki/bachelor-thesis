@@ -11,7 +11,8 @@ Where: one dynamic program over an episode's rows decides, for every camera at o
 rows it has no frame for (exactly its N - M of them). It scores each camera's frame-to-frame
 change against the joint motion in observation.state (at that camera's latency, found
 first), and the two eyes of a stereo pair (zed_left, zed_right: one grab, so they change and
-repeat frames together) against each other, which pins those down to the frame.
+repeat frames together, their raw changes agreeing at 0.999 correlation) against each other,
+which pins those down to the frame.
 --check deletes known bursts from complete episodes and reports how well they are found.
 
 Each repaired video is re-encoded with the codec settings in meta/info.json, and its
@@ -63,12 +64,15 @@ def joint_motion(state, names):
 
 
 def features(e):
-    """Per frame: (A, Z). A in [0, 1] is how much it changed from the frame before, past the
-    camera's noise; Z is 1 for an exact repeat of the frame before. Frame 0 gets (0, 0)."""
+    """Per frame: (A, R). A in [0, 1] is how much it changed from the frame before, past the
+    camera's noise, for matching the joint motion; R is that change as it is, over the
+    camera's typical change, for matching the other eye of a stereo pair: the two eyes share
+    one grab, so their changes (noise and repeated frames included) agree frame by frame."""
     e = np.asarray(e, float)
     lo, hi = np.percentile(e, 50), np.percentile(e, 99)
     a = np.clip((e - lo) / max(hi - lo, 1e-6), 0, 1)
-    return np.concatenate([[0.0], a]), np.concatenate([[0.0], (e == 0).astype(float)])
+    typical = np.median(e[e > 0]) if (e > 0).any() else 1.0
+    return np.concatenate([[0.0], a]), np.concatenate([[0.0], e / typical])
 
 
 def state_motion(s, n):
@@ -132,9 +136,8 @@ def align(feats, b, missing):
                 term = np.where(ok, term - (feats[c][0][i] - bt) ** 2, -np.inf)
             for p, q in pairs:
                 if p in idx and q in idx:
-                    ap, zp = feats[cams[p]][0][idx[p]], feats[cams[p]][1][idx[p]]
-                    aq, zq = feats[cams[q]][0][idx[q]], feats[cams[q]][1][idx[q]]
-                    term = term - PAIR_WEIGHT * (np.abs(ap - aq) + np.abs(zp - zq))
+                    rp, rq = feats[cams[p]][1][idx[p]], feats[cams[q]][1][idx[q]]
+                    term = term - PAIR_WEIGHT * np.abs(rp - rq)
             cand = prev + term
             better = cand > best
             best = np.where(better, cand, best)
