@@ -107,7 +107,20 @@ EXECUTE_CODE_SCHEMA}. The OPEN body may carry {"client": str}.
 CALL_LIMITS = {"exec_timeout_s": 120.0, "max_output_chars": 4000, "show_per_call": 4}
 
 NAMESPACE_DOC = """\
-Python runs in a namespace that persists across calls within an episode. It holds:
+Python runs in ONE namespace that persists across every call of an episode: each variable,
+function and import you make in one call is still there, by the same name, in every later call.
+Use that:
+- Assign what you work out to variables (positions, masks, point clouds, sizes, grasp poses)
+  and use them by name later. Never recompute or retype something an earlier call found.
+- Write reusable functions in your first calls, for anything you will do more than once
+  (e.g. find(name) -> a position, grasp(xyz), place(xyz), look()), then call them. When one
+  turns out wrong, redefine it once rather than writing its body out again.
+- Don't re-import or re-read what is already there: np, cv2 and scipy are imported.
+- Refresh only what goes stale: a camera's frame, depth and points are from the moment they
+  were read, so read them again after the arm or the scene has moved.
+A call killed for running too long (see the limits below) loses the namespace; an exception does not.
+
+It holds:
 
 arm.joint_names()                 joint names, in the order joint vectors use
 arm.cameras()                     camera names
@@ -189,7 +202,10 @@ free (ik, ik_line, move_ee, move_to)
                                   "yaw", a list of them, or "xyz"/"rpy" for all three. E.g. free="rpy" to
                                   reach a position however the gripper must turn (move_ee([0, 0, 0.1],
                                   frame="base", free="rpy") lifts 10 cm where keeping the orientation is out
-                                  of reach); free="yaw" keeps only roll and pitch
+                                  of reach); free="yaw" keeps only roll and pitch. Fix only what a step needs:
+                                  a lift, carry or retreat rarely needs an exact orientation, so leave out
+                                  "rpy" (keeps the current one) or pass free="rpy"; keep an exact orientation
+                                  for the grasp or placement itself
 tol (ik, ik_line, move_ee, move_to)
                                   how close a pose must be reached, [metres, degrees], on the goal and every
                                   point on the way; None, or None in either place, is the harness's default
@@ -244,7 +260,9 @@ A pose is {"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}: metres in the arm's bas
 Rz(yaw) @ Ry(pitch) @ Rx(roll) (drpy turns combine the same way). rpy [0, 0, 0] points the
 fingers straight forward (+x); pitch tips them down, so pitch +90 points them straight down
 (approach [0, 0, -1]) and pitch -90 straight up; yaw turns them about the vertical. The end
-effector is the point midway between the two fingers, at their tips. With free, the free
+effector is the point midway between the two fingers, at their tips, so to grasp something
+bring it down to about the object's mid-height, where the fingertips straddle it: at the
+height of its top they close on nothing. With free, the free
 angles in "rpy" are only where the search starts.
 A reported pose (arm.state(), arm.fk) also has "approach", the unit vector the fingers point
 along (the gripper's x) in the base frame, and "closing", the one they close along (its y);
@@ -260,8 +278,9 @@ Every motion is checked before anything moves: joint limits, joint speed, and a 
 box on the end effector at every waypoint. A violation raises and the arm stays put.
 print() output and the value of a final bare expression come back to you; when the call moved
 the arm or gripper, so does each camera's view as the call ended (labelled with the camera's
-name and "after the call"). show() adds images in any call, such as a camera's view, crops or
-images your code made. Between calls the arm holds still. The status line after each call may
+name and "after the call"), so don't show() a camera at the end of a call that moves: its view
+comes anyway, and the copy only fills the context. show() adds images in any call: a camera's
+view in a call that doesn't move, crops, or images your code made. Between calls the arm holds still. The status line after each call may
 also show the turn and context you have used against their limits: those are ceilings, not
 targets. Finishing in fewer turns is better.
 
