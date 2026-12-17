@@ -180,12 +180,18 @@ class Controller:
                 with self.cond:
                     events, self.events = self.events, []
                 try:
-                    self.recorder.add_frame(self._frame(obs, target, events))
+                    added = self.recorder.add_frame(self._frame(obs, target, events))
                 except Exception:
                     # one bad frame would fail every tick after it; the episode stops recording
                     self.recording = False
                     raise
-                self.frames += 1
+                if added is False:
+                    # the encoder had no room, so the whole row was dropped (never one camera's
+                    # frame alone); its transcript rows ride on the next one
+                    with self.cond:
+                        self.events[:0] = events
+                else:
+                    self.frames += 1
         with self.cond:
             self.sent += popped
             self.cond.notify_all()

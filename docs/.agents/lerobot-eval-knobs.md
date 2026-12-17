@@ -73,6 +73,7 @@ lerobot's own libsvtav1 default costs far more CPU on the Pi.
 | `keep_cpus_free` | CPUs the whole run stays off (`thesis.utils.cpus`, applied in `main.py`). The real rig's configs free CPU 0, which handles every USB interrupt on the Pi 5; recording threads there make the ZED drop half its frames (default `[]`) |
 | `record_streaming_encoding` | encode as frames arrive rather than at episode end, which keeps `save_episode` near-instant at the cost of CPU during the episode (default true) |
 | `record_encoder_threads` | threads per encoder; null lets the codec choose |
+| `record_encoder_queue_maxsize` | frames buffered per camera for the streaming encoder (b601: 300, 10 s; lerobot's 30 overflowed on the Pi). A full queue drops the whole row, every camera and the state, never one camera's frame: our fork's writer checks every queue before a row (`DatasetWriter.add_frame` returns False for a dropped row), since a lone dropped frame shifts every later frame of its video against the data |
 | `record_image_format` | `png` or `jpg` intermediates (default jpg); unused while streaming encoding is on |
 | `record_jpeg_quality` | 0-100 for jpg intermediates (default 90) |
 | `record_image_writer_threads` | null means one per camera |

@@ -388,7 +388,8 @@ class LeRobotEval:
             encoder_threads=cfg.get("record_encoder_threads"),
             streaming_encoding=bool(cfg.get("record_streaming_encoding", True)),
             encoder_queue_maxsize=int(cfg.get("record_encoder_queue_maxsize") or 30),
-            # a full queue drops the frame: waiting instead would stall the control loop that feeds it
+            # a full queue drops the whole row, every camera and the state (the fork never drops one
+            # camera's frame alone, which would shift its video): waiting would stall the control loop
             encoder_drop_on_full=True,
             rgb_encoder=RGBEncoderConfig(vcodec=vcodec, preset=preset) if vcodec else None,
             image_suffix=f".{cfg.get('record_image_format', 'jpg')}",

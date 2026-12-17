@@ -100,6 +100,7 @@ DEFAULTS = {
     "ik_tol_deg": 15.0,
     "show_max_side": 672,
     "record_max_side": None,
+    "record_size": None,
     "keepout": [],
     "call_views": "moved",
     "reopen_after_episode": True,
@@ -153,7 +154,8 @@ def _writer_kwargs(eval_cfg, robot):
         encoder_threads=eval_cfg.get("record_encoder_threads"),
         streaming_encoding=bool(eval_cfg.get("record_streaming_encoding", True)),
         encoder_queue_maxsize=int(eval_cfg.get("record_encoder_queue_maxsize") or 30),
-        # a full queue drops the frame: waiting instead would stall the control loop that feeds it
+        # a full queue drops the whole row, every camera and the state (the fork never drops one
+        # camera's frame alone, which would shift its video): waiting would stall the control loop
         encoder_drop_on_full=True,
         rgb_encoder=RGBEncoderConfig(vcodec=vcodec, preset=preset) if vcodec else None,
         image_suffix=f".{eval_cfg.get('record_image_format', 'jpg')}",
@@ -195,18 +197,25 @@ def local_datasets(home):
 
 
 
-def record_downscale(obs_features, max_side):
-    """{image feature: (w, h)} for the camera images whose longest side is over `max_side`,
-    scaled to it (aspect kept, rounded to even pixels); {} when max_side is None."""
-    if max_side is None:
-        return {}
+def record_downscale(obs_features, max_side, size=None):
+    """{image feature: (w, h)} for the camera images to record smaller: with `size` [w, h], every
+    image larger than it is recorded at exactly that size (its aspect must be within 2% of it,
+    e.g. the ZED's 672x376 to 640x360); else those whose longest side is over `max_side`, scaled
+    to it (aspect kept, rounded to even pixels); {} when both are None."""
     out = {}
     for key, feature in obs_features.items():
-        if key.startswith("observation.images."):
-            h, w = (int(n) for n in feature["shape"][:2])
-            if max(h, w) > int(max_side):
-                scale = int(max_side) / max(h, w)
-                out[key] = (2 * round(w * scale / 2), 2 * round(h * scale / 2))
+        if not key.startswith("observation.images."):
+            continue
+        h, w = (int(n) for n in feature["shape"][:2])
+        if size is not None:
+            sw, sh = (int(n) for n in size)
+            if (w, h) != (sw, sh) and w >= sw and h >= sh:
+                if abs((w / h) / (sw / sh) - 1) > 0.02:
+                    raise ValueError(f"{key} is {w}x{h}, too far from record_size {sw}x{sh}'s aspect to resize to it")
+                out[key] = (sw, sh)
+        elif max_side is not None and max(h, w) > int(max_side):
+            scale = int(max_side) / max(h, w)
+            out[key] = (2 * round(w * scale / 2), 2 * round(h * scale / 2))
     return out
 
 class Harness:
@@ -273,7 +282,7 @@ class Harness:
                    if k is not None and k not in action_names]
         if missing:
             raise ValueError(f"effector keys {missing} are not actions of robot {robot.name} ({action_names})")
-        record_sizes = record_downscale(obs_features, opts.get("record_max_side"))
+        record_sizes = record_downscale(obs_features, opts.get("record_max_side"), opts.get("record_size"))
         recorded = {k: {**v, "shape": (record_sizes[k][1], record_sizes[k][0], *v["shape"][2:])} if k in record_sizes else v
                     for k, v in obs_features.items()}
         self.features = {**recorded, **action_features, "language_events": EVENTS_FEATURE,

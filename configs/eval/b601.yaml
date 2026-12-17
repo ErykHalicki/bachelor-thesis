@@ -28,9 +28,10 @@ record_vcodec: h264
 record_preset: ultrafast
 record_streaming_encoding: true
 record_encoder_threads: null
-# frames buffered per camera for the streaming encoder. lerobot's 30 (1 s) dropped frames
-# whenever the encoder paused for over a second on the Pi, and a dropped frame shifts every
-# later video frame against the data. 300 is 10 s, about 0.2 GB per 640x360 camera
+# frames buffered per camera for the streaming encoder. lerobot's 30 (1 s) overflowed whenever
+# the encoder paused for over a second on the Pi. A full queue drops the whole row (all cameras
+# and the state, so the videos never shift against the data); 300 is 10 s, about 0.2 GB per
+# 640x360 camera
 record_encoder_queue_maxsize: 300
 record_image_format: jpg          # unused while streaming encoding is on
 record_jpeg_quality: 90

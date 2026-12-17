@@ -12,8 +12,7 @@ defaults:
   - _self_
 agent:
   cameras: [zed_left, wrist_cam]
-  show_max_side: 640           # the ZED runs at 1280x720: the model's views are half of it, and arm.show crops get its native pixels
-  record_max_side: 640         # and so is what gets recorded (the wrist camera is 640x360 already)
+  record_size: [640, 360]      # what gets recorded: the ZED resized to the wrist camera's size, as earlier datasets hold
   keepout:                     # the ZED and its mount: 10 cm around the camera (at -0.02, -0.336, 0.565 after levelling), down to the table
     - {name: zed_left mount, x: [-0.12, 0.08], y: [-0.44, -0.24], z: [-0.05, 0.67]}
   segment:                     # SAM3 for arm.segment/arm.locate, on eryk-pc's serve.py (the stereo matcher's)
@@ -24,8 +23,3 @@ eval:
     friction_torque: {shoulder_pan: 0.45, shoulder_lift: 0.5, elbow_flex: 1.15, wrist_flex: 0.18}
     friction_travel_deg: 1.0
     bias_torque: {shoulder_pan: 0.065, shoulder_lift: 0.45, elbow_flex: -0.27, wrist_flex: 0.15, wrist_roll: 0.06}
-    cameras:                   # the ZED at 1280x720 (b601_zed_only.yaml's 672x376 VGA is what older datasets hold)
-      zed_left: {width: 1280, height: 720}
-      zed_right: {width: 1280, height: 720}
-    stereo:
-      zed_left: {scale: 0.5}   # the matcher runs on 640x360, as costly as VGA was

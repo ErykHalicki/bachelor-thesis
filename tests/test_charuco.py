@@ -74,3 +74,25 @@ def test_one_camera_capture_and_fit_recover_a_known_lens_and_the_yaml_loads(tmp_
     np.testing.assert_allclose(K2, result["K"]) and np.testing.assert_allclose(D2, result["D"])
     with pytest.raises(ValueError, match="fitted at"):
         charuco.read_lens_yaml(path, (640, 360))
+
+
+def test_a_conf_fitted_at_hd_serves_vga_as_the_factory_file_does(tmp_path):
+    import configparser
+    from pathlib import Path
+
+    factory = Path(__file__).resolve().parents[1] / "assets/calibration/zed_SN13925480.conf"
+    conf = configparser.ConfigParser()
+    conf.optionxform = str
+    conf.read(factory)
+    for section in [s for s in conf.sections() if not s.endswith("_HD") and s.endswith(("_VGA", "_FHD", "_2K"))]:
+        conf.remove_section(section)
+    for key in [k for k in conf["STEREO"] if not k.endswith(("_HD", "Baseline", "TY", "TZ")) and "_" in k]:
+        conf.remove_option("STEREO", key)
+    hd_only = tmp_path / "hd_only.conf"
+    with open(hd_only, "w") as f:
+        conf.write(f)
+
+    derived = Stereo.from_zed_conf(hd_only, 672, 376, matcher="sgbm")
+    truth = Stereo.from_zed_conf(factory, 672, 376, matcher="sgbm")
+    for a, b in zip(derived.calibration, truth.calibration):
+        np.testing.assert_allclose(a, b, atol=1e-6)

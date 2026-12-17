@@ -282,9 +282,17 @@ class Stereo:
         if not conf.read(Path(path)):
             raise FileNotFoundError(f"stereo calibration {path} not found")
 
+        # a file fitted at HD only (the harness's lens calibration) serves VGA too: the VGA frame
+        # is the HD frame shifted by (31, 15) px and binned 2x2, the mapping the factory file's
+        # own VGA section follows to the digit, with the same distortion and extrinsics
+        from_hd = res == "VGA" and "LEFT_CAM_VGA" not in conf and "LEFT_CAM_HD" in conf
+
         def cam(side):
-            s = conf[f"{side}_CAM_{res}"]
-            K = np.array([[float(s["fx"]), 0, float(s["cx"])], [0, float(s["fy"]), float(s["cy"])], [0, 0, 1]])
+            s = conf[f"{side}_CAM_{'HD' if from_hd else res}"]
+            fx, fy, cx, cy = (float(s[k]) for k in ("fx", "fy", "cx", "cy"))
+            if from_hd:
+                fx, fy, cx, cy = fx / 2, fy / 2, (cx + 31) / 2, (cy + 15) / 2
+            K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
             # the five-coefficient model zed-open-capture rectifies with
             D = np.array([float(s[k]) for k in ("k1", "k2", "p1", "p2", "k3")])
             return K, D
@@ -294,7 +302,8 @@ class Stereo:
         # as zed-open-capture builds it: R from the Rodrigues vector (RX, CV, RZ), and the
         # right camera sits `Baseline` mm to the left camera's right
         st = conf["STEREO"]
-        rvec = np.array([float(st[f"RX_{res}"]), float(st[f"CV_{res}"]), float(st[f"RZ_{res}"])])
+        ext = "HD" if from_hd else res
+        rvec = np.array([float(st[f"RX_{ext}"]), float(st[f"CV_{ext}"]), float(st[f"RZ_{ext}"])])
         R, _ = cv2.Rodrigues(rvec)
         T = np.array([-float(st["Baseline"]), float(st["TY"]), float(st["TZ"])]) / 1000.0
         (K1, D1), (K2, D2) = cam("LEFT"), cam("RIGHT")
