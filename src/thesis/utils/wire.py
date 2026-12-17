@@ -63,7 +63,9 @@ __all__ = [
 ]
 
 # Large enough for a few multi-camera JPEG windows, small enough to refuse a desynced stream.
-LIMITS = CodecLimits(max_payload_bytes=64 << 20, max_decoded_bytes=256 << 20)
+# Strings get 1 MiB, not the codec's 16 KiB: the agent's system prompt and a model's reply
+# (reasoning, code) are single strings and outgrow 16 KiB.
+LIMITS = CodecLimits(max_payload_bytes=64 << 20, max_decoded_bytes=256 << 20, max_string_bytes=1 << 20)
 _CHUNK = 4 << 20
 
 

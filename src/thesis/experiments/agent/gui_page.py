@@ -122,6 +122,7 @@ tr.mine td { background: var(--lavender-tint); }
   </div>
   <div class="card">
     <h2>Goal images</h2>
+    <div class="row"><select id="recent-goals"><option value="">recent goal images…</option></select></div>
     <div id="goals"><div class="note">none: the directive alone</div></div>
     <div class="row">
       <select id="goal-camera"></select><button id="capture">Capture</button>
@@ -328,9 +329,15 @@ function render() {
     $("lens-camera").dataset.sig = lensable.join(",");
     $("lens-camera").replaceChildren(...lensable.map(c => { const o = el("option", null, c); o.value = c; return o; }));
   }
+  const rg = $("recent-goals"), sets = S.goal_sets || [];
+  if (rg.dataset.sig !== JSON.stringify(sets)) {
+    rg.dataset.sig = JSON.stringify(sets);
+    rg.replaceChildren(el("option", null, sets.length ? "recent goal images…" : "no saved goal images yet"),
+      ...sets.map(g => { const o = el("option", null, g.label.length > 110 ? g.label.slice(0, 110) + "…" : g.label); o.value = g.key; return o; }));
+  }
   renderGoals();
   const idle = phase === "idle";
-  for (const id of ["connect", "open", "capture", "render", "upload", "pose", "home", "calibrate", "calib-take", "calib-undo", "calib-solve", "calib-save", "lens", "lens-start", "lens-fit", "lens-save", "lens-stop"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
+  for (const id of ["connect", "open", "recent-goals", "capture", "render", "upload", "pose", "home", "calibrate", "calib-take", "calib-undo", "calib-solve", "calib-save", "lens", "lens-start", "lens-fit", "lens-save", "lens-stop"]) $(id).disabled = !(idle || (id === "connect" && phase === "disconnected"));
   $("start").disabled = !idle;
   $("start").textContent = S.history.length ? "Next episode" : "Start episode";
   $("b-idle").classList.toggle("hidden", !(idle || phase === "disconnected" || phase === "busy"));
@@ -573,6 +580,7 @@ $("open").onclick = async () => {
   if (info) { say(""); combo("repo", repoIds(), info.repo_id); }
 };
 $("recent-directives").onchange = e => { if (e.target.value) $("directive").value = e.target.value; e.target.selectedIndex = 0; };
+$("recent-goals").onchange = e => { const key = e.target.value; e.target.selectedIndex = 0; if (key) post("goal_set", {key}); };
 $("capture").onclick = () => post("capture", {camera: $("goal-camera").value});
 $("render").onclick = () => {
   const renders = (S.about.provides || []).filter(p => p.startsWith("privileged.goal_image.")).map(p => p.slice(22));

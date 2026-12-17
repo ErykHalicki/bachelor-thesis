@@ -362,3 +362,40 @@ def test_advanced_keeps_only_changes_so_a_new_default_shows(tmp_path):
     assert s.data["advanced"]["token_budget"] == ADVANCED["token_budget"] and s.data["advanced"]["max_turns"] == 40
     s.set_advanced({"max_turns": 50})
     assert _json.loads(path.read_text())["advanced"] == {"max_turns": 50}
+
+
+def test_started_goals_are_saved_and_load_again_after_a_restart(served, tmp_path, monkeypatch):
+    harness, app, address = served
+    monkeypatch.setattr(gui, "ChatClient", lambda *a, **k: FakeChat("done(True)", "done(True)"))
+    app.connect(address)
+    app.open_dataset("local/new")
+    app.capture("wrist")
+    app.render_goal("front")
+    app.start({"directive": "stack the cups", "backend": "llama", "model": "qwen4", "endpoint": "http://x/v1"})
+    assert wait_for(lambda: app.phase == "verdict")
+    app.verdict("success")
+    shot = harness.capture("wrist")["jpeg"]
+    for link in (app.episode_link, app.control, *app.watchers):
+        link.close()
+
+    fresh = gui.App(gui.Settings(tmp_path / "gui.json"))
+    fresh.connect(address)
+    sets = fresh.state()["goal_sets"]
+    assert len(sets) == 1 and "capture:wrist, render:front" in sets[0]["label"] and "stack the cups" in sets[0]["label"]
+    fresh.load_goal_set(sets[0]["key"])
+    assert [g["source"] for g in fresh.goals] == ["capture:wrist", "render:front"]
+    fresh.open_dataset("local/new")
+    fresh.start({"directive": "stack the cups", "backend": "llama", "model": "qwen4", "endpoint": "http://x/v1"})
+    assert wait_for(lambda: fresh.phase == "verdict")
+    start = [c for c in harness.calls if c[0] == "start_episode"][-1]
+    assert start[2] == [{"tag": "goal, seen from wrist", "jpeg": shot}, {"tag": "goal, rendered from front", "render": "front"}]
+    assert len(fresh.settings.goal_sets()) == 1
+    for watcher in fresh.watchers:
+        watcher.close()
+
+
+def test_a_system_prompt_past_16_kib_crosses_the_wire():
+    from thesis.experiments.agent.api import SYSTEM_PROMPT
+    from thesis.utils.wire import LIMITS
+
+    assert LIMITS.max_string_bytes > 2 * len(SYSTEM_PROMPT.encode())

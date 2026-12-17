@@ -19,7 +19,9 @@ answer while a call runs (interrupt, capture, posing, the dataset, verdicts) and
 session on a thread, whose frames, state and live log it keeps for the page. With the claude
 backend the GUI starts the episode over `agent` and then lets it go to the MCP server that
 Claude Code starts, logging Claude's turns over `control`. Server addresses, directives, repo ids, models and the
-advanced settings are remembered in ~/.config/thesis/agent_gui.json (never an API key).
+advanced settings are remembered in ~/.config/thesis/agent_gui.json (never an API key), and
+the goal images of the last RECENT_GOAL_SETS episodes started in its agent_goals/ folder, so
+a set can be picked again after the harness or the GUI restarts.
 
 With --watch or --ssh it only watches: the live view of one harness, or of each slot of an
 agent_eval.sbatch job (the job's $OUT/logs/harness_ports on that host, tunnelled over ssh).
@@ -27,6 +29,7 @@ agent_eval.sbatch job (the job's $OUT/logs/harness_ports on that host, tunnelled
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import socket
@@ -48,6 +51,7 @@ from .runner import OPENROUTER_URL, ChatClient, openrouter_key, run_episode
 
 SETTINGS_PATH = Path.home() / ".config" / "thesis" / "agent_gui.json"
 RECENT = 25
+RECENT_GOAL_SETS = 12
 OLD_TOKEN_BUDGET = 32768
 ADVANCED = {"token_budget": 65536, "max_turns": 60, "max_text_only": 3, "max_reply_tokens": 8192,
             "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}
@@ -87,6 +91,60 @@ class Settings:
             stored.pop("token_budget")
         self.data["advanced"] = {**ADVANCED, **stored}
         self.data.setdefault("last", {})
+        self.data.setdefault("goal_sets", [])
+        self.goal_dir = self.path.parent / "agent_goals"
+
+    def remember_goals(self, directive, goals):
+        """Put a started episode's goals first among the saved sets: each goal's tag and source,
+        and its JPEG (the exact bytes the model got) in goal_dir, or the camera of a render."""
+        if not goals:
+            return
+        entries = []
+        with self.lock:
+            self.goal_dir.mkdir(parents=True, exist_ok=True)
+            for g in goals:
+                entry = {"tag": g["tag"], "source": g["source"]}
+                if g.get("data") is not None:
+                    name = hashlib.sha256(g["data"]).hexdigest()[:16] + ".jpg"
+                    if not (self.goal_dir / name).exists():
+                        (self.goal_dir / name).write_bytes(g["data"])
+                    entry["file"] = name
+                else:
+                    entry["render"] = g["render"]
+                entries.append(entry)
+            key = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()[:12]
+            kept = [s for s in self.data["goal_sets"] if s["key"] != key]
+            self.data["goal_sets"] = [{"key": key, "saved": time.strftime("%m-%d %H:%M"), "directive": directive,
+                                       "goals": entries}, *kept][:RECENT_GOAL_SETS]
+            used = {g["file"] for s in self.data["goal_sets"] for g in s["goals"] if "file" in g}
+            for f in self.goal_dir.glob("*.jpg"):
+                if f.name not in used:
+                    f.unlink(missing_ok=True)
+            self.save()
+
+    def goal_set(self, key):
+        """A saved set's goals as [{tag, source, data (JPEG bytes) or render}]."""
+        with self.lock:
+            found = next((s for s in self.data["goal_sets"] if s["key"] == key), None)
+            if found is None:
+                raise ValueError(f"no saved goal set {key!r}")
+            out = []
+            for g in found["goals"]:
+                if "file" in g:
+                    try:
+                        out.append({"tag": g["tag"], "source": g["source"], "data": (self.goal_dir / g["file"]).read_bytes()})
+                    except OSError:
+                        raise ValueError(f"saved goal image {g['file']} is gone from {self.goal_dir}") from None
+                else:
+                    out.append({"tag": g["tag"], "source": g["source"], "render": g["render"]})
+            return out
+
+    def goal_sets(self):
+        """The saved sets for the page, newest first: {key, label}."""
+        with self.lock:
+            return [{"key": s["key"], "label": f"{s['saved']} · {len(s['goals'])} goal{'s' * (len(s['goals']) != 1)}: "
+                     + ", ".join(g["source"] for g in s["goals"])
+                     + (f" · {s['directive'][:50]}" if s.get("directive") else "")} for s in self.data["goal_sets"]]
 
     def set_advanced(self, advanced):
         with self.lock:
@@ -379,7 +437,7 @@ class App:
             self._need("idle")
             shot = self.control.call("capture", camera)
             self.goals.append({"id": self._goal_id(), "tag": f"goal, seen from {camera}", "source": f"capture:{camera}",
-                               "capture": shot["id"], "src": data_url(shot["jpeg"])})
+                               "capture": shot["id"], "data": bytes(shot["jpeg"]), "src": data_url(shot["jpeg"])})
 
     def upload(self, name, data_b64):
         from PIL import Image
@@ -390,7 +448,7 @@ class App:
         data = jpeg_bytes(rgb, 95)
         with self.lock:
             self.goals.append({"id": self._goal_id(), "tag": f"goal image {name}", "source": f"upload:{name}",
-                               "jpeg": data, "src": data_url(data)})
+                               "jpeg": data, "data": data, "src": data_url(data)})
 
     def render_goal(self, camera):
         with self.lock:
@@ -400,6 +458,20 @@ class App:
                 raise ValueError(f"the robot renders no goal from {camera!r} (it renders: {renders or 'none'})")
             self.goals.append({"id": self._goal_id(), "tag": f"goal, rendered from {camera}", "source": f"render:{camera}",
                                "render": camera, "src": None})
+
+    def load_goal_set(self, key):
+        """Replace the goals with a saved set. Its images go to the harness as JPEG, the same
+        bytes the model got when it was saved, so no capture on this harness is needed."""
+        with self.lock:
+            self._need("idle")
+            self.goals = []
+            for g in self.settings.goal_set(str(key)):
+                if "data" in g:
+                    self.goals.append({"id": self._goal_id(), "tag": g["tag"], "source": g["source"],
+                                       "jpeg": g["data"], "data": g["data"], "src": data_url(g["data"])})
+                else:
+                    self.goals.append({"id": self._goal_id(), "tag": g["tag"], "source": g["source"],
+                                       "render": g["render"], "src": None})
 
     def edit_goals(self, order, tags):
         with self.lock:
@@ -495,6 +567,7 @@ class App:
                                 (f"endpoint.{backend}", endpoint)):
                 self.settings.remember(kind, value)
             self.settings.set_advanced(advanced)
+            self.settings.remember_goals(directive, self.goals)
             goals = [{"tag": g["tag"], **{k: g[k] for k in ("capture", "jpeg", "render") if k in g}} for g in self.goals]
             self.current = {"directive": directive, "goals": len(goals), "backend": backend, "model": model,
                             "started": time.time(), "turn": 0, "context": 0, "advanced": advanced}
@@ -622,6 +695,7 @@ class App:
                     "dataset": self.dataset, "repo_ids": self.repo_ids, "watch_only": self.watch_only,
                     "goals": [{k: g[k] for k in ("id", "tag", "source", "src")} for g in self.goals],
                     "history": list(self.history), "current": current, "health": dict(self.health),
+                    "goal_sets": self.settings.goal_sets(),
                     "settings": {"recent": self.settings.data["recent"], "last": self.settings.data["last"],
                                  "advanced": self.settings.data["advanced"]},
                     "defaults": {"endpoint": DEFAULT_ENDPOINT, "model": DEFAULT_MODEL},
@@ -643,6 +717,7 @@ ACTIONS = {
     "upload": lambda app, b: app.upload(b.get("name") or "image", b.get("data") or ""),
     "render": lambda app, b: app.render_goal(b.get("camera")),
     "goals": lambda app, b: app.edit_goals(b.get("order") or [], b.get("tags") or {}),
+    "goal_set": lambda app, b: app.load_goal_set(b.get("key")),
     "pose": lambda app, b: app.pose(b.get("on")),
     "home": lambda app, b: app.home(),
     "calibrate": lambda app, b: app.calibrate(b.get("op"), b.get("camera"), b.get("u"), b.get("v")),
