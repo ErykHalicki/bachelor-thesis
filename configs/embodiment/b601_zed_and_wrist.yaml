@@ -33,6 +33,7 @@ hardware_notes: |
   - The ZED stands on a mount just behind the arm's base on its right (-y) side. Poses that would swing the arm back over that side are refused; reach them from the front instead.
   - With the fingers pointing straight down the arm reaches only so high: about z 0.20 m at 0.25 m out from the base, 0.17 m at 0.35 m, 0.14 m at 0.40 m and 0.10 m at 0.45 m (wrist_flex stops at 90 deg). Above that, hover with the fingers tilted: a move counts as arrived within a few cm and degrees, or pass free="rpy".
   - wrist_roll turns only +-90 deg. A two-finger grasp turned 180 deg about the fingers is the same grasp, and moves take whichever of the two the wrist reaches.
+  - The end effector is at the fingertips: to grasp something, bring it down to about the object's mid-height so the fingertips straddle it. At the height of its top they close on nothing.
   - The joints settle within a degree or two of where they are sent, a few mm at the fingertips. That is as close as the arm gets: don't write your own servo loops to close the last millimetres, think macro movements not micro.
   - Far out (0.40-0.48 m from the base) the arm sags: the fingertips sit 2.5-3 cm lower than sent. Aim that much higher there.
   - zed_left's depth is good to about 1 cm in the arm's frame (the table reads flat to under a millimetre), so trust arm.locate's numbers to that.

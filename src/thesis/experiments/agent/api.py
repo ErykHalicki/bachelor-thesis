@@ -260,9 +260,7 @@ A pose is {"xyz": [x, y, z], "rpy": [roll, pitch, yaw]}: metres in the arm's bas
 Rz(yaw) @ Ry(pitch) @ Rx(roll) (drpy turns combine the same way). rpy [0, 0, 0] points the
 fingers straight forward (+x); pitch tips them down, so pitch +90 points them straight down
 (approach [0, 0, -1]) and pitch -90 straight up; yaw turns them about the vertical. The end
-effector is the point midway between the two fingers, at their tips, so to grasp something
-bring it down to about the object's mid-height, where the fingertips straddle it: at the
-height of its top they close on nothing. With free, the free
+effector is the point midway between the two fingers, at their tips. With free, the free
 angles in "rpy" are only where the search starts.
 A reported pose (arm.state(), arm.fk) also has "approach", the unit vector the fingers point
 along (the gripper's x) in the base frame, and "closing", the one they close along (its y);

@@ -17,3 +17,4 @@ hardware_notes: |
   - The table top is z = 0: the arm's base stands on it.
   - With the fingers pointing straight down the arm reaches only so high: about z 0.20 m at 0.25 m out from the base, 0.17 m at 0.35 m, 0.14 m at 0.40 m and 0.10 m at 0.45 m (wrist_flex stops at 90 deg). Above that, hover with the fingers tilted: a move counts as arrived within 3 cm and 15 deg, or pass free="rpy".
   - wrist_roll turns only +-90 deg. A two-finger grasp turned 180 deg about the fingers is the same grasp, and moves take whichever of the two the wrist reaches.
+  - The end effector is at the fingertips: to grasp something, bring it down to about the object's mid-height so the fingertips straddle it. At the height of its top they close on nothing.
