@@ -259,7 +259,11 @@ class RemoteMatcher:
 
 
 class Stereo:
-    def __init__(self, K1, D1, K2, D2, R, T, size, matcher="foundation_stereo", server=None, **matcher_kw):
+    def __init__(self, K1, D1, K2, D2, R, T, size, matcher="foundation_stereo", server=None, rectified=None,
+                 **matcher_kw):
+        """`rectified`: the rectified pair's (P1, P2) to use instead of stereoRectify's alpha=0 fit,
+        for a lens whose distortion was fitted on a smaller field than this image covers (past
+        it the model folds back, and the fit zooms the rectified view to a sliver)."""
         import cv2
 
         if matcher not in MATCHERS:
@@ -269,6 +273,10 @@ class Stereo:
         w, h = self.size
         R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(K1, D1, K2, D2, self.size, R, T,
                                                     flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+        if rectified is not None:
+            P1, P2 = (np.asarray(P, dtype=float) for P in rectified)
+            f, cx, cy, tx = P1[0, 0], P1[0, 2], P1[1, 2], P2[0, 3] / P2[0, 0]
+            Q = np.array([[1, 0, 0, -cx], [0, 1, 0, -cy], [0, 0, 0, f], [0, 0, -1 / tx, 0]])
         self.maps = (cv2.initUndistortRectifyMap(K1, D1, R1, P1, self.size, cv2.CV_32FC1),
                      cv2.initUndistortRectifyMap(K2, D2, R2, P2, self.size, cv2.CV_32FC1))
         self.fx = float(P1[0, 0])
@@ -301,6 +309,10 @@ class Stereo:
         # own VGA section follows to the digit, with the same distortion and extrinsics
         from_hd = res == "VGA" and "LEFT_CAM_VGA" not in conf and "LEFT_CAM_HD" in conf
 
+        def fitted_K(side):
+            s = conf[f"{side}_CAM_{'HD' if from_hd else res}"]
+            return np.array([[float(s["fx"]), 0, float(s["cx"])], [0, float(s["fy"]), float(s["cy"])], [0, 0, 1]])
+
         def cam(side):
             s = conf[f"{side}_CAM_{'HD' if from_hd else res}"]
             fx, fy, cx, cy = (float(s[k]) for k in ("fx", "fy", "cx", "cy"))
@@ -322,6 +334,22 @@ class Stereo:
         R, _ = cv2.Rodrigues(rvec)
         T = np.array([-float(st["Baseline"]), float(st["TY"]), float(st["TZ"])]) / 1000.0
         (K1, D1), (K2, D2) = cam("LEFT"), cam("RIGHT")
+        if from_hd or (sx, sy) != (1.0, 1.0):
+            # rectify as at the fitted size (the lens model holds only over the field it was
+            # fitted on), and scale that rectified view to this image: for 640x360 from an HD
+            # fit, the HD rectified view at half size
+            fitted = (1280, 720) if from_hd else native
+            _, _, P1, P2, *_ = cv2.stereoRectify(fitted_K("LEFT"), D1, fitted_K("RIGHT"), D2, fitted, R, T,
+                                                 flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+            scale = min(width / fitted[0], height / fitted[1])
+            shift = np.array([(width - fitted[0] * scale) / 2, (height - fitted[1] * scale) / 2])
+            rectified = []
+            for P in (P1, P2):
+                P = P.copy()
+                P[:2, :] *= scale
+                P[:2, 2] += (scale - 1) * 0.5 + shift
+                rectified.append(P)
+            kw = {**kw, "rectified": rectified}
         return cls(K1, D1, K2, D2, R, T, (int(width), int(height)), **kw)
 
     @classmethod

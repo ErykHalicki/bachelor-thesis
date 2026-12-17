@@ -113,3 +113,50 @@ def test_a_640x360_zed_is_vga_stretched_and_a_fit_there_round_trips(tmp_path):
     again = Stereo.from_zed_conf(path, 640, 360, matcher="sgbm")
     for a, b in zip(again.calibration, small.calibration):
         np.testing.assert_allclose(a, b, atol=1e-9)
+
+
+def test_an_hd_fit_rectifies_640x360_as_the_hd_view_at_half_size():
+    # zima's lens fit (HD only): its distortion folds back past the HD field, which made
+    # stereoRectify's alpha=0 zoom the stretched VGA's rectified view to a sliver (fx 1600)
+    text = """[LEFT_CAM_HD]
+fx=774.0532552113742
+fy=774.0212802734542
+cx=640.5972976385707
+cy=342.64791615000934
+k1=-0.34625429013346215
+k2=0.16570879385247667
+p1=-0.00021735833865655938
+p2=1.1800636365900825e-05
+k3=-0.0439531033507133
+
+[RIGHT_CAM_HD]
+fx=772.0203177980259
+fy=772.1871703072957
+cx=641.2662214031707
+cy=348.247123202461
+k1=-0.34514118379007674
+k2=0.16200391016560375
+p1=-0.00032012275629668375
+p2=0.0003303369219120463
+k3=-0.040898973170608796
+
+[STEREO]
+Baseline=63.049268089012386
+TY=0.1273899080827547
+TZ=0.29736193612140854
+RX_HD=0.00029947164753782354
+CV_HD=0.011573453732957352
+RZ_HD=-0.0003115318340618704
+"""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "fit.conf"
+        path.write_text(text)
+        hd = Stereo.from_zed_conf(path, 1280, 720, matcher="sgbm")
+        small = Stereo.from_zed_conf(path, 640, 360, matcher="sgbm")
+    assert abs(small.fx - hd.fx / 2) < 1e-6 and abs(small.baseline - hd.baseline) < 1e-9
+    mx, my = small.maps[0]
+    assert 0 <= mx.min() and mx.max() < 640 and 0 <= my.min() and my.max() < 360
+    assert mx.max() - mx.min() > 400  # most of the frame, not a sliver

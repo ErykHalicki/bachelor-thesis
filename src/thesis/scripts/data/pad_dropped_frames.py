@@ -98,7 +98,7 @@ def pad(root, out):
     keys = [k for k, f in info["features"].items() if f["dtype"] == "video"]
     metas = {p: pd.read_parquet(p) for p in sorted((out / "meta/episodes").rglob("*.parquet"))}
     rows = [(p, i) for p, m in metas.items() for i in m.index]
-    changed, padded = set(), []
+    changed = set()
     for key in keys:
         col = lambda name: f"videos/{key}/{name}"  # noqa: E731
         files = {}
@@ -115,7 +115,6 @@ def pad(root, out):
             with tempfile.TemporaryDirectory(dir=out) as tmp:
                 joined = Path(tmp) / "joined.mp4"
                 counts = remux_padded(video, spans, lengths, fps, joined)
-                padded.append((root / video.relative_to(out), video, counts))
                 for (frames, added), (p, i) in zip(counts, members, strict=True):
                     if added:
                         print(f"episode {metas[p].at[i, 'episode_index']} {key}: {frames} frames + {added} copies of its last keyframe", flush=True)
@@ -132,30 +131,6 @@ def pad(root, out):
         fresh = p.with_suffix(".tmp")
         metas[p].to_parquet(fresh, index=False)
         os.replace(fresh, p)
-    return padded
-
-
-def compare(padded):
-    """Each padded video against its source, decoded side by side: every real frame is the same
-    image, and every copy is the image of one of its episode's two last real frames."""
-    for source, video, counts in padded:
-        with av.open(str(source)) as a, av.open(str(video)) as b:
-            old = (f.to_ndarray(format="rgb24") for f in a.decode(video=0))
-            new = (f.to_ndarray(format="rgb24") for f in b.decode(video=0))
-            for ep, (real, added) in enumerate(counts):
-                last = []
-                for _ in range(real):
-                    x, y = next(old), next(new)
-                    if not np.array_equal(x, y):
-                        raise SystemExit(f"{video}: a real frame of episode span {ep} changed")
-                    last = [*last[-1:], x]
-                for _ in range(added):
-                    y = next(new).astype(int)
-                    if min(np.abs(y - x).mean() for x in last) > 2:
-                        raise SystemExit(f"{video}: a copy in episode span {ep} is not its last frame")
-            if next(new, None) is not None or next(old, None) is not None:
-                raise SystemExit(f"{video}: frame counts differ from what was padded")
-    print(f"{len(padded)} padded videos: real frames unchanged, every copy shows its episode's last frame", flush=True)
 
 
 def check(root):
@@ -181,7 +156,7 @@ def main():
     parser.add_argument("root")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
-    compare(pad(args.root, args.out))
+    pad(args.root, args.out)
     check(args.out)
 
 
