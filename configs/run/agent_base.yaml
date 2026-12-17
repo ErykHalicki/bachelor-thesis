@@ -27,7 +27,6 @@ agent:
   show_max_side: 672           # show() and observation images are downscaled to this longest side (672 = the cameras' native width)
   keepout: []                  # no-go boxes in the base frame, [{name, x: [min, max], y: [...], z: [...]}]: an IK result or a motion that puts any part of the arm in one is refused; the model learns of them only from the embodiment's hardware_notes
   record_max_side: null        # recorded camera images whose longest side is over this are downscaled to it (null = as captured)
-  record_size: null            # [w, h]: recorded camera images larger than this are resized to exactly it (overrides record_max_side)
   jpeg_quality: 90             # every image the model gets is this JPEG, sent and stored (views/) byte for byte
   show_per_call: 4             # show() calls allowed per execute_code call
   reopen_after_episode: true   # finalize and resume the dataset after each saved episode, so its files are complete on disk

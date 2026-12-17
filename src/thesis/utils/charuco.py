@@ -221,10 +221,21 @@ def _num(x):
 
 def conf_text(calib, size, note=""):
     """`calib` (K1, D1, K2, D2, R, T) as a ZED .conf for the resolution `size` (w, h)."""
-    res = RESOLUTION_NAMES.get(tuple(size))
-    if res is None:
-        raise ValueError(f"{size} is not a ZED resolution; known: {sorted(RESOLUTION_NAMES)}")
+    from thesis.utils.stereo import zed_capture_size
+
+    # a size stretched from a native one (640x360 from VGA) is written as that native one
+    native = zed_capture_size(*(int(n) for n in size))
+    res = RESOLUTION_NAMES[native]
     K1, D1, K2, D2, R, T = (np.asarray(v, dtype=float) for v in calib)
+    sx, sy = size[0] / native[0], size[1] / native[1]
+
+    def unstretch(K):
+        K = K.copy()
+        K[0, 0], K[1, 1] = K[0, 0] / sx, K[1, 1] / sy
+        K[0, 2], K[1, 2] = (K[0, 2] + 0.5) / sx - 0.5, (K[1, 2] + 0.5) / sy - 0.5
+        return K
+
+    K1, K2 = unstretch(K1), unstretch(K2)
     T, rvec = T.ravel(), cv2.Rodrigues(R)[0].ravel()
     lines = [f"# {line}" for line in str(note).splitlines()]
     for side, K, D in (("LEFT", K1, D1), ("RIGHT", K2, D2)):

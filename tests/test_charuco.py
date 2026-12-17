@@ -96,3 +96,20 @@ def test_a_conf_fitted_at_hd_serves_vga_as_the_factory_file_does(tmp_path):
     truth = Stereo.from_zed_conf(factory, 672, 376, matcher="sgbm")
     for a, b in zip(derived.calibration, truth.calibration):
         np.testing.assert_allclose(a, b, atol=1e-6)
+
+
+def test_a_640x360_zed_is_vga_stretched_and_a_fit_there_round_trips(tmp_path):
+    from pathlib import Path
+
+    factory = Path(__file__).resolve().parents[1] / "assets/calibration/zed_SN13925480.conf"
+    vga = Stereo.from_zed_conf(factory, 672, 376, matcher="sgbm")
+    small = Stereo.from_zed_conf(factory, 640, 360, matcher="sgbm")
+    sx, sy = 640 / 672, 360 / 376
+    K = vga.calibration[0]
+    np.testing.assert_allclose(small.calibration[0], [[K[0, 0] * sx, 0, (K[0, 2] + 0.5) * sx - 0.5],
+                                                      [0, K[1, 1] * sy, (K[1, 2] + 0.5) * sy - 0.5], [0, 0, 1]])
+    path = tmp_path / "fit.conf"
+    path.write_text(charuco.conf_text(small.calibration, (640, 360)))
+    again = Stereo.from_zed_conf(path, 640, 360, matcher="sgbm")
+    for a, b in zip(again.calibration, small.calibration):
+        np.testing.assert_allclose(a, b, atol=1e-9)

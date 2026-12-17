@@ -36,6 +36,17 @@ from pathlib import Path
 import numpy as np
 
 ZED_RESOLUTIONS = {(2208, 1242): "2K", (1920, 1080): "FHD", (1280, 720): "HD", (672, 376): "VGA"}
+
+
+def zed_capture_size(width, height):
+    """The native ZED resolution a width x height image is stretched from: itself when native,
+    else the smallest native one covering it (as the fork's ZedCamera captures it)."""
+    if (width, height) in ZED_RESOLUTIONS:
+        return (width, height)
+    fits = [r for r in ZED_RESOLUTIONS if r[0] >= width and r[1] >= height]
+    if not fits:
+        raise ValueError(f"no ZED resolution covers {width}x{height}; known: {sorted(ZED_RESOLUTIONS)}")
+    return min(fits, key=lambda r: r[0] * r[1])
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FFS_CODE = REPO_ROOT / "external" / "fast-foundationstereo"
 FFS_CHECKPOINT = REPO_ROOT / "weights" / "fast_foundationstereo" / "23-36-37" / "model_best_bp2_serialize.pth"
@@ -275,9 +286,12 @@ class Stereo:
 
     @classmethod
     def from_zed_conf(cls, path, width, height, **kw):
-        res = ZED_RESOLUTIONS.get((int(width), int(height)))
-        if res is None:
-            raise ValueError(f"no ZED calibration for {width}x{height}; known: {sorted(ZED_RESOLUTIONS)}")
+        # a non-native size is the smallest native one covering it, stretched to it (the fork's
+        # ZedCamera capture_size): intrinsics scale per axis, pixel centres included
+        width, height = int(width), int(height)
+        native = zed_capture_size(width, height)
+        sx, sy = width / native[0], height / native[1]
+        res = ZED_RESOLUTIONS[native]
         conf = configparser.ConfigParser()
         if not conf.read(Path(path)):
             raise FileNotFoundError(f"stereo calibration {path} not found")
@@ -292,6 +306,7 @@ class Stereo:
             fx, fy, cx, cy = (float(s[k]) for k in ("fx", "fy", "cx", "cy"))
             if from_hd:
                 fx, fy, cx, cy = fx / 2, fy / 2, (cx + 31) / 2, (cy + 15) / 2
+            fx, fy, cx, cy = fx * sx, fy * sy, (cx + 0.5) * sx - 0.5, (cy + 0.5) * sy - 0.5
             K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
             # the five-coefficient model zed-open-capture rectifies with
             D = np.array([float(s[k]) for k in ("k1", "k2", "p1", "p2", "k3")])
