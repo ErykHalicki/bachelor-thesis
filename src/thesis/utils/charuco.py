@@ -4,9 +4,9 @@ around, and the fit (fit for a pair, fit_mono for one camera). The agent harness
 (Harness.lens_calibration, the GUI's lens card), so nothing else has to open the camera.
 
 The board is drawn at SQUARE_CSS CSS pixels a square, so its size in mm is SQUARE_CSS times
-the screen's width in mm over its width in CSS pixels. The result is written in the layout of
-a ZED factory .conf (one resolution's sections), in the R, T convention
-thesis.utils.stereo.Stereo.from_zed_conf reads; a single camera's as lens_yaml's YAML.
+the screen's width in mm over its width in CSS pixels. A pair's fit is
+written by its camera's module (thesis.utils.zed_mini.conf_text for the ZED Mini); a single
+camera's as lens_yaml's YAML.
 """
 
 import cv2
@@ -17,7 +17,6 @@ SQUARE_CSS = 120
 MARKER_RATIO = 0.75
 DICTIONARY = cv2.aruco.DICT_4X4_50
 MIN_CORNERS = 12
-RESOLUTION_NAMES = {(2208, 1242): "2K", (1920, 1080): "FHD", (1280, 720): "HD", (672, 376): "VGA"}
 
 
 def board(square=1.0):
@@ -195,6 +194,10 @@ def fit_mono(views, square_m, size, start=None):
             "dropped": len(obj) - len(keep), "fov_deg": fov}
 
 
+def _num(x):
+    return repr(float(x))
+
+
 def lens_yaml(K, D, size, note=""):
     """One camera's fit as YAML: size [w, h], K (3x3), D (OpenCV's five coefficients)."""
     lines = [f"# {line}" for line in str(note).splitlines()]
@@ -213,34 +216,3 @@ def read_lens_yaml(path, size):
     if tuple(data["size"]) != tuple(size):
         raise ValueError(f"{path} was fitted at {data['size']}, the camera runs at {list(size)}")
     return np.array(data["K"], float), np.array(data["D"], float)
-
-
-def _num(x):
-    return repr(float(x))
-
-
-def conf_text(calib, size, note=""):
-    """`calib` (K1, D1, K2, D2, R, T) as a ZED .conf for the resolution `size` (w, h)."""
-    from thesis.utils.stereo import zed_capture_size
-
-    # a size stretched from a native one (640x360 from VGA) is written as that native one
-    native = zed_capture_size(*(int(n) for n in size))
-    res = RESOLUTION_NAMES[native]
-    K1, D1, K2, D2, R, T = (np.asarray(v, dtype=float) for v in calib)
-    sx, sy = size[0] / native[0], size[1] / native[1]
-
-    def unstretch(K):
-        K = K.copy()
-        K[0, 0], K[1, 1] = K[0, 0] / sx, K[1, 1] / sy
-        K[0, 2], K[1, 2] = (K[0, 2] + 0.5) / sx - 0.5, (K[1, 2] + 0.5) / sy - 0.5
-        return K
-
-    K1, K2 = unstretch(K1), unstretch(K2)
-    T, rvec = T.ravel(), cv2.Rodrigues(R)[0].ravel()
-    lines = [f"# {line}" for line in str(note).splitlines()]
-    for side, K, D in (("LEFT", K1, D1), ("RIGHT", K2, D2)):
-        lines += [f"[{side}_CAM_{res}]", f"fx={_num(K[0, 0])}", f"fy={_num(K[1, 1])}", f"cx={_num(K[0, 2])}", f"cy={_num(K[1, 2])}"]
-        lines += [f"{k}={_num(v)}" for k, v in zip(("k1", "k2", "p1", "p2", "k3"), D.ravel())] + [""]
-    lines += ["[STEREO]", f"Baseline={_num(-T[0] * 1000)}", f"TY={_num(T[1] * 1000)}", f"TZ={_num(T[2] * 1000)}",
-              f"RX_{res}={_num(rvec[0])}", f"CV_{res}={_num(rvec[1])}", f"RZ_{res}={_num(rvec[2])}"]
-    return "\n".join(lines) + "\n"

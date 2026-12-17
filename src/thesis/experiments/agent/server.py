@@ -391,6 +391,7 @@ class Harness:
         in the model's code; it is never shown to the model or recorded. With `server:` the
         matcher runs on that machine's `scripts/serve.py`. It is loaded and run once here
         unless `warmup: false`, so the first arm.depth() is fast."""
+        from thesis.utils import zed_mini
         from thesis.utils.stereo import Stereo
 
         def resolve(p):
@@ -415,12 +416,12 @@ class Harness:
                 stereo = None
                 if own.exists():
                     try:
-                        stereo = Stereo.from_zed_conf(own, width, height, **spec)
+                        stereo = zed_mini.stereo(own, width, height, **spec)
                         print(f"{left}: lens calibration from {own}", flush=True)
                     except (KeyError, ValueError) as err:
                         print(f"{left}: {own} has no {width}x{height} calibration ({err!r}); using {calibration}", flush=True)
                 if stereo is None:
-                    stereo = Stereo.from_zed_conf(resolve(calibration), width, height, **spec)
+                    stereo = zed_mini.stereo(resolve(calibration), width, height, **spec)
             if warmup:
                 stereo.warmup()
             out[left] = (right, stereo)
@@ -788,7 +789,8 @@ class Harness:
         from the current calibration; "save" writes the fit to this machine's
         configs/calibration/<camera>_stereo.conf (a single camera's <camera>_lens.yaml; ignored
         by git), which depth and pixel maths use at once and on every later start; "stop" drops it all. Only between episodes. Returns the status."""
-        from thesis.utils.charuco import Capture, conf_text, fit, fit_mono
+        from thesis.utils.charuco import Capture, fit, fit_mono
+        from thesis.utils.zed_mini import conf_text
 
         if self.active and op != "status":
             raise RuntimeError("lenses cannot be calibrated during an episode")
@@ -848,7 +850,7 @@ class Harness:
                 self.lens = None
 
     def _save_lens(self, lens, conf_text):
-        from thesis.utils.stereo import Stereo
+        from thesis.utils import zed_mini
 
         camera, result = lens["camera"], lens["result"]
         path = LENS_DIR / f"{camera}_stereo.conf"
@@ -858,7 +860,7 @@ class Harness:
                 f"rectified row error {result['row_error']['fit']} px (median, p90); this machine's own file, ignored by git")
         path.write_text(conf_text(result["calib"], lens["size"], note))
         right, old = self.arm.stereo[camera]
-        stereo = Stereo.from_zed_conf(path, *lens["size"], **self.stereo_specs[camera])
+        stereo = zed_mini.stereo(path, *lens["size"], **self.stereo_specs[camera])
         stereo.matcher = old.matcher
         with self.lock:
             self.arm.stereo[camera] = (right, stereo)

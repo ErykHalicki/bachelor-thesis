@@ -4,8 +4,7 @@ pair from rendered boards; the .conf it writes loads in Stereo with the same bas
 import cv2
 import numpy as np
 
-from thesis.utils import charuco
-from thesis.utils.stereo import Stereo
+from thesis.utils import charuco, zed_mini
 
 SQUARE = 0.024
 SIZE = (1280, 720)
@@ -50,8 +49,8 @@ def test_fit_recovers_a_known_pair_and_the_conf_loads(tmp_path):
     assert abs(result["baseline_mm"] - BASELINE * 1000) < 0.3
     assert result["row_error"]["fit"][0] < 0.2
     path = tmp_path / "zed_left_stereo.conf"
-    path.write_text(charuco.conf_text(result["calib"], SIZE, "test"))
-    stereo = Stereo.from_zed_conf(path, *SIZE, matcher="sgbm")
+    path.write_text(zed_mini.conf_text(result["calib"], SIZE, "test"))
+    stereo = zed_mini.stereo(path, *SIZE, matcher="sgbm")
     assert abs(stereo.baseline - BASELINE) < 3e-4
     assert abs(stereo.K[0, 0] - K[0, 0]) < 3
 
@@ -92,8 +91,8 @@ def test_a_conf_fitted_at_hd_serves_vga_as_the_factory_file_does(tmp_path):
     with open(hd_only, "w") as f:
         conf.write(f)
 
-    derived = Stereo.from_zed_conf(hd_only, 672, 376, matcher="sgbm")
-    truth = Stereo.from_zed_conf(factory, 672, 376, matcher="sgbm")
+    derived = zed_mini.stereo(hd_only, 672, 376, matcher="sgbm")
+    truth = zed_mini.stereo(factory, 672, 376, matcher="sgbm")
     for a, b in zip(derived.calibration, truth.calibration):
         np.testing.assert_allclose(a, b, atol=1e-6)
 
@@ -102,15 +101,15 @@ def test_a_640x360_zed_is_vga_stretched_and_a_fit_there_round_trips(tmp_path):
     from pathlib import Path
 
     factory = Path(__file__).resolve().parents[1] / "assets/calibration/zed_SN13925480.conf"
-    vga = Stereo.from_zed_conf(factory, 672, 376, matcher="sgbm")
-    small = Stereo.from_zed_conf(factory, 640, 360, matcher="sgbm")
+    vga = zed_mini.stereo(factory, 672, 376, matcher="sgbm")
+    small = zed_mini.stereo(factory, 640, 360, matcher="sgbm")
     sx, sy = 640 / 672, 360 / 376
     K = vga.calibration[0]
     np.testing.assert_allclose(small.calibration[0], [[K[0, 0] * sx, 0, (K[0, 2] + 0.5) * sx - 0.5],
                                                       [0, K[1, 1] * sy, (K[1, 2] + 0.5) * sy - 0.5], [0, 0, 1]])
     path = tmp_path / "fit.conf"
-    path.write_text(charuco.conf_text(small.calibration, (640, 360)))
-    again = Stereo.from_zed_conf(path, 640, 360, matcher="sgbm")
+    path.write_text(zed_mini.conf_text(small.calibration, (640, 360)))
+    again = zed_mini.stereo(path, 640, 360, matcher="sgbm")
     for a, b in zip(again.calibration, small.calibration):
         np.testing.assert_allclose(a, b, atol=1e-9)
 
@@ -154,8 +153,8 @@ RZ_HD=-0.0003115318340618704
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "fit.conf"
         path.write_text(text)
-        hd = Stereo.from_zed_conf(path, 1280, 720, matcher="sgbm")
-        small = Stereo.from_zed_conf(path, 640, 360, matcher="sgbm")
+        hd = zed_mini.stereo(path, 1280, 720, matcher="sgbm")
+        small = zed_mini.stereo(path, 640, 360, matcher="sgbm")
     assert abs(small.fx - hd.fx / 2) < 1e-6 and abs(small.baseline - hd.baseline) < 1e-9
     mx, my = small.maps[0]
     assert 0 <= mx.min() and mx.max() < 640 and 0 <= my.min() and my.max() < 360
