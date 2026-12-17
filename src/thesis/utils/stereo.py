@@ -36,6 +36,10 @@ from pathlib import Path
 import numpy as np
 
 ZED_RESOLUTIONS = {(2208, 1242): "2K", (1920, 1080): "FHD", (1280, 720): "HD", (672, 376): "VGA"}
+# where each mode's pixels sit on the sensor: a mode pixel u is 2K pixel scale * u + offset
+# (binning and crop; read off the factory .conf, whose sections follow it to the digit)
+ZED_MODES = {(2208, 1242): (1, (0, 0)), (1920, 1080): (1, (144, 81)),
+             (1280, 720): (2, (-173, -96)), (672, 376): (4, (-235, -126))}
 
 
 def zed_capture_size(width, height):
@@ -293,64 +297,72 @@ class Stereo:
                         else MATCHERS[matcher](**matcher_kw))
 
     @classmethod
-    def from_zed_conf(cls, path, width, height, **kw):
-        # a non-native size is the smallest native one covering it, stretched to it (the fork's
-        # ZedCamera capture_size): intrinsics scale per axis, pixel centres included
+    def from_zed_conf(cls, path, width, height, source_resolution=None, **kw):
+        """A pair from a ZED .conf, for images of width x height: a native mode, or a size
+        stretched from the smallest native one covering it (the fork's ZedCamera, e.g. 640x360
+        from VGA). The calibration is read from the file's `source_resolution` section ("HD",
+        "VGA", ...; default the image's own native mode if the file has it, else the largest
+        it has) and carried to the image through ZED_MODES. The pair is rectified as at the
+        source size and that rectified view scaled to the image, since a lens model holds only
+        over the field it was fitted on."""
+        import cv2
+
         width, height = int(width), int(height)
         native = zed_capture_size(width, height)
-        sx, sy = width / native[0], height / native[1]
-        res = ZED_RESOLUTIONS[native]
         conf = configparser.ConfigParser()
         if not conf.read(Path(path)):
             raise FileNotFoundError(f"stereo calibration {path} not found")
-
-        # a file fitted at HD only (the harness's lens calibration) serves VGA too: the VGA frame
-        # is the HD frame shifted by (31, 15) px and binned 2x2, the mapping the factory file's
-        # own VGA section follows to the digit, with the same distortion and extrinsics
-        from_hd = res == "VGA" and "LEFT_CAM_VGA" not in conf and "LEFT_CAM_HD" in conf
-
-        def fitted_K(side):
-            s = conf[f"{side}_CAM_{'HD' if from_hd else res}"]
-            return np.array([[float(s["fx"]), 0, float(s["cx"])], [0, float(s["fy"]), float(s["cy"])], [0, 0, 1]])
+        have = [size for size, name in ZED_RESOLUTIONS.items() if f"LEFT_CAM_{name}" in conf]
+        if source_resolution is not None:
+            source = next((size for size, name in ZED_RESOLUTIONS.items() if name == source_resolution), None)
+            if source not in have:
+                raise ValueError(f"{path} has no {source_resolution} calibration")
+        elif native in have:
+            source = native
+        elif have:
+            source = max(have, key=lambda r: r[0] * r[1])
+        else:
+            raise ValueError(f"{path} has no ZED calibration section")
+        res = ZED_RESOLUTIONS[source]
+        # source pixel -> sensor (2K grid) -> native pixel -> stretched pixel, per axis: u' = a u + b
+        (ks, os), (kn, on) = ZED_MODES[source], ZED_MODES[native]
+        sx, sy = width / native[0], height / native[1]
+        a = np.array([ks / kn * sx, ks / kn * sy])
+        b = np.array([((os[0] - on[0]) / kn + 0.5) * sx - 0.5, ((os[1] - on[1]) / kn + 0.5) * sy - 0.5])
 
         def cam(side):
-            s = conf[f"{side}_CAM_{'HD' if from_hd else res}"]
-            fx, fy, cx, cy = (float(s[k]) for k in ("fx", "fy", "cx", "cy"))
-            if from_hd:
-                fx, fy, cx, cy = fx / 2, fy / 2, (cx + 31) / 2, (cy + 15) / 2
-            fx, fy, cx, cy = fx * sx, fy * sy, (cx + 0.5) * sx - 0.5, (cy + 0.5) * sy - 0.5
-            K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
+            s = conf[f"{side}_CAM_{res}"]
+            K = np.array([[float(s["fx"]), 0, float(s["cx"])], [0, float(s["fy"]), float(s["cy"])], [0, 0, 1]])
             # the five-coefficient model zed-open-capture rectifies with
             D = np.array([float(s[k]) for k in ("k1", "k2", "p1", "p2", "k3")])
             return K, D
 
-        import cv2
-
         # as zed-open-capture builds it: R from the Rodrigues vector (RX, CV, RZ), and the
         # right camera sits `Baseline` mm to the left camera's right
         st = conf["STEREO"]
-        ext = "HD" if from_hd else res
-        rvec = np.array([float(st[f"RX_{ext}"]), float(st[f"CV_{ext}"]), float(st[f"RZ_{ext}"])])
+        rvec = np.array([float(st[f"RX_{res}"]), float(st[f"CV_{res}"]), float(st[f"RZ_{res}"])])
         R, _ = cv2.Rodrigues(rvec)
         T = np.array([-float(st["Baseline"]), float(st["TY"]), float(st["TZ"])]) / 1000.0
-        (K1, D1), (K2, D2) = cam("LEFT"), cam("RIGHT")
-        if from_hd or (sx, sy) != (1.0, 1.0):
-            # rectify as at the fitted size (the lens model holds only over the field it was
-            # fitted on), and scale that rectified view to this image: for 640x360 from an HD
-            # fit, the HD rectified view at half size
-            fitted = (1280, 720) if from_hd else native
-            _, _, P1, P2, *_ = cv2.stereoRectify(fitted_K("LEFT"), D1, fitted_K("RIGHT"), D2, fitted, R, T,
-                                                 flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
-            scale = min(width / fitted[0], height / fitted[1])
-            shift = np.array([(width - fitted[0] * scale) / 2, (height - fitted[1] * scale) / 2])
-            rectified = []
-            for P in (P1, P2):
-                P = P.copy()
-                P[:2, :] *= scale
-                P[:2, 2] += (scale - 1) * 0.5 + shift
-                rectified.append(P)
-            kw = {**kw, "rectified": rectified}
-        return cls(K1, D1, K2, D2, R, T, (int(width), int(height)), **kw)
+        (K1s, D1), (K2s, D2) = cam("LEFT"), cam("RIGHT")
+        if source == (width, height):
+            return cls(K1s, D1, K2s, D2, R, T, source, **kw)
+
+        def carry(K):
+            K = K.copy()
+            K[0, 0], K[1, 1] = K[0, 0] * a[0], K[1, 1] * a[1]
+            K[0, 2], K[1, 2] = K[0, 2] * a[0] + b[0], K[1, 2] * a[1] + b[1]
+            return K
+
+        _, _, P1, P2, *_ = cv2.stereoRectify(K1s, D1, K2s, D2, source, R, T, flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+        scale = min(width / source[0], height / source[1])
+        shift = np.array([(width - source[0] * scale) / 2, (height - source[1] * scale) / 2]) + (scale - 1) * 0.5
+        rectified = []
+        for P in (P1, P2):
+            P = P.copy()
+            P[:2, :] *= scale
+            P[:2, 2] += shift
+            rectified.append(P)
+        return cls(carry(K1s), D1, carry(K2s), D2, R, T, (width, height), rectified=rectified, **kw)
 
     @classmethod
     def from_pinhole(cls, width, height, fov, baseline, **kw):
