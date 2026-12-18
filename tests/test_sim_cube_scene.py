@@ -1,5 +1,3 @@
-import pathlib
-
 import numpy as np
 import pytest
 
@@ -7,6 +5,24 @@ pytest.importorskip("genesis")
 torch = pytest.importorskip("torch")
 if not torch.cuda.is_available():
     pytest.skip("Genesis scene tests need a GPU", allow_module_level=True)
+
+
+def sim_robot(width, height, stereo=False):
+    """A Genesis B601 on the bare floor: a camera in front of the arm looking down at it
+    (and its stereo partner 63 mm to the side), and one on the gripper."""
+    def front(y):
+        return {"width": width, "height": height, "fov": 54.2,
+                "pos": [0.8, y, 0.5], "lookat": [0.2, y, 0.15]}
+
+    views = {"zed_left": front(-0.0315)} | ({"zed_right": front(0.0315)} if stereo else {})
+    return {
+        "type": "b601_genesis", "id": "b601_genesis", "fps": 30, "steps_per_action": 3,
+        "views": {"wrist_cam": {"width": width, "height": height, "fov": 28.6, "link": "end_link",
+                                "pos": [-0.1088, 0.001, 0.0717], "lookat": [-0.0644, 0.001, 0.0486],
+                                "up": [0.462, 0.0, 0.887]}},
+        "scene": {"views": views, "cube_x": [0.22, 0.34], "cube_y": [-0.1, 0.1], "seed": None,
+                  "viewer": False},
+    }
 
 
 def test_b601_picks_and_lifts_cube():
@@ -18,19 +34,14 @@ def test_b601_picks_and_lifts_cube():
 
 
 def test_sim_robot_is_a_drop_in_for_eval():
-    """The embodiment config decodes through the eval's path into a lerobot Robot that
-    takes actions, renders every view, and re-places the cube on go_home."""
-    from hydra import compose, initialize_config_dir
+    """A robot config decodes through the eval's path into a lerobot Robot that takes
+    actions, renders every view, and re-places the cube on go_home."""
     from lerobot.robots.utils import make_robot_from_config
-    from omegaconf import OmegaConf
 
     from thesis.envs.robots import decode_robot_config as _decode_robot_config
     from thesis.envs.b601 import HOME, OPEN_DEG
 
-    config_dir = pathlib.Path(__file__).resolve().parents[1] / "configs"
-    with initialize_config_dir(str(config_dir), version_base=None):
-        cfg = compose("eval/b601_genesis_wrist").eval.robot
-    robot = make_robot_from_config(_decode_robot_config(OmegaConf.to_container(cfg, resolve=True)))
+    robot = make_robot_from_config(_decode_robot_config(sim_robot(640, 360, stereo=True)))
     robot.connect()
 
     obs = robot.get_observation()
@@ -73,18 +84,13 @@ def test_the_expert_ends_where_the_goal_image_shows():
     the cube on the target, the arm at home. That is what lets a goal-image policy trained
     on these demos read the goal it is given. The image differs from the first frame only
     where the cube is (a few hundred pixels at 224x126)."""
-    from hydra import compose, initialize_config_dir
     from lerobot.robots.utils import make_robot_from_config
     from lerobot.utils.feature_utils import build_dataset_frame
-    from omegaconf import OmegaConf
 
     from thesis.envs.robots import decode_robot_config, observation_features, privileged_frame, sensor_features
     from thesis.envs.scripted import B601PickPlace
 
-    config_dir = pathlib.Path(__file__).resolve().parents[1] / "configs"
-    with initialize_config_dir(str(config_dir), version_base=None):
-        cfg = compose("eval/b601_genesis_small").eval.robot
-    cfg = OmegaConf.to_container(cfg, resolve=True)
+    cfg = sim_robot(224, 126)
     cfg["scene"]["seed"] = 3
     robot = make_robot_from_config(decode_robot_config(cfg))
     robot.connect()

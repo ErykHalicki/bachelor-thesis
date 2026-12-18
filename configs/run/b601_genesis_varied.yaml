@@ -21,8 +21,6 @@ eval:
     type: scripted
     name: b601_varied
     task: ${..robot.scene.task}
-    bin_height: ${..robot.scene.bin_height}
-    bin_inner: ${..robot.scene.bin_inner}
   success: env
   end_on_success: false
   record_failures: true

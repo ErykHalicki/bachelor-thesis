@@ -1,45 +1,44 @@
-"""Every goal-reaching method is a GenericModel config (configs/algorithm/gc_*, lewm_*,
-hjepa_*). These tests compose and build each one, then check what the pieces are supposed
-to do on a world small enough to know the answer: a point moving along a line."""
-
-import pathlib
+"""The goal-conditioned value (TRL, rl_losses.TRLLoss) and the actors that plan over a
+model, checked on a world small enough to know the answer: a point moving along a line."""
 
 import numpy as np
 import pytest
 import torch
-from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from thesis.algorithms import build_algorithm
-from thesis.algorithms.nets import MLPTrunk, NetGroup
 from thesis.datasets.samples import OTHER, draw
 from thesis.utils.spec import is_sampled
 
-CONFIG_DIR = pathlib.Path(__file__).resolve().parents[1] / "configs"
-GC = ["gc_gcbc", "gc_flow_gcbc", "gc_gciql", "gc_hiql", "gc_crl", "gc_sac", "gc_dreamer",
-      "gc_gcsearch"]
-STATE_ENVS = ["pusht", "ocbench_state"]
 SMALL = {"type": "mlp", "width": 64, "depth": 2}
+CHUNK = 10
 
 
-def algorithm(name, env=None, **over):
-    overrides = [f"algorithm={name}"]
-    if env:
-        overrides.append(f"algorithm/gc_env@algorithm={env}")
-    with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):
-        cfg = compose(config_name="base", overrides=overrides)
-    cfg = OmegaConf.to_container(cfg.algorithm, resolve=True)
-    for k, v in over.items():
-        cfg[k] = v
-    return OmegaConf.create(cfg)
-
-
-def small(name, env="pusht", **over):
-    cfg = algorithm(name, env, **over)
-    cfg.model = dict(SMALL)
-    for net in (cfg.get("nets") or {}).values():
-        net.pop("model", None)
-    return build_algorithm(cfg)
+def line_value(state=None):
+    """A TRL value on the line world: V(s, g) from hindsight goals and waypoints between the
+    state and the goal. The 8-d position is the state (or `state`, a composite one), its
+    first 6 coordinates the goal, and the value net a small MLP."""
+    return OmegaConf.create({
+        "name": "generic_model",
+        "action_dim": 2, "chunk": CHUNK, "chunk_last": CHUNK - 1, "fps": 10,
+        "model": dict(SMALL),
+        "encoders": {"goal_dims": {"type": "select", "dims": "0..5"}},
+        "samples": {
+            "goal": {"type": "hindsight", "future": 1.0, "unit": CHUNK},
+            "waypoint": {"type": "between", "start": 0, "end": "goal", "unit": CHUNK}},
+        "conditioning": {
+            "state": state or {"from": "observation.state", "dim": 8, "index": "0", "fps": 10},
+            "goal": {"from": "observation.state", "encoder": "goal_dims", "dim": 6,
+                     "index": "@goal", "fps": 10},
+            "waypoint_state": {"like": "state", "index": "@waypoint", "via": None},
+            "waypoint_goal": {"like": "goal", "index": "@waypoint", "via": None}},
+        "predict": {"value": {"type": "value", "link": "sigmoid"}},
+        "nets": {"value": {"streams": ["value"], "inputs": ["state", "goal"]}},
+        "targets": {"value": 0.005},
+        "losses": [{"type": "trl", "stream": "value", "goal": "goal", "waypoint": "waypoint",
+                    "via": {"state": "waypoint_state", "goal": "waypoint_goal"},
+                    "unit": CHUNK, "gamma": 0.99, "expectile": 0.7, "lam": 0.5}],
+    })
 
 
 class LineWorld:
@@ -103,146 +102,6 @@ def train(model, world, steps, B=128, lr=1e-3):
     return out
 
 
-def act_obs(model, state, goal):
-    """An act-time batch: one history row per field offset, then the goal as every sampled
-    row (the goal_fields contract)."""
-    B = state.shape[0]
-    hist = state[:, None].expand(B, len(model.field_offsets["observation.state"]), -1)
-    rows = [hist] + [goal[:, None]] * len(model.goal_fields["observation.state"])
-    return {"observation.state": torch.cat(rows, 1)}
-
-
-@pytest.mark.parametrize("env", STATE_ENVS)
-@pytest.mark.parametrize("name", GC)
-def test_every_method_builds_trains_and_acts(name, env):
-    torch.manual_seed(0)
-    model = small(name, env)
-    dims = {"pusht": (8, 2), "ocbench_state": (28, 7)}[env]
-    world = LineWorld(state_dim=dims[0], action_dim=dims[1])
-    out = train(model, world, 2, B=16)
-    assert torch.isfinite(out["loss"])
-    assert set(model.goal_fields) == {"observation.state"}
-    assert all(o <= 0 for o in model.field_offsets["observation.state"])
-    s = torch.zeros(3, dims[0])
-    a = model.act(act_obs(model, s, s + 0.5))
-    assert a.shape == (3, {"pusht": 10, "ocbench_state": 5}[env], dims[1])
-    assert torch.isfinite(a).all()
-
-
-@pytest.mark.parametrize("name", ["lewm_pusht", "hjepa_pusht", "hjepa_ocbench", "lewm_b601",
-                                  "hjepa_b601"])
-def test_jepa_configs_compose(name):
-    cfg = algorithm(name)
-    assert cfg.name == "generic_model"
-    assert cfg.actor.type in ("mpc", "hierarchical")
-
-
-@pytest.mark.parametrize("env", ["ocbench_pixels", "pusht_pixels", "b601"])
-def test_pixel_envs_compose(env):
-    cfg = algorithm("gc_gcsearch", env)
-    assert cfg.conditioning.goal.index == "@goal"
-
-
-def test_nets_share_nothing_and_read_only_their_inputs():
-    model = small("gc_gciql")
-    assert isinstance(model.predictor, NetGroup)
-    assert all(isinstance(n, MLPTrunk) for n in model.predictor.nets.values())
-    latent = {"state": torch.randn(4, 1, 8), "goal": torch.randn(4, 1, 6),
-              "chunk": torch.randn(4, 10, 2)}
-    a1 = model.evaluate(["action"], latent)["action"]
-    a2 = model.evaluate(["action"], {**latent, "chunk": torch.randn(4, 10, 2)})["action"]
-    assert torch.equal(a1, a2), "the policy read the action chunk"
-    q1 = model.evaluate(["q"], latent)["q"]
-    q2 = model.evaluate(["q"], {**latent, "chunk": torch.randn(4, 10, 2)})["q"]
-    assert not torch.equal(q1, q2), "the critic ignored the action chunk"
-    critic = list(model.predictor.nets["critic"].parameters())
-    policy = list(model.predictor.nets["policy"].parameters())
-    assert not {id(p) for p in critic} & {id(p) for p in policy}
-
-
-def test_frozen_evaluation_moves_inputs_not_weights():
-    model = small("gc_gciql")
-    chunk = torch.randn(4, 10, 2, requires_grad=True)
-    latent = {"state": torch.randn(4, 1, 8), "goal": torch.randn(4, 1, 6), "chunk": chunk}
-    model.evaluate(["q"], latent, params="frozen")["q"].sum().backward()
-    assert chunk.grad is not None and chunk.grad.abs().sum() > 0
-    assert all(p.grad is None for p in model.predictor.nets["critic"].parameters())
-
-
-def test_target_network_follows_by_ema():
-    model = small("gc_gciql")
-    live, target = model.trunks()["critic"], model.target_nets["critic"]
-    for p, t in zip(live.parameters(), target.parameters()):
-        assert torch.equal(p, t)
-    with torch.no_grad():
-        for p in live.parameters():
-            p.add_(1.0)
-    before = [t.clone() for t in target.parameters()]
-    model.after_step()
-    rate = model.target_rates["critic"]
-    for b, t in zip(before, target.parameters()):
-        assert torch.allclose(t, b + rate, atol=1e-6)
-
-
-def test_residual_world_model_predicts_states_and_trains_on_standardized_deltas():
-    torch.manual_seed(0)
-    model = small("gc_gcsearch")
-    world = LineWorld()
-    train(model, world, 300, B=128)
-    std = model.delta_std_next_state_pred
-    # one decision moves the point 10 rows * 0.02 = 0.2: the fitted delta std sees it
-    assert 0.05 < float(std.mean()) < 0.5
-    s = torch.zeros(64, 1, 8)
-    chunk = torch.zeros(64, 10, 2)
-    chunk[:32, :, 0] = 1.0
-    chunk[32:, :, 0] = -1.0
-    latent = {"state": s, "chunk": chunk, "goal": torch.zeros(64, 1, 6)}
-    nxt = model.evaluate(["next_state_pred"], latent)["next_state_pred"][:, 0, 0]
-    assert nxt[:32].mean() > 0.1 and nxt[32:].mean() < -0.1
-
-
-def test_gcsearch_value_falls_with_distance_to_the_goal():
-    torch.manual_seed(0)
-    model = small("gc_gcsearch")
-    world = LineWorld(seed=1)
-    train(model, world, 600, B=256)
-    p = torch.linspace(-0.8, 0.8, 9)
-    gaps = torch.tensor([0.0, 0.2, 0.6, 1.0])
-    s = p.repeat_interleave(len(gaps))
-    g = s + gaps.repeat(len(p))
-    latent = {"state": s.view(-1, 1, 1).expand(-1, 1, 8).contiguous(),
-              "goal": g.view(-1, 1, 1).expand(-1, 1, 6).contiguous()}
-    v = model.linked("value", model.evaluate(["value"], latent)["value"]).view(len(p), len(gaps))
-    assert (v[:, 0] > v[:, -1]).float().mean() >= 0.8
-    assert float(v[:, 0].mean()) > float(v[:, 1].mean()) > float(v[:, -1].mean())
-
-
-def test_gcbc_heads_toward_the_goal():
-    torch.manual_seed(0)
-    model = small("gc_gcbc")
-    world = LineWorld(seed=2)
-    train(model, world, 300, B=128)
-    s = torch.zeros(32, 8)
-    g = torch.zeros(32, 8)
-    g[:16] += 0.5
-    g[16:] -= 0.5
-    a = model.act(act_obs(model, s, g))[:, :, 0].mean(1)
-    assert (a[:16] > 0).all() and (a[16:] < 0).all()
-
-
-def test_iql_v_is_an_upper_expectile_of_q():
-    torch.manual_seed(0)
-    model = small("gc_gciql")
-    world = LineWorld(seed=3)
-    train(model, world, 300, B=128)
-    batch = world.batch(model, 256)
-    with torch.no_grad():
-        ctx = model._build_context(batch)
-        v = model.evaluate(["v"], ctx["latent"])["v"].view(-1)
-        q = model.evaluate(["q"], ctx["latent"], params="target")["q"].min(-1).values.view(-1)
-    assert float((q > v).float().mean()) < 0.5
-
-
 class _LineModel:
     """A stand-in GenericModel for the actors: exact line dynamics, a value that is
     exp(-|state - goal|), and a policy whose mean pushes toward the goal."""
@@ -298,6 +157,7 @@ def _line_obs(B=8):
 
 def test_mpc_steps_toward_the_goal():
     from thesis.planning.actors import build_actor
+    torch.manual_seed(0)
     model = _LineModel()
     actor = build_actor({"type": "mpc", "cost": "value", "value": "value", "model": "next",
                          "state": "state", "action_input": "chunk", "action_shape": [1, 1],
@@ -336,13 +196,6 @@ def test_rerank_takes_the_best_q():
     assert torch.allclose(model.last_value, torch.exp(-(a - g).abs().view(-1)), atol=1e-5)
 
 
-def test_sampled_rows_must_be_defined():
-    cfg = algorithm("gc_gcbc")
-    cfg.conditioning.goal.index = "@nowhere"
-    with pytest.raises(ValueError, match="nowhere"):
-        build_algorithm(cfg)
-
-
 def test_like_inherits_and_overrides():
     from thesis.utils.spec import expand_spec
     out = expand_spec({"a": {"from": "x", "dim": 3, "index": "0", "type": "flow"},
@@ -350,62 +203,6 @@ def test_like_inherits_and_overrides():
     assert out["b"] == {"from": "x", "dim": 3, "index": "5", "via": None}
     with pytest.raises(ValueError, match="cycle"):
         expand_spec({"a": {"like": "b"}, "b": {"like": "a"}})
-
-
-def composite(name="gc_gcsearch"):
-    """`name` on Push-T with a composite state: the 8-d position and a 6-d selection of it
-    as a second part (the B601's camera tokens + joints, in miniature)."""
-    cfg = algorithm(name, "pusht")
-    cfg.model = dict(SMALL)
-    cfg.conditioning.state = {
-        "index": "0", "fps": cfg.fps,
-        "parts": {"scene": {"from": "observation.state", "dim": 8},
-                  "proprio": {"from": "observation.state", "encoder": "goal_dims", "dim": 6}}}
-    return cfg
-
-
-def test_composite_state_expands_into_parts_at_each_streams_rows():
-    from thesis.utils.spec import expand_spec, spec_fields, tokens_per_step
-    cfg = composite()
-    out = expand_spec(cfg.conditioning)
-    assert out["state.proprio"]["index"] == "0" and out["state.proprio"]["part_of"] == "state"
-    assert out["next_state.proprio"]["index"] == cfg.chunk
-    assert out["next_state.scene"]["via"] is None
-    assert spec_fields("state", out["state"]) == []
-    assert out["state"]["dim"] == 8 and tokens_per_step(out["state"]) == 2
-
-
-def test_composite_state_is_one_stream_of_padded_parts():
-    torch.manual_seed(0)
-    model = build_algorithm(composite())
-    assert "state.scene" not in model.conditioning and "state" in model.conditioning
-    assert model.field_offsets["observation.state"] == [0]
-    world = LineWorld()
-    batch = world.batch(model, 4)
-    z = model._encode("state", model.conditioning["state"], batch)
-    assert z.shape == (4, 2, 8)
-    assert torch.equal(z[:, 0], batch["observation.state"][:, 0])
-    assert torch.equal(z[:, 1, :6], batch["observation.state"][:, 0, :6])
-    assert (z[:, 1, 6:] == 0).all()
-    assert model.delta_std_next_state_pred.shape == (2, 8)
-
-
-def test_world_model_advances_every_part_of_a_composite_state():
-    torch.manual_seed(0)
-    model = build_algorithm(composite())
-    world = LineWorld()
-    train(model, world, 300, B=128)
-    s = torch.zeros(64, 2, 8)
-    chunk = torch.zeros(64, 10, 2)
-    chunk[:32, :, 0], chunk[32:, :, 0] = 1.0, -1.0
-    latent = {"state": s, "chunk": chunk, "goal": torch.zeros(64, 1, 6)}
-    nxt = model.evaluate(["next_state_pred"], latent)["next_state_pred"]
-    for part in (0, 1):
-        moved = nxt[:, part, 0]
-        assert moved[:32].mean() > 0.1 and moved[32:].mean() < -0.1, part
-    obs = {"observation.state": torch.cat([torch.zeros(3, 1, 8), torch.full((3, 2, 8), 0.5)], 1)}
-    a = model.act(obs)
-    assert a.shape == (3, 10, 2) and torch.isfinite(a).all()
 
 
 def test_composite_positions_keep_each_parts_grid():
@@ -417,57 +214,81 @@ def test_composite_positions_keep_each_parts_grid():
     assert ids["height"].tolist() == [0, 0, 0, 1, 1, 1, 0] * 2
 
 
-def _tiny_jepa(name):
-    cfg = algorithm(name)
-    cfg.encoders.vit.depth = 2
-    if cfg.actor.type == "mpc":
-        cfg.actor.update(samples=16, iterations=2, topk=4, horizon=2)
-    else:
-        for level in ("high", "low"):
-            cfg.actor[level].update(samples=16, iterations=2, topk=4)
-    return build_algorithm(cfg), cfg
-
-
-def _pixel_batch(model, cfg, B=2):
-    batch = {f: (torch.randint(0, 255, (B, len(rows), 3, 224, 224), dtype=torch.uint8)
-                 if "image" in f else torch.randn(B, len(rows), cfg.action_dim))
-             for f, rows in model.field_rows.items()}
-    batch.update({f"sample.{s}": torch.full((B,), 30) for s in model.samples})
-    return batch
-
-
-def _act_rows(model, batch):
-    obs = {}
-    for f, rows in model.field_rows.items():
-        keep = [i for i, r in enumerate(rows) if r in model.field_offsets.get(f, [])]
-        keep += [i for i, r in enumerate(rows) if is_sampled(r)]
-        if keep:
-            obs[f] = batch[f][:, keep]
-    return obs
-
-
-@pytest.mark.parametrize("name", ["lewm_pusht", "hjepa_pusht"])
-def test_jepa_trains_and_plans_toward_an_image_goal(name):
+def test_the_value_builds_and_trains():
     torch.manual_seed(0)
-    model, cfg = _tiny_jepa(name)
-    batch = _pixel_batch(model, cfg)
-    out = model.loss(batch)
-    assert torch.isfinite(out["loss"]) and any(k.startswith("loss/sigreg") for k in out)
-    out["loss"].backward()
-    model.eval()
-    a = model.act(_act_rows(model, batch))
-    assert a.shape == (2, cfg.frameskip, cfg.action_dim) and torch.isfinite(a).all()
+    model = build_algorithm(line_value())
+    assert set(model.goal_fields) == {"observation.state"}
+    out = train(model, LineWorld(), 2, B=16)
+    assert torch.isfinite(out["loss"])
 
 
-def test_planner_conditions_on_the_executed_action_blocks():
+def test_value_falls_with_distance_to_the_goal():
     torch.manual_seed(0)
-    model, cfg = _tiny_jepa("lewm_pusht")
-    model.eval()
-    obs = _act_rows(model, _pixel_batch(model, cfg))
-    from thesis.planning.actors import build_actor
-    actor = build_actor(cfg.actor, model)
-    latent = actor.encode(obs)
-    offsets = model.field_offsets["action"]
-    past = obs["action"][:, [offsets.index(r) for r in range(-10, 0)]]
-    assert torch.equal(latent["actions"], model.encode_input("actions", past))
-    assert "goal" in latent and latent["goal"].shape == latent["frames"][:, -1:].shape
+    model = build_algorithm(line_value())
+    train(model, LineWorld(seed=1), 600, B=256)
+    p = torch.linspace(-0.8, 0.8, 9)
+    gaps = torch.tensor([0.0, 0.2, 0.6, 1.0])
+    s = p.repeat_interleave(len(gaps))
+    g = s + gaps.repeat(len(p))
+    latent = {"state": s.view(-1, 1, 1).expand(-1, 1, 8).contiguous(),
+              "goal": g.view(-1, 1, 1).expand(-1, 1, 6).contiguous()}
+    with torch.no_grad():
+        v = model.linked("value", model.evaluate(["value"], latent)["value"])
+    v = v.view(len(p), len(gaps))
+    assert (v[:, 0] > v[:, -1]).float().mean() >= 0.8
+    assert float(v[:, 0].mean()) > float(v[:, 1].mean()) > float(v[:, -1].mean())
+
+
+def test_target_network_follows_by_ema():
+    model = build_algorithm(line_value())
+    live, target = model.trunks()["value"], model.target_nets["value"]
+    for p, t in zip(live.parameters(), target.parameters()):
+        assert torch.equal(p, t)
+    with torch.no_grad():
+        for p in live.parameters():
+            p.add_(1.0)
+    before = [t.clone() for t in target.parameters()]
+    model.after_step()
+    rate = model.target_rates["value"]
+    for b, t in zip(before, target.parameters()):
+        assert torch.allclose(t, b + rate, atol=1e-6)
+
+
+def test_sampled_rows_must_be_defined():
+    cfg = line_value()
+    cfg.conditioning.goal.index = "@nowhere"
+    with pytest.raises(ValueError, match="nowhere"):
+        build_algorithm(cfg)
+
+
+def composite():
+    """The line world with a composite state: the 8-d position and a 6-d selection of it as
+    a second part (the B601's camera tokens + joints, in miniature)."""
+    return line_value(state={
+        "index": "0", "fps": 10,
+        "parts": {"scene": {"from": "observation.state", "dim": 8},
+                  "proprio": {"from": "observation.state", "encoder": "goal_dims", "dim": 6}}})
+
+
+def test_composite_state_expands_into_parts_at_each_streams_rows():
+    from thesis.utils.spec import expand_spec, spec_fields, tokens_per_step
+    out = expand_spec(composite().conditioning)
+    assert out["state.proprio"]["index"] == "0" and out["state.proprio"]["part_of"] == "state"
+    assert out["waypoint_state.proprio"]["index"] == "@waypoint"
+    assert out["waypoint_state.scene"]["via"] is None
+    assert spec_fields("state", out["state"]) == []
+    assert out["state"]["dim"] == 8 and tokens_per_step(out["state"]) == 2
+
+
+def test_composite_state_is_one_stream_of_padded_parts():
+    torch.manual_seed(0)
+    model = build_algorithm(composite())
+    assert "state.scene" not in model.conditioning and "state" in model.conditioning
+    batch = LineWorld().batch(model, 4)
+    z = model._encode("state", model.conditioning["state"], batch)
+    row = model.field_rows["observation.state"].index(0)
+    assert z.shape == (4, 2, 8)
+    assert torch.equal(z[:, 0], batch["observation.state"][:, row])
+    assert torch.equal(z[:, 1, :6], batch["observation.state"][:, row, :6])
+    assert (z[:, 1, 6:] == 0).all()
+    assert torch.isfinite(model.loss(batch)["loss"])

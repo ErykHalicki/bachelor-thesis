@@ -4,10 +4,12 @@ import math
 import signal
 import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import torch
 from accelerate import Accelerator
 from accelerate.utils import broadcast_object_list
+from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from ...datasets import build_dataset
@@ -412,6 +414,64 @@ class TrainingMixin:
             # must run before acc.prepare / batch calibration, so `batch_size: auto` probes
             # the cached-mode step and lands on the batch the run will train with
             self._setup_encoding_cache(acc, cache_cfg, cache_streams)
+        if self.root_cfg.dataset.get("frame_keys"):
+            self._setup_frame_caches(acc)
+
+    def _setup_frame_caches(self, acc):
+        """Build (once) and attach the frame cache of every encoder that reads a dataset
+        `frame_keys:` field: each frame of the field, across the whole dataset, encoded by
+        that frozen frame-local encoder (utils/frame_cache.py). Held-out batches carry frame
+        keys too, so the one cache serves validation as well."""
+        import torch
+
+        from ...datasets import build_dataset
+        from ...utils import frame_cache as fc
+        from ...utils.spec import spec_fields
+
+        keys = set(self.root_cfg.dataset.frame_keys)
+        algo = self.algo
+        entries = {**dict(algo.conditioning), **dict(algo.predict_spec), **algo._parts}
+        by_encoder = {}
+        for name, spec in entries.items():
+            if "parts" in spec or not spec.get("encoder"):
+                continue
+            root = algo._encoder_chains[spec["encoder"]][0]
+            for field in spec_fields(name, spec):
+                if field in keys:
+                    by_encoder.setdefault(root, set()).add(field)
+        unread = keys - set().union(*by_encoder.values()) if by_encoder else keys
+        if unread:
+            raise ValueError(f"frame_keys {sorted(unread)} are read by no encoder")
+        whole = build_dataset(self.root_cfg.dataset, augment=False, split=None)
+        while hasattr(whole, "dataset"):
+            whole = whole.dataset
+        dcfg = self.root_cfg.dataset
+        dataset_id = {"repo_id": dcfg.get("repo_id"), "root": dcfg.get("root"), "frames": whole.frame_count()}
+        enc_cfgs = self.root_cfg.algorithm.encoders
+        base = Path(dcfg.get("frame_cache_dir") or fc.DEFAULT_ROOT)
+        for name, fields in by_encoder.items():
+            encoder = algo.encoders[name]
+            if not hasattr(encoder, "lookup"):
+                raise ValueError(f"encoder '{name}' reads frame keys {sorted(fields)} but cannot "
+                                 f"serve them from a frame cache (type {type(encoder).__name__})")
+            spec = OmegaConf.to_container(enc_cfgs[name], resolve=True)
+            directory = base / fc.fingerprint(dataset_id, spec, fields)
+            if not fc.FrameCache.exists(directory):
+                acc.print(f"frame cache: building {directory} for {sorted(fields)} "
+                          f"({dataset_id['frames']} frames each)")
+                encoder.to(acc.device).eval()
+                dtype = torch.float16 if acc.mixed_precision == "fp16" else None
+
+                @torch.no_grad()
+                def encode(x, encoder=encoder):
+                    with torch.autocast(acc.device.type, dtype=dtype, enabled=dtype is not None):
+                        z = encoder(x.to(acc.device).unsqueeze(1))
+                    return z.reshape(x.shape[0], -1, z.shape[-1])
+
+                fc.build(directory, sorted(fields), dataset_id["frames"], whole.iter_frames, encode,
+                         {"dataset": dataset_id, "encoder": spec}, log=acc.print)
+            encoder.frame_cache = fc.FrameCache(directory)
+            acc.print(f"frame cache: '{name}' serves {sorted(fields)} from {directory}")
 
     def _setup_encoding_cache(self, acc, cache_cfg, streams_info):
         """Load or precompute the frozen-encoder cache and attach it to the algorithm.

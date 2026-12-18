@@ -1,4 +1,0 @@
-defaults:
-  - hjepa_common
-  - jepa_env@_here_: ocbench
-  - _self_

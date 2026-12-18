@@ -1,0 +1,19 @@
+# Scripted pick-and-place in the batched Genesis room (run=b601_genesis_varied_batch): 1000
+# episodes of B601Varied, clean, recovering from mistakes and failing, over six backdrops and
+# nineteen table tops, with a moving fruit bowl; zed_left 336x188 and wrist_cam 320x180, the
+# follower's 21-d state, 30 fps, outcomes in next.success / next.done / next.reward.
+# Both cameras are served as frame keys: a frozen frame-local encoder (DINOv3) reads them
+# from a frame cache, built on the first run (utils/frame_cache.py).
+defaults:
+  - lerobot_base
+  - _self_
+
+repo_id: local/b601_genesis_varied_1k
+
+frame_keys: [observation.images.zed_left, observation.images.wrist_cam]
+frame_cache_dir: null     # null: ~/.cache/thesis/frame_cache
+
+normalize:
+  keys: [action, observation.state]
+  method: percentile
+  percentiles: [1, 99]

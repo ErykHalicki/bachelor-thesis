@@ -119,7 +119,7 @@ class ReconstructionEval(OfflineEval):
             raise ValueError(
                 f"the reconstruction eval renders what a model decodes, which "
                 f"{type(model).__name__} does not do; it needs a `reconstruct(batch)` "
-                f"(a generic_model with `ae_recon` terms), or use eval=holdout for the "
+                f"(a generic_model with `ae_recon` terms), or use the held-out loss eval for the "
                 f"loss alone"
             )
         device = next(model.parameters()).device

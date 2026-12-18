@@ -33,10 +33,8 @@ Every key an `eval/` config may set for a real-robot rollout
 The Genesis pipeline, end to end (each a run config):
 
 ```
-python main.py run=b601_genesis_demos                                   # 1000 scripted demos
-THESIS_SKIP_ARTIFACTS=1 python main.py run=b601_genesis_train algorithm=gc_gcsearch algorithm/gc_env@algorithm=b601
-THESIS_SKIP_ARTIFACTS=1 python main.py run=b601_genesis_train                            # HT policy, frozen ResNet
-python main.py run=b601_genesis_rollout load=<best.pt> eval.record_root=<dir>              # scored, recorded
+python main.py run=b601_genesis_varied_batch                             # 1000 scripted episodes
+THESIS_SKIP_ARTIFACTS=1 python main.py run=value_genesis                 # the goal-conditioned value on them
 ```
 
 Both rollout configs fix `robot.scene.seed`, so every method meets the same scenes. Demo

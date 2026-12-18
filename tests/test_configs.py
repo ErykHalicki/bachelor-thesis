@@ -17,10 +17,10 @@ TOP_LEVEL = sorted(p.stem for p in CONFIG_DIR.glob("*.yaml") if p.stem not in SC
 # subfolders group related runs (`run/<study>/<arm>.yaml`, selected as run=<study>/<arm>)
 RUNS = sorted(p.relative_to(CONFIG_DIR / "run").with_suffix("").as_posix()
               for p in (CONFIG_DIR / "run").rglob("*.yaml"))
-# every selectable method: a family's `*_common` body and partial mixins (no `name`) are
-# composed through the files that select them
+# every selectable method: a family's `*_common` body is composed through the files that
+# select it
 ALGORITHMS = sorted(p.stem for p in (CONFIG_DIR / "algorithm").glob("*.yaml")
-                    if not p.stem.endswith("_common") and p.stem != "dims_b601")
+                    if not p.stem.endswith("_common"))
 
 
 def _compose(param):
@@ -131,9 +131,9 @@ def test_effective_batch_is_a_positive_int(cfg):
 
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_every_method_composes_complete(name):
-    """A method selected on its own leaves no `???` unfilled: an env file, a dims mixin or
-    the method itself states every required value. With few run files, this is what keeps
-    each method config from rotting."""
+    """A method selected on its own leaves no `???` unfilled: an observation file, an
+    encoder file or the method itself states every required value. With few run files, this
+    is what keeps each method config from rotting."""
     from omegaconf import OmegaConf
 
     with initialize_config_dir(config_dir=str(CONFIG_DIR), version_base=None):

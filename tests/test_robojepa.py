@@ -1,4 +1,4 @@
-"""RoboJEPA's world model in the generic trunk (configs/algorithm/robojepa_levjepa_cls.yaml)
+"""RoboJEPA's world model in the generic trunk (a plain causal trunk over direct streams)
 and the mixture backend that feeds it, on synthetic LeRobot v3.0 datasets."""
 
 import json
@@ -59,7 +59,7 @@ def spec(window=None, views=2):
                         "index": f"-{T_IN - 2}..1", "fps": FPS,
                         "token_out": {"type": "linear", "norm": "layernorm"}},
     }
-    model = dict(model_dim=16, depth=2, num_heads=2, block="prenorm", qk_norm="rmsnorm",
+    model = dict(model_dim=16, depth=2, num_heads=2, qk_norm="rmsnorm",
                  final_norm="rmsnorm", init="scaled_trunc_normal", causal=True, attn_backend="sdpa",
                  attention_window=window,
                  embodiment={"field": "embodiment_id", "num": 4, "streams": ["frames"]},
@@ -91,7 +91,7 @@ def make_trunk(**kw):
     return trunk.eval()
 
 
-def test_prenorm_trunk_is_step_causal():
+def test_plain_trunk_is_step_causal():
     trunk = make_trunk()
     tokens, meta = trunk_inputs()
     out = trunk(tokens, meta=meta)["frames_next"]

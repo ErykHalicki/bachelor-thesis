@@ -1,9 +1,14 @@
 # The room (room_scene: the B601 on a wooden table, rasterized) with one of six HDRI backdrops
 # dealt per episode, seen by the ZED's left view at half its 672x376 rectified mode
 # (cube_zed.yaml explains the camera numbers). For value and policy data that should not
-# learn one backdrop: every backdrop comes up once before any repeats.
+# learn one backdrop: every backdrop comes up once before any repeats. The table top is drawn per
+# episode from Poly Haven textures ("" is the table's own wood), fetched with
+# src/thesis/scripts/sim/fetch_polyhaven.py --textures <the names below>.
 world: room
 hdris: [photo_studio_loft_hall, MR_INT-001, MR_INT-003, MR_INT-004, MR_INT-005, MR_INT-006]
+table_textures: ["", plywood, laminate_floor_02, wood_table_001, oak_veneer_01, wood_table_worn, dark_wood,
+  kitchen_wood, rough_wood, marble_01, granite_tile, concrete_floor_02, white_plaster_02, metal_plate,
+  denim_fabric, fabric_pattern_07, leather_white, floor_tiles_06, beige_wall_001]
 task: place
 cube_x: [0.22, 0.34]
 cube_y: [-0.10, 0.10]

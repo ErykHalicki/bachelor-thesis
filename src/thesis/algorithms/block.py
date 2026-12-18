@@ -1,67 +1,110 @@
-"""DiT transformer block: self-attention -> optional cross-attention -> MLP; its
-Mixture-of-Transformers form, MoTBlock, with per-expert parameters under one attention;
-and PreNormBlock, a plain unmodulated ViT block for trunks with no AdaLN conditioning."""
+"""The trunk's transformer block: self-attention -> optional cross-attention -> MLP; and its
+Mixture-of-Transformers form, MoTBlock, with per-expert parameters under one attention."""
 
 import torch.nn as nn
 
-from .attention import CrossAttention, SelfAttention, attend, merge_heads
+from .attention import CrossAttention, SelfAttention, attend, make_qk_norm, merge_heads
 from .layers import bcast_cond, make_mlp, modulate
 from .rope import apply_rotary_emb
 
-__all__ = ["DiTBlock", "MoTBlock", "PreNormBlock"]
+__all__ = ["TransformerBlock", "MoTBlock", "block_mlp"]
 
 
-class DiTBlock(nn.Module):
-    """Self-attention and MLP branches are adaRMS-modulated and gated by cond; the
-    modulation MLP is zero-initialized, so both branches are closed and the block is
-    the identity at init. The cross-attention branch reads the conditioning sources
-    through a plain pre-norm, is ungated, and sees no RoPE.
+def block_mlp(hidden_size, mlp_ratio=4.0, mlp_dim=None):
+    """A block's SwiGLU MLP. `mlp_ratio` counts the way a Linear -> GELU -> Linear MLP does:
+    the gated layer has two input projections, so its inner width is 2/3 of
+    `mlp_ratio * hidden_size` and the parameters match (8 d^2 at ratio 4). `mlp_dim` names
+    the inner width itself."""
+    inner = int(mlp_dim) if mlp_dim else int(round(2 * mlp_ratio * hidden_size / 3))
+    return make_mlp(hidden_size, inner, hidden_size)
 
-    Norms are RMSNorm, following pi0.5's action expert, which modulates shift/scale/gate
-    off an RMSNorm exactly as this block does off DiT's LayerNorm.
+
+def make_norm(kind, dim, affine=True):
+    if kind == "rmsnorm":
+        return nn.RMSNorm(dim, eps=1e-6, elementwise_affine=affine)
+    if kind == "layernorm":
+        return nn.LayerNorm(dim, eps=1e-6, elementwise_affine=affine)
+    raise ValueError(f"unknown norm '{kind}'; use 'rmsnorm' or 'layernorm'")
+
+
+class TransformerBlock(nn.Module):
+    """x + attn(norm(x)), an optional x + cross_attn(norm(x)), then x + mlp(norm(x)).
+
+    What the trunk carries decides the block's two optional parts; no config key does:
+
+      cond_dim     given when something conditions the trunk (a flow timestep, a
+                   `via: cond` stream). The self-attention and MLP branches are then
+                   adaRMS-modulated and gated by `cond`: shift, scale and gate off a
+                   parameter-free norm, as pi0.5's action expert does. The modulation layer
+                   is zero-initialized, so both branches are closed and the block is the
+                   identity at init. None: a plain pre-norm block with affine norms.
+      source_dims  given when `via: cross` streams exist: a cross-attention branch reads
+                   them through a plain pre-norm, ungated, and sees no RoPE.
+
+    `view_bias` (number of semantic camera ids, or None) is RoboJEPA's "strong view
+    conditioning": a zero-initialized (num_views, head_dim) table whose row for a token's
+    camera is added to its queries and keys after RoPE. The trunk passes each token's
+    camera id, -1 for tokens with no camera (actions, state), whose rows stay zero.
     """
 
     def __init__(self, hidden_size, num_heads, source_dims=None, mlp_ratio=4.0, dropout=0.0,
-                 cond_dim=None, dim_head=None, mlp_dim=None, qk_norm="layernorm"):
+                 cond_dim=None, dim_head=None, mlp_dim=None, norm="rmsnorm",
+                 qk_norm="rmsnorm", view_bias=None):
         super().__init__()
-        self.norm1 = nn.RMSNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.modulated = cond_dim is not None
+        self.norm1 = make_norm(norm, hidden_size, affine=not self.modulated)
         self.sa = SelfAttention(hidden_size, num_heads, dim_head=dim_head, qk_norm=qk_norm)
 
         self.ca = CrossAttention(hidden_size, num_heads, source_dims) if source_dims else None
-        self.norm_ca = nn.RMSNorm(hidden_size, eps=1e-6) if source_dims else None
+        self.norm_ca = make_norm(norm, hidden_size) if source_dims else None
 
-        self.norm2 = nn.RMSNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.mlp = make_mlp(hidden_size, int(mlp_dim or hidden_size * mlp_ratio), hidden_size)
+        self.norm2 = make_norm(norm, hidden_size, affine=not self.modulated)
+        self.mlp = block_mlp(hidden_size, mlp_ratio, mlp_dim)
         self.drop = nn.Dropout(dropout)
 
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(cond_dim or hidden_size, 6 * hidden_size, bias=True),
-        )
-        nn.init.zeros_(self.adaLN_modulation[-1].weight)
-        nn.init.zeros_(self.adaLN_modulation[-1].bias)
+        self.adaLN_modulation = None
+        if self.modulated:
+            self.adaLN_modulation = nn.Sequential(
+                nn.SiLU(),
+                nn.Linear(cond_dim, 6 * hidden_size, bias=True),
+            )
+            nn.init.zeros_(self.adaLN_modulation[-1].weight)
+            nn.init.zeros_(self.adaLN_modulation[-1].bias)
+
+        self.view_bias = None
+        if view_bias:
+            head_dim = dim_head if dim_head is not None else hidden_size // num_heads
+            self.view_bias = nn.Embedding(int(view_bias), head_dim)
+            nn.init.zeros_(self.view_bias.weight)
 
     def clear_cache(self):
         if self.ca is not None:
             self.ca.clear_cache()
 
-    def forward(self, x, cond, sources=None, source_masks=None, freqs=None,
-                attn_mask=None, use_kv_cache=False):
+    def forward(self, x, cond=None, sources=None, source_masks=None, freqs=None,
+                attn_mask=None, use_kv_cache=False, view_ids=None):
         """
         x:            (B, N, hidden_size)
-        cond:         (B, cond_dim) shared across tokens, or (B, N, cond_dim) per token
+        cond:         (B, cond_dim) shared across tokens, or (B, N, cond_dim) per token;
+                      read only by a modulated block
         sources:      list of (B, N_i, source_dims[i]) or None per source
         source_masks: list of (B, N_i) bool (True = ignore) or None per source
         freqs:        (N, head_dim) RoPE angles for all tokens; self-attention only, as
                       cross-attention sources have no position to be relative to
         attn_mask:    dense bool (N, N) or flex BlockMask, True = attend
         use_kv_cache: reuse cross-attention K/V across ODE steps
+        view_ids:     (B, N) long camera id per token, -1 = none; read only with `view_bias`
         """
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
-            self.adaLN_modulation(cond).chunk(6, dim=-1)
+        mod = self.adaLN_modulation(cond).chunk(6, dim=-1) if self.modulated else None
+        bias = None
+        if self.view_bias is not None and view_ids is not None:
+            bias = self.view_bias(view_ids.clamp(min=0)) * (view_ids >= 0).unsqueeze(-1)
 
-        h = modulate(self.norm1(x), shift_msa, scale_msa)
-        x = x + bcast_cond(gate_msa) * self.drop(self.sa(h, freqs=freqs, attn_mask=attn_mask))
+        h = self.norm1(x)
+        if mod:
+            h = modulate(h, mod[0], mod[1])
+        h = self.drop(self.sa(h, freqs=freqs, attn_mask=attn_mask, qk_bias=bias))
+        x = x + (bcast_cond(mod[2]) * h if mod else h)
 
         if self.ca is not None and (sources is not None or (use_kv_cache and self.ca.has_cache)):
             x = x + self.drop(self.ca(
@@ -69,15 +112,17 @@ class DiTBlock(nn.Module):
                 use_kv_cache=use_kv_cache,
             ))
 
-        h = modulate(self.norm2(x), shift_mlp, scale_mlp)
-        x = x + bcast_cond(gate_mlp) * self.drop(self.mlp(h))
-        return x
+        h = self.norm2(x)
+        if mod:
+            h = modulate(h, mod[3], mod[4])
+        h = self.drop(self.mlp(h))
+        return x + (bcast_cond(mod[5]) * h if mod else h)
 
 
 class MoTBlock(nn.Module):
-    """Mixture-of-Transformers block (Liang et al. 2024): DiTBlock's structure with every
-    parameterised sub-layer duplicated per expert and ONE self-attention over the union of
-    tokens. Each token is routed to the expert its stream declares (`model.experts`): its
+    """Mixture-of-Transformers block (Liang et al. 2024): a modulated TransformerBlock with
+    every parameterised sub-layer duplicated per expert and ONE self-attention over the union
+    of tokens. Each token is routed to the expert its stream declares (`model.experts`): its
     QKV/output projections, QK-norms, MLP, cross-attention branch and adaRMS modulation are
     that expert's own, while the attention scores mix every token under the shared mask.
     The norms carry no parameters, so there is nothing of them to split.
@@ -85,15 +130,15 @@ class MoTBlock(nn.Module):
     Streams therefore share nothing in the trunk but the attention pattern; an expert's
     weights receive gradient from another expert's loss only through the keys/values its
     tokens contribute where the mask lets the other expert read them. With a single
-    expert this is DiTBlock exactly; the trunk builds DiTBlock in that case so existing
-    checkpoints keep their parameter names.
+    expert this is a modulated TransformerBlock exactly, which is what the trunk builds then.
 
     `routes` (one LongTensor of token indices per expert, in the layout of `x`) comes from
     the trunk, which owns the stream -> expert table and every subset layout.
     """
 
     def __init__(self, hidden_size, num_heads, num_experts, source_dims=None, mlp_ratio=4.0,
-                 dropout=0.0, cond_dim=None, dim_head=None, mlp_dim=None):
+                 dropout=0.0, cond_dim=None, dim_head=None, mlp_dim=None, norm="rmsnorm",
+                 qk_norm="rmsnorm"):
         super().__init__()
         assert num_experts >= 2, (
             f"MoTBlock needs at least two experts, got {num_experts}; one expert is the "
@@ -105,23 +150,21 @@ class MoTBlock(nn.Module):
         inner = num_heads * self.head_dim
         experts = range(num_experts)
 
-        self.norm1 = nn.RMSNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.norm2 = nn.RMSNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.norm1 = make_norm(norm, hidden_size, affine=False)
+        self.norm2 = make_norm(norm, hidden_size, affine=False)
         self.qkv = nn.ModuleList(nn.Linear(hidden_size, 3 * inner) for _ in experts)
-        self.q_norm = nn.ModuleList(nn.LayerNorm(self.head_dim) for _ in experts)
-        self.k_norm = nn.ModuleList(nn.LayerNorm(self.head_dim) for _ in experts)
+        self.q_norm = nn.ModuleList(make_qk_norm(qk_norm, self.head_dim) for _ in experts)
+        self.k_norm = nn.ModuleList(make_qk_norm(qk_norm, self.head_dim) for _ in experts)
         self.out_proj = nn.ModuleList(nn.Linear(inner, hidden_size) for _ in experts)
 
         if source_dims:
             self.ca = nn.ModuleList(
                 CrossAttention(hidden_size, num_heads, source_dims) for _ in experts)
-            self.norm_ca = nn.ModuleList(nn.RMSNorm(hidden_size, eps=1e-6) for _ in experts)
+            self.norm_ca = nn.ModuleList(make_norm(norm, hidden_size) for _ in experts)
         else:
             self.ca = self.norm_ca = None
 
-        self.mlp = nn.ModuleList(
-            make_mlp(hidden_size, int(mlp_dim or hidden_size * mlp_ratio), hidden_size)
-            for _ in experts)
+        self.mlp = nn.ModuleList(block_mlp(hidden_size, mlp_ratio, mlp_dim) for _ in experts)
         self.drop = nn.Dropout(dropout)
 
         self.adaLN_modulation = nn.ModuleList()
@@ -173,8 +216,8 @@ class MoTBlock(nn.Module):
 
     def forward(self, x, cond, sources=None, source_masks=None, freqs=None,
                 attn_mask=None, use_kv_cache=False, routes=None):
-        """DiTBlock.forward plus `routes`: one (n_e,) LongTensor of token indices per expert,
-        covering every token of `x` exactly once."""
+        """A modulated TransformerBlock.forward plus `routes`: one (n_e,) LongTensor of token
+        indices per expert, covering every token of `x` exactly once."""
         assert routes is not None and len(routes) == self.num_experts, (
             "MoTBlock needs one route per expert"
         )
@@ -200,54 +243,4 @@ class MoTBlock(nn.Module):
 
         h = modulate(self.norm2(x), shift_mlp, scale_mlp)
         x = x + gate_mlp * self.drop(self._route(self.mlp, h, routes))
-        return x
-
-
-class PreNormBlock(nn.Module):
-    """A standard pre-norm ViT block: x + attn(norm(x)), then x + mlp(norm(x)).
-
-    No AdaLN, no gates, no cross-attention: the block of V-JEPA 2-AC and RoboJEPA's
-    predictor (`model.block: prenorm`). Norms are affine RMSNorm (or LayerNorm), QK-norm
-    is per head, the MLP is Linear -> GELU -> Linear at `mlp_ratio`.
-
-    `view_bias` (number of semantic camera ids, or None) gives the block RoboJEPA's
-    "strong view conditioning": a zero-initialised (num_views, head_dim) table whose row
-    for a token's camera is added to its queries and keys after RoPE. The trunk passes
-    each token's camera id, -1 for tokens with no camera (actions, state), whose rows
-    stay zero.
-    """
-
-    def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, dropout=0.0, dim_head=None,
-                 mlp_dim=None, norm="rmsnorm", qk_norm="rmsnorm", view_bias=None):
-        super().__init__()
-        make_norm = {"rmsnorm": lambda d: nn.RMSNorm(d, eps=1e-6),
-                     "layernorm": lambda d: nn.LayerNorm(d, eps=1e-6)}.get(norm)
-        if make_norm is None:
-            raise ValueError(f"unknown norm '{norm}'; use 'rmsnorm' or 'layernorm'")
-        self.norm1 = make_norm(hidden_size)
-        self.sa = SelfAttention(hidden_size, num_heads, dim_head=dim_head, qk_norm=qk_norm)
-        self.norm2 = make_norm(hidden_size)
-        hidden = int(mlp_dim or hidden_size * mlp_ratio)
-        self.mlp = nn.Sequential(nn.Linear(hidden_size, hidden), nn.GELU(),
-                                 nn.Linear(hidden, hidden_size))
-        self.drop = nn.Dropout(dropout)
-        self.head_dim = dim_head if dim_head is not None else hidden_size // num_heads
-        self.view_bias = None
-        if view_bias:
-            self.view_bias = nn.Embedding(int(view_bias), self.head_dim)
-            nn.init.zeros_(self.view_bias.weight)
-
-    def clear_cache(self):
-        pass
-
-    def forward(self, x, cond=None, sources=None, source_masks=None, freqs=None,
-                attn_mask=None, use_kv_cache=False, view_ids=None):
-        """The DiTBlock signature, so the trunk calls either the same way; `cond`,
-        `sources` and the KV cache do not apply here. view_ids: (B, N) long, -1 = none."""
-        bias = None
-        if self.view_bias is not None and view_ids is not None:
-            bias = self.view_bias(view_ids.clamp(min=0)) * (view_ids >= 0).unsqueeze(-1)
-        x = x + self.drop(self.sa(self.norm1(x), freqs=freqs, attn_mask=attn_mask,
-                                  qk_bias=bias))
-        x = x + self.drop(self.mlp(self.norm2(x)))
         return x

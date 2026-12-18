@@ -37,6 +37,8 @@ share a deck (seeds 6k..6k+5 for six backdrops), each taking its own card. The d
 random stream of its own, so the object layouts a seed draws are the same with or without
 it. Only the backdrop changes; the rasterizer's lights stay as they are. Each backdrop is
 exposed to the same median brightness, since the panoramas' own exposures differ widely.
+`scene.table_textures` likewise lists table tops (Poly Haven textures, or "" for the table's
+own wood), one drawn at random per reset from a random stream of its own.
 
 camera_calibration() gives each camera's pinhole intrinsics and pose. The agent harness
 passes on the intrinsics only: where a camera sits relative to the arm is not given to it.
@@ -60,6 +62,8 @@ JOINT_LIMITS = RebotB601FollowerConfig.__dataclass_fields__["joint_limits"].defa
 RELEASE_GAP = 0.015
 # where the backdrops not in use wait: outside the one in use and beyond every camera's far plane
 SKY_PARKED = (0.0, 0.0, -40.0)
+# the green square's centre height: 1 mm thick, it lies just above a room table cover (room_scene.COVER_Z)
+MARKER_Z = 0.0015
 
 
 @dataclass
@@ -86,6 +90,9 @@ class SimSceneConfig:
     # room: the backdrops, one drawn per episode (names as room_scene.find_hdri takes them);
     # empty keeps the room's default
     hdris: tuple[str, ...] = ()
+    # room: table tops, one drawn per episode: Poly Haven texture names (room_scene.find_texture
+    # takes them; fetch_polyhaven.py --textures gets them), or "" for the table's own wood
+    table_textures: tuple[str, ...] = ()
     cube_x: tuple[float, float] = (0.22, 0.34)
     cube_y: tuple[float, float] = (-0.10, 0.10)
     # the place target is drawn from the same region, at least `place_clearance` from the cube
@@ -219,6 +226,7 @@ class B601Genesis(Robot):
         self.rng = np.random.default_rng(seed)
         self.sky_rng = np.random.default_rng(None if seed is None else [int(seed), 1])
         self.sky_deck, self.sky_seed = [], seed
+        self.table_rng = np.random.default_rng(None if seed is None else [int(seed), 2])
 
     def connect(self, calibrate: bool = True) -> None:
         c = self.config
@@ -236,8 +244,8 @@ class B601Genesis(Robot):
             raise ValueError(f"unknown sim world {c.scene.world!r}: cube or room")
         if c.scene.task not in TASKS:
             raise ValueError(f"unknown scene.task {c.scene.task!r}: one of {TASKS}")
-        if c.scene.hdris and c.scene.world != "room":
-            raise ValueError("scene.hdris needs scene.world: room")
+        if (c.scene.hdris or c.scene.table_textures) and c.scene.world != "room":
+            raise ValueError("scene.hdris and scene.table_textures need scene.world: room")
         self.scene, self.arm, self.cube, cams = build(viewer=c.scene.viewer, dt=dt, cameras=cameras, backend=c.scene.backend,
                                                       extra=self._add_target, **({"sky": False} if c.scene.hdris else {}))
         for name, v in c.views.items():
@@ -253,15 +261,25 @@ class B601Genesis(Robot):
 
         sc = self.config.scene
         self.target_marker, self.bin_walls, self.extra_cubes, self.skies, self.sky = None, [], {}, {}, None
+        self.tables, self.table = {}, None
         if sc.hdris:
             from thesis.envs.room_scene import find_hdri, sky_dome
 
             for name in sc.hdris:
                 dome, surface = sky_dome(find_hdri(name), None)
                 self.skies[name] = scene.add_entity(dome, surface=surface)
+        if sc.table_textures:
+            from thesis.envs.room_scene import table_cover
+
+            for name in sc.table_textures:
+                if name:
+                    sheet, surface = table_cover(name)
+                    self.tables[name] = scene.add_entity(sheet, surface=surface)
+                else:
+                    self.tables[name] = None
         if sc.task in ("place", "color"):
             self.target_marker = scene.add_entity(
-                gs.morphs.Box(size=(0.06, 0.06, 0.001), pos=(0.3, 0.15, 0.0005), fixed=True, collision=False),
+                gs.morphs.Box(size=(0.06, 0.06, 0.001), pos=(0.3, 0.15, MARKER_Z), fixed=True, collision=False),
                 surface=gs.surfaces.Rough(color=(0.25, 0.65, 0.3)),
             )
         if sc.task == "bin":
@@ -352,6 +370,15 @@ class B601Genesis(Robot):
         for name, dome in self.skies.items():
             dome.set_pos(np.zeros(3) if name == self.sky else np.array(SKY_PARKED))
 
+    def _draw_table(self):
+        from thesis.envs.room_scene import COVER_Z, TABLE_CENTRE
+
+        names = list(self.tables)
+        self.table = names[int(self.table_rng.integers(len(names)))]
+        for name, sheet in self.tables.items():
+            if sheet is not None:
+                sheet.set_pos(np.array([*TABLE_CENTRE, COVER_Z]) if name == self.table else np.array(SKY_PARKED))
+
     def camera_calibration(self) -> dict:
         """{camera: {"K": 3x3 pinhole intrinsics, "pose": 4x4 camera pose, "link": the link the
         pose is in, or None for the arm's base frame}}. Camera axes: x right, y down, z forward."""
@@ -372,11 +399,13 @@ class B601Genesis(Robot):
         self.obj = self.cubes[self.goal_name]
         self.target = np.array([*target, CUBE / 2])
         if self.target_marker is not None:
-            self.target_marker.set_pos(np.array([*target, 0.0005]))
+            self.target_marker.set_pos(np.array([*target, MARKER_Z]))
         if self.bin_walls:
             self._set_bin(target)
         if self.skies:
             self._deal_sky()
+        if self.tables:
+            self._draw_table()
         self.goal = self.smoothed = np.array([HOME[f"{m}.pos"] for m in MOTORS])
         # the solved scene, rendered before the cubes go to their start: on the target, same yaw
         self._place_all(solved)
@@ -452,7 +481,8 @@ class B601Genesis(Robot):
         highest lift off the floor, and its closest and final distance to the target (m)."""
         cube = self.obj.get_pos().cpu().numpy()
         out = {k: round(v, 4) for k, v in self._report.items()}
-        return out | ({"hdri": self.sky} if self.sky else {}) | {"task": self.config.scene.task, "object": self.goal_name,
+        scene = ({"hdri": self.sky} if self.sky else {}) | ({"table": self.table} if self.tables else {})
+        return out | scene | {"task": self.config.scene.task, "object": self.goal_name,
                       "final_cube_to_target_m": round(float(np.linalg.norm(cube[:2] - self._target_xy())), 4),
                       "final_cube_z_m": round(float(cube[2]), 4)}
 

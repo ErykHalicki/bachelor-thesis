@@ -1,13 +1,13 @@
 """`model.experts`: a true Mixture-of-Transformers trunk. Each token stream names the
 expert whose parameters process it; one masked self-attention spans every token. With
-the experts' weights tied the trunk is bit-for-bit the shared DiT; with them free, an
+the experts' weights tied the trunk is bit-for-bit the shared one; with them free, an
 expert's loss reaches another expert's weights only through the attention mask."""
 
 import pytest
 import torch
 
 from thesis.algorithms import build_algorithm
-from thesis.algorithms.block import DiTBlock, MoTBlock
+from thesis.algorithms.block import MoTBlock, TransformerBlock
 from thesis.algorithms.generic_model import build_expert_ids
 from thesis.algorithms.masking import block_causal_mask, block_intervals
 from thesis.algorithms.rope import RopeND, axes_from_positions, make_pos_ids
@@ -62,10 +62,10 @@ def test_experts_build_mot_blocks_with_the_declared_table():
         assert len(set(trunk.all_expert_ids[trunk.stream_slices[n]].tolist())) == 1
 
 
-def test_without_experts_the_trunk_is_the_shared_dit_unchanged():
+def test_without_experts_the_trunk_is_the_shared_one_unchanged():
     trunk = build_algorithm(selfwam_cfg()).predictor
     assert trunk.expert_names == [] and not hasattr(trunk, "all_expert_ids")
-    assert all(isinstance(b, DiTBlock) for b in trunk.blocks)
+    assert all(isinstance(b, TransformerBlock) and b.modulated for b in trunk.blocks)
 
 
 @pytest.mark.parametrize("experts, match", [
@@ -101,11 +101,11 @@ def test_tied_experts_reproduce_the_shared_trunk():
         assert torch.allclose(a[name], b[name], atol=1e-5), name
 
 
-def test_tied_block_matches_dit_block_with_sources_rope_and_mask():
+def test_tied_block_matches_the_shared_block_with_sources_rope_and_mask():
     """Covers the cross-attention branch, RoPE and mask the trunk-level test lacks."""
     hidden, heads, n = 64, 4, 6
     torch.manual_seed(0)
-    dit = DiTBlock(hidden, heads, source_dims=[4])
+    dit = TransformerBlock(hidden, heads, cond_dim=hidden, source_dims=[4])
     randomize(dit)
     mot = MoTBlock(hidden, heads, 2, source_dims=[4])
     state = {}

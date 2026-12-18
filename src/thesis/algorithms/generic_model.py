@@ -50,7 +50,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..utils.spec import action_entry, is_sampled, parse_index, tokens_per_step
-from .block import DiTBlock, MoTBlock, PreNormBlock
+from .block import MoTBlock, TransformerBlock
 from .encoders import PixelDecoderEncoder
 from .layers import (
     FinalLayer, InputLayer, LinearHead, MLPFinalLayer, MLPInputLayer, TimestepEmbedder,
@@ -307,7 +307,6 @@ class TransformerTrunk(FlowSolver, nn.Module):
         rope=None,
         experts=None,
         independent_flow_time=False,
-        block="dit",
         norm="rmsnorm",
         qk_norm=None,
         final_norm=None,
@@ -316,17 +315,18 @@ class TransformerTrunk(FlowSolver, nn.Module):
         camera=None,
         init=None,
     ):
-        """Beyond the DiT defaults (see the module docstring), a few keys build other
-        trunks from the same spec -- RoboJEPA's predictor is `block: prenorm`,
-        `qk_norm: rmsnorm`, `final_norm: rmsnorm`, `attention_window: <seconds>`,
-        `embodiment:`/`camera:` conditioning and `init: scaled_trunc_normal`:
+        """The streams decide the block (block.py TransformerBlock): a flow stream (or a
+        `query: zeros` readout of one) or a `via: cond` stream makes every block
+        adaLN-modulated by the timestep and the cond streams, `via: cross` streams give it a
+        cross-attention branch, and a trunk with neither is a plain pre-norm ViT. A few more
+        keys shape it:
 
-          block             dit (adaLN-modulated, the default) | prenorm (plain ViT block,
-                            no cond; flow, cross and cond streams need dit)
-          norm, qk_norm     a prenorm block's norms (rmsnorm | layernorm); qk_norm also
-                            applies to dit blocks (default layernorm there)
+          norm, qk_norm     the block's norms and its QK-norm (rmsnorm | layernorm, default
+                            rmsnorm)
           final_norm        rmsnorm | layernorm | null: one affine norm over the residual
-                            stream before the heads
+                            stream before the heads. Unset, a plain trunk gets rmsnorm (a
+                            pre-norm stream is never normed otherwise) and a modulated one
+                            none
           attention_window  seconds; a query attends only the keys whose causal block ends
                             within that span of its own (needs causal: true)
           embodiment        {field, num, streams}: a zero-init learned vector per
@@ -336,19 +336,20 @@ class TransformerTrunk(FlowSolver, nn.Module):
                             instance}: the semantic camera id of each view slot (batch
                             field, (B, views) long). input_embedding adds a zero-init vector
                             per id to the stream's tokens; attention_bias gives every
-                            prenorm block a zero-init per-id (head_dim) bias on queries and
+                            block a zero-init per-id (head_dim) bias on queries and
                             keys after RoPE. instance: {field, num} adds a second zero-init
                             table indexed by a per-slot id unique to each physical camera
                             (the mixture's `camera_uid`), so two cameras sharing a semantic
                             view (four `default` cameras on one rig) stay distinguishable
-          init              null (each module's own) | scaled_trunc_normal: trunc-normal(0.02) on
-                            every Linear, zero biases, and each block's attention output
-                            and second MLP layer scaled by 1/sqrt(2 * layer)
+          init              scaled_trunc_normal: trunc-normal(0.02) on every Linear, zero
+                            biases, and each block's attention output and second MLP layer
+                            scaled by 1/sqrt(2 * layer), a plain trunk's default | modules:
+                            each module's own, a modulated trunk's default (its zero gates
+                            already make every block the identity). Either way a layer
+                            zero-initialized on purpose stays zero
         """
         super().__init__()
         self.depth = depth
-        assert block in ("dit", "prenorm"), f"unknown block '{block}'; use dit or prenorm"
-        self.block_type = block
         self.attn_backend = _resolve_attn_backend(attn_backend)
         self.gradient_checkpointing = False
 
@@ -519,6 +520,30 @@ class TransformerTrunk(FlowSolver, nn.Module):
                                  (attention or {}).get("no_path"))
         self._vis = vis
         self._clean_names = list(clean_names)
+        # A direct head's input must never be reached by its own next row. A token attends
+        # everything in its causal block, so a stream whose block outlasts the input's step
+        # holds a token that reads the next row and is read by this one: the target arrives
+        # in two layers, whatever the one-layer mask says
+        block_len = {n: g[4] / g[3] for n, s in clean_streams + noisy_streams + query_streams
+                     for g in [_stream_geometry(s)]}
+        for name, spec in direct_streams:
+            src = spec["input"]
+            seen, frontier = {src}, [src]
+            while frontier:
+                row = vis[self.stream_order.index(frontier.pop())].tolist()
+                new = [n for n, visible in zip(self.stream_order, row)
+                       if visible and n not in seen]
+                seen.update(new)
+                frontier.extend(new)
+            step = 1.0 / _stream_geometry(conditioning[src])[3]
+            long = sorted(n for n in seen if block_len.get(n, 0.0) > step * (1 + 1e-9))
+            assert not long, (
+                f"direct stream '{name}' predicts '{src}' one step ({step:g} s) ahead, but "
+                f"{long} sit in causal blocks longer than that step (block_size / fps). A "
+                f"token in such a block reads the next '{src}' row and '{src}' reads it "
+                f"back, so the target reaches its own input in two layers. Shorten those "
+                f"blocks, or keep the streams out of '{src}'s `attends:`"
+            )
         self._subset_cache = {}
         stream_ids = torch.empty(self.num_tokens, dtype=torch.long)
         for i, name in enumerate(self.stream_order):
@@ -585,18 +610,26 @@ class TransformerTrunk(FlowSolver, nn.Module):
         self.has_flow = bool(noisy_streams)
         # a `query: zeros` stream is a flow network read at t = 0: it needs the timestep
         # embedder and slot a flow trunk has, always fed zeros
-        # A dit trunk with no flow and no `via: cond` stream (learned mse queries
-        # alone) would have no AdaLN slot at all, which cannot run; it gets the timestep
-        # slot, held at t = 0, as a learned constant cond
-        self.has_time = (self.has_flow or bool(self.zero_queries)
-                         or (block == "dit" and not cond_sources))
+        self.has_time = self.has_flow or bool(self.zero_queries)
+        # the blocks are adaLN-modulated only when something conditions them: the timestep
+        # (a flow stream, or a `query: zeros` readout of one) or a `via: cond` stream.
+        # Otherwise they are plain pre-norm blocks
+        self.modulated = self.has_time or bool(cond_sources)
+        assert self.modulated or not self.expert_names, (
+            "model.experts builds MoT blocks, which are adaLN-modulated: they need a "
+            "timestep (a flow stream) or a `via: cond` stream to modulate them"
+        )
         self.cond_order = [name for name, _ in cond_sources]
         # independent flow time (UWM): every flow stream carries its own t and its own
         # embedder. A stream's token_in reads its own embedding; the shared AdaLN slot reads
         # their sum -- the first layer of an MLP over their concatenation, as UWM's dual
         # timestep encoder is. One embedder per stream is what lets the trunk tell "action
         # clean, video noisy" (forward dynamics) from the reverse (inverse dynamics).
-        self.independent_flow_time = bool(independent_flow_time) and self.has_flow
+        assert self.has_flow or not independent_flow_time, (
+            "independent_flow_time gives every flow stream its own timestep, and no stream "
+            "here is flow"
+        )
+        self.independent_flow_time = bool(independent_flow_time)
         self.t_embedder = (TimestepEmbedder(model_dim)
                            if self.has_time and not self.independent_flow_time else None)
         self.t_embedders = nn.ModuleDict(
@@ -635,9 +668,9 @@ class TransformerTrunk(FlowSolver, nn.Module):
                 self.noisy_proj[name] = MLPInputLayer(int(spec["dim"]), model_dim, in_mlp_dim)
                 self.time_concat.add(name)
             else:
-                assert block == "dit", (
-                    f"'{name}' token_in is adaln, which reads the AdaLN cond a prenorm "
-                    "trunk does not build"
+                assert self.modulated, (
+                    f"'{name}' token_in is adaln, which reads the AdaLN cond; a trunk with "
+                    "no timestep or `via: cond` stream builds none"
                 )
                 self.noisy_proj[name] = InputLayer(
                     int(spec["dim"]), model_dim, cond_dim=cond_dim
@@ -668,9 +701,9 @@ class TransformerTrunk(FlowSolver, nn.Module):
             elif kind == "linear":
                 self.heads[name] = LinearHead(model_dim, head_dim(spec), norm=arg)
             else:
-                assert block == "dit", (
-                    f"'{name}' token_out is adaln, which reads the AdaLN cond a prenorm "
-                    "trunk does not build"
+                assert self.modulated, (
+                    f"'{name}' token_out is adaln, which reads the AdaLN cond; a trunk with "
+                    "no timestep or `via: cond` stream builds none"
                 )
                 self.heads[name] = FinalLayer(model_dim, head_dim(spec), cond_dim=cond_dim)
         # applied to the head output inside forward, so training, rollout and CEM all
@@ -686,41 +719,25 @@ class TransformerTrunk(FlowSolver, nn.Module):
         self.source_order = [name for name, _ in cross_sources]
         source_dims = [int(spec["dim"]) for _, spec in cross_sources]
         block_kwargs = dict(source_dims=source_dims or None, mlp_ratio=mlp_ratio,
-                            mlp_dim=mlp_dim, dropout=dropout, cond_dim=cond_dim,
-                            dim_head=dim_head)
+                            mlp_dim=mlp_dim, dropout=dropout, dim_head=dim_head,
+                            cond_dim=cond_dim if self.modulated else None,
+                            norm=norm, qk_norm=qk_norm or "rmsnorm")
         self._build_ids(embodiment, camera, model_dim)
-        if block == "prenorm":
-            unsupported = {
-                "flow streams": self.flow_names, "via: cross streams": self.source_order,
-                "via: cond streams": self.cond_order, "experts": self.expert_names,
-            }
-            bad = {k: v for k, v in unsupported.items() if v}
-            assert not bad, (
-                f"block: prenorm has no AdaLN or cross-attention, so it cannot carry {bad}; "
-                "use block: dit"
-            )
-            view_bias = (int(self.camera["num"])
-                         if self.camera and self.camera.get("attention_bias") else None)
-            self.blocks = nn.ModuleList([
-                PreNormBlock(model_dim, num_heads, mlp_ratio=mlp_ratio, dropout=dropout,
-                             dim_head=dim_head, mlp_dim=mlp_dim, norm=norm,
-                             qk_norm=qk_norm or "rmsnorm", view_bias=view_bias)
-                for _ in range(depth)
-            ])
-        elif self.expert_names:
-            assert qk_norm in (None, "layernorm"), "MoT blocks only take layernorm qk_norm"
+        view_bias = (int(self.camera["num"])
+                     if self.camera and self.camera.get("attention_bias") else None)
+        if self.expert_names:
+            assert not view_bias, "camera.attention_bias is not built into MoT blocks"
             self.blocks = nn.ModuleList([
                 MoTBlock(model_dim, num_heads, len(self.expert_names), **block_kwargs)
                 for _ in range(depth)
             ])
         else:
-            assert not (self.camera and self.camera.get("attention_bias")), (
-                "camera.attention_bias lives in the prenorm block; use block: prenorm"
-            )
             self.blocks = nn.ModuleList([
-                DiTBlock(model_dim, num_heads, qk_norm=qk_norm or "layernorm", **block_kwargs)
+                TransformerBlock(model_dim, num_heads, view_bias=view_bias, **block_kwargs)
                 for _ in range(depth)
             ])
+        if final_norm is None and not self.modulated:
+            final_norm = "rmsnorm"
         self.final_norm = None
         if final_norm == "rmsnorm":
             self.final_norm = nn.RMSNorm(model_dim, eps=1e-6)
@@ -728,10 +745,12 @@ class TransformerTrunk(FlowSolver, nn.Module):
             self.final_norm = nn.LayerNorm(model_dim, eps=1e-6)
         elif final_norm is not None:
             raise ValueError(f"unknown final_norm '{final_norm}'")
+        if init is None:
+            init = "modules" if self.modulated else "scaled_trunc_normal"
         if init == "scaled_trunc_normal":
             self._scaled_trunc_normal_init()
-        elif init is not None:
-            raise ValueError(f"unknown init '{init}'; use null or scaled_trunc_normal")
+        elif init != "modules":
+            raise ValueError(f"unknown init '{init}'; use scaled_trunc_normal or modules")
 
     def _build_ids(self, embodiment, camera, model_dim):
         """Per-sample identity conditioning (`model.embodiment`, `model.camera`): which
@@ -780,12 +799,16 @@ class TransformerTrunk(FlowSolver, nn.Module):
 
     def _scaled_trunc_normal_init(self):
         """RoboJEPA / V-JEPA predictor init: trunc-normal(0.02) Linear weights, zero biases,
-        and the residual-branch outputs of block i scaled by 1/sqrt(2i). The zero-init
-        identity tables are left alone."""
-        assert self.block_type == "prenorm", "init: scaled_trunc_normal is the prenorm trunk's init"
+        and the residual-branch outputs of block i scaled by 1/sqrt(2i). Whatever a module
+        zero-initialized on purpose stays zero: the identity tables, a head's output
+        projection (so a prediction starts at exactly zero), adaLN gates."""
+        assert not self.expert_names, (
+            "init: scaled_trunc_normal scales each block's own output layers, and a MoT "
+            "block keeps one set per expert; leave `init` unset under model.experts"
+        )
         for group in (self.blocks, self.clean_proj, self.noisy_proj, self.heads):
             for mod in group.modules():
-                if isinstance(mod, nn.Linear):
+                if isinstance(mod, nn.Linear) and bool(mod.weight.any()):
                     nn.init.trunc_normal_(mod.weight, std=0.02)
                     if mod.bias is not None:
                         nn.init.zeros_(mod.bias)
@@ -1038,13 +1061,8 @@ class TransformerTrunk(FlowSolver, nn.Module):
         sources, source_masks, cond = sources or {}, source_masks or {}, cond or {}
         ref = next(iter(tokens.values()))
         batch = ref.shape[0]
-        if self.block_type == "prenorm":
-            c, temb = None, None
-            if self.t_embedder is not None:
-                # prenorm has no AdaLN: a `query: zeros` token_in still reads t = 0
-                temb = self.t_embedder(torch.zeros(batch, device=ref.device, dtype=ref.dtype))
-        else:
-            c, temb = self._build_cond(t, cond, batch, ref.device, ref.dtype)
+        c, temb = (self._build_cond(t, cond, batch, ref.device, ref.dtype)
+                   if self.modulated else (None, None))
 
         active = [n for n in self.stream_order if n in tokens]
         subset = len(active) < len(self.stream_order)
@@ -1093,10 +1111,8 @@ class TransformerTrunk(FlowSolver, nn.Module):
             attn_mask = self._padded_mask(attn_mask, valid, out_slices, idx,
                                           x.shape[0], x.device)
         masks = [source_masks.get(name) for name in self.source_order] or None
-        # MoTBlock takes the routes as a trailing positional, PreNormBlock the per-token
-        # camera ids; DiTBlock takes none
-        extra = ((routes,) if self.expert_names
-                 else (view_ids,) if self.block_type == "prenorm" else ())
+        # the trailing positional: MoTBlock's routes, TransformerBlock's per-token camera ids
+        extra = routes if self.expert_names else view_ids
 
         for i, block in enumerate(self.blocks):
             layer_sources = [self._layer_source(sources.get(name), i) for name in self.source_order]
@@ -1106,10 +1122,10 @@ class TransformerTrunk(FlowSolver, nn.Module):
             if self.gradient_checkpointing and self.training:
                 x = torch.utils.checkpoint.checkpoint(
                     block, x, c, layer_sources, masks,
-                    freqs, attn_mask, use_kv_cache, *extra, use_reentrant=False,
+                    freqs, attn_mask, use_kv_cache, extra, use_reentrant=False,
                 )
             else:
-                x = block(x, c, layer_sources, masks, freqs, attn_mask, use_kv_cache, *extra)
+                x = block(x, c, layer_sources, masks, freqs, attn_mask, use_kv_cache, extra)
 
         scales = {}
         if return_scale:

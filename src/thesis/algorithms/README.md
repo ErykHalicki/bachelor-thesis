@@ -11,9 +11,9 @@ see only geometry keys and tensors.
 ## One model, every method in config
 
 There is one model class, `GenericModel` (`name: generic_model`). Every method is a config
-over it: VLA/WAM flow policies, LeWM and H-JEPA world models (`lewm_*`, `hjepa_*`), and the
-goal-reaching baselines and gcsearch (`gc_*`). Adding a method is a config change, not a
-subclass. The pieces:
+over it: flow policies, next-latent world models, goal-conditioned values and policies. The
+shipped one is the goal-conditioned value (`gc_trl`). Adding a method is a config change,
+not a subclass. The pieces:
 
 - **Streams.** `conditioning:` entries are inputs; `predict:` entries are outputs, each
   with a `type`:
@@ -54,9 +54,9 @@ subclass. The pieces:
   (CEM, value or latent-distance cost), `hierarchical` (H-JEPA), `mcts` (gcsearch).
   `model.act(obs)` runs the configured actor; an eval may swap it with `set_actor`.
 
-`configs/algorithm/gc_common.yaml` and `lewm_common.yaml` explain each family. Each
-method file names an environment file (`gc_env/*`, `jepa_env/*`) for its observation
-streams, so one method runs on Push-T, OCBench or the B601 unchanged.
+`configs/algorithm/gc_trl.yaml` is the method; it names an observation file
+(`observation/*`) for its state and goal streams and an encoder file (`encoder/*`) for the
+image backbone, so the value runs on Open-X or the B601 unchanged.
 
 ## Other modules
 

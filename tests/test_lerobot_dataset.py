@@ -332,3 +332,23 @@ def test_image_size_matching_storage_needs_no_flag(image_dataset_root):
     stored = build_dataset(_cam_cfg(image_dataset_root))[0]["observation.image"].shape[-2:]
     ds = build_dataset(_cam_cfg(image_dataset_root, image_size=list(stored)))
     assert ds[0]["observation.image"].shape[-2:] == stored
+
+
+def test_frame_keys_serve_the_frames_pixels_would_be_read_from(image_dataset_root):
+    """A frame key names the dataset frame whose pixels the field would carry: each
+    pixel of frame f of episode e is 10*e + f, and its dataset index is 6*e + f."""
+    over = {"samples": {"goal": {"type": "final"}},
+            "conditioning": {"observation.image": {"index": "-1..0,@goal"}}}
+    pixels = build_dataset(_cam_cfg(image_dataset_root, **over), augment=False)
+    keys = build_dataset(_cam_cfg(image_dataset_root, frame_keys=["observation.image"], **over), augment=False)
+    for i in range(len(pixels)):
+        want = _pixels(pixels[i]["observation.image"])
+        item = keys[i]
+        assert "observation.image" not in item
+        got = [10 * (int(k) // 6) + int(k) % 6 for k in item["frame/observation.image"]]
+        assert got == want
+
+
+def test_frame_keys_must_name_a_visual_field(dataset_root):
+    with pytest.raises(ValueError, match="frame key"):
+        build_dataset(_cfg(dataset_root, frame_keys=["observation.state"]), augment=False)

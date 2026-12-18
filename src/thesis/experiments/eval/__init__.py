@@ -9,12 +9,18 @@ def build_eval(cfg):
     if backend == "offline":
         from .offline import OfflineEval
         return OfflineEval(cfg)
+    if backend == "value_progress":
+        from .value_progress import ValueProgressEval
+        return ValueProgressEval(cfg)
     if backend == "reconstruction":
         from .reconstruction import ReconstructionEval
         return ReconstructionEval(cfg)
     if backend == "lerobot":
         from .lerobot import LeRobotEval
         return LeRobotEval(cfg)
+    if backend == "genesis_batch":
+        from .genesis_batch import GenesisBatchEval
+        return GenesisBatchEval(cfg)
     if backend == "goal_reaching":
         from .goal_reaching import GoalReachingEval
         return GoalReachingEval(cfg)

@@ -1,0 +1,38 @@
+# @package _global_
+# A goal-conditioned value (TRL, algorithm=gc_trl) on the 1000 varied Genesis episodes
+# (dataset=b601_genesis_varied), over a frozen DINOv3 ViT-S+ whose tokens come from a frame
+# cache, scored on held-out loss and on how well V(s, final frame) tracks each held-out
+# episode's progress (eval=value_progress). A 1024-wide, 16-deep value net (207M, and its
+# EMA target), gradient-checkpointed to fit the V100's 16 GB at batch 32. The step time has
+# not been measured since the trunk became a plain block (it was ~1 s at 378M).
+#
+#   python main.py run=value_genesis
+defaults:
+  - override /dataset: b601_genesis_varied
+  - override /algorithm: gc_trl
+  - override /algorithm/observation@algorithm: b601
+  - override /algorithm/encoder@algorithm: dinov3_vits_plus
+  - override /eval: value_progress
+best_metric: progress/voc
+best_mode: max
+algorithm:
+  model:
+    model_dim: 1024
+    depth: 16
+    num_heads: 16
+experiment:
+  batch_size: 32
+  effective_batch: null
+  max_steps: 50000
+  eval_every: 2500
+  save_every: 2500
+  log_every: 50
+  num_workers: 8
+  lr_warmup_steps: 1000
+  gradient_checkpointing: true
+  optimizer:
+    name: adamw
+    lr: 1.0e-4
+    weight_decay: 1.0e-4
+wandb:
+  project: thesis-value

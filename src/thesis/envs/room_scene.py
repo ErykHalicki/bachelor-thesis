@@ -1,10 +1,11 @@
 """The B601 at one end of a wooden table in a furnished room, a cube in front of it and a bowl of fruit.
 
-    python -m thesis.envs.room_scene                      # Nyx stills from the rig cameras and a beauty view
-    python -m thesis.envs.room_scene --raster             # the rasterizer from the same cameras
-    python -m thesis.envs.room_scene --spp 64 --out outputs/sim/room_hq
-    python -m thesis.envs.room_scene --hdri MR_INT-003    # any .hdr under assets/, by name, or a path
-    python -m thesis.envs.room_scene --video outputs/sim/room_pick.mp4 --view zed_left   # the scripted pick
+    RIG="--rig configs/sim_scene/<scene>.yaml configs/embodiment/<robot>.yaml"   # config files with `views`
+    python -m thesis.envs.room_scene $RIG                 # Nyx stills from the rig cameras and a beauty view
+    python -m thesis.envs.room_scene $RIG --raster        # the rasterizer from the same cameras
+    python -m thesis.envs.room_scene $RIG --spp 64 --out outputs/sim/room_hq
+    python -m thesis.envs.room_scene $RIG --hdri MR_INT-003    # any .hdr under assets/, by name, or a path
+    python -m thesis.envs.room_scene $RIG --video outputs/sim/room_pick.mp4 --view zed_left   # the scripted pick
 
 The table top is z=0 and the arm stands at the origin, as on cube_scene's floor, so camera poses
 and cube placements carry over unchanged. Props are Poly Haven's (CC0, assets/polyhaven). The room
@@ -39,6 +40,8 @@ TABLE_HEIGHT = 0.799
 TABLE_TOP = (1.134, 0.706)
 # the arm stands 35 cm from the table's centre towards its -x end
 TABLE_CENTRE = (0.35, 0.0)
+# a table_cover's height: the table mesh's visible top stands ~0.4 mm above z=0 and hides a sheet below it
+COVER_Z = 0.001
 # name: (position of the model's origin, collides)
 PROPS = {
     "wooden_bowl_01": ((0.63, 0.12, 0.0), False),
@@ -102,6 +105,34 @@ def sky_dome(hdri, gain=1.0):
     surface = gs.surfaces.Rough(color=(0.0, 0.0, 0.0), emissive_texture=gs.textures.ImageTexture(image_path=str(texture)),
                                 double_sided=True)
     return gs.morphs.Mesh(file=str(dome), fixed=True, collision=False), surface
+
+
+def find_texture(name) -> Path:
+    """A path, or the Poly Haven texture `name` fetched into assets/polyhaven/textures."""
+    if Path(name).exists():
+        return Path(name)
+    path = ASSETS / f"textures/{name}_diff_1k.jpg"
+    if not path.exists():
+        raise FileNotFoundError(f"no {path}: fetch it with src/thesis/scripts/sim/fetch_polyhaven.py --textures {name}")
+    return path
+
+
+def table_cover(texture, z=COVER_Z):
+    """A sheet lying on the table top, textured with the image `texture` (see find_texture), to
+    change what the table looks like. Visual only: the cube rests on the slab beneath it. The
+    image spans the table's length, unstretched, so the cover shows a strip of it across the width."""
+    import trimesh
+
+    SKY_CACHE.mkdir(parents=True, exist_ok=True)
+    sheet = SKY_CACHE / f"table_cover_{TABLE_TOP[0]:g}x{TABLE_TOP[1]:g}.obj"
+    if not sheet.exists():
+        (hx, hy), v = np.array(TABLE_TOP) / 2, TABLE_TOP[1] / TABLE_TOP[0]
+        verts = np.array([[-hx, -hy, 0], [hx, -hy, 0], [hx, hy, 0], [-hx, hy, 0]])
+        uv = np.array([[0, 0], [1, 0], [1, v], [0, v]])
+        mesh = trimesh.Trimesh(verts, [[0, 1, 2], [0, 2, 3]], visual=trimesh.visual.TextureVisuals(uv=uv), process=False)
+        mesh.export(sheet)
+    surface = gs.surfaces.Rough(diffuse_texture=gs.textures.ImageTexture(image_path=str(find_texture(texture))), roughness=0.7)
+    return gs.morphs.Mesh(file=str(sheet), pos=(*TABLE_CENTRE, z), fixed=True, collision=False), surface
 
 
 def _nyx():
@@ -202,15 +233,16 @@ def grab(camera) -> np.ndarray:
     return np.asarray(camera.read().rgb.cpu()).reshape(h, w, -1)[..., :3].astype(np.uint8)
 
 
-def rig_cameras(scene_config="cube_zed", wrist_config="b601_genesis_wrist") -> dict:
-    """The ZED pair from configs/sim_scene and the wrist C270 from configs/embodiment, as `build` cameras."""
+def rig_cameras(*config_files) -> dict:
+    """The `views` of the given config files (a scene's fixed cameras, a robot's mounted ones), as
+    `build` cameras."""
     import yaml
 
     from thesis.envs.b601_genesis import _look_at
 
     cams = {}
-    for path in (REPO / f"configs/sim_scene/{scene_config}.yaml", REPO / f"configs/embodiment/{wrist_config}.yaml"):
-        for name, v in yaml.safe_load(path.read_text())["views"].items():
+    for path in config_files:
+        for name, v in yaml.safe_load(Path(path).read_text())["views"].items():
             kw = {"res": (v["width"], v["height"]), "fov": v["fov"], "near": v.get("near", 0.01)}
             up = v.get("up", (0.0, 0.0, 1.0))
             if v.get("link"):
@@ -225,6 +257,8 @@ def main():
     from PIL import Image
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rig", type=Path, nargs="+", required=True,
+                        help="config files whose `views` are the rig's cameras: a scene's and a robot's")
     parser.add_argument("--raster", action="store_true", help="rasterizer instead of Nyx")
     parser.add_argument("--spp", type=int, default=16, help="Nyx samples per pixel (the beauty view takes 4x)")
     parser.add_argument("--no-beauty", action="store_true")
@@ -241,7 +275,7 @@ def main():
     gs.init(backend=gs.gpu if args.raster else gs.cpu, logging_level="warning")
     if args.video:
         return record_pick(args)
-    cameras = rig_cameras()
+    cameras = rig_cameras(*args.rig)
     if not args.no_beauty:
         cameras["beauty"] = BEAUTY | {"spp": 4 * args.spp}
     scene, arm, cube, cams = build(cameras=cameras, nyx=not args.raster, spp=args.spp, out_dir=args.out,
@@ -259,7 +293,7 @@ def main():
 def record_pick(args):
     import av
 
-    view = BEAUTY if args.view == "beauty" else rig_cameras()[args.view]
+    view = BEAUTY if args.view == "beauty" else rig_cameras(*args.rig)[args.view]
     dt = 0.01
     scene, arm, cube, cams = build(cube_xy=tuple(args.cube), cameras={args.view: view}, nyx=not args.raster, spp=args.spp,
                                    out_dir=args.video.parent, hdri=args.hdri, hdri_gain=args.hdri_gain)

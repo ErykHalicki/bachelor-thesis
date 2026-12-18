@@ -296,24 +296,17 @@ def test_control_above_the_recording_rate_is_for_teleoperation_only(monkeypatch,
         run_session(_cfg(actor={"type": "scripted", "name": "fake_expert"}, control_fps=400), FakeSim(), monkeypatch)
 
 
-def test_the_shipped_record_config_runs_end_to_end(tmp_path, monkeypatch):
-    """run=b601_record as shipped (untimed episodes, 60 Hz control over 30 fps frames, a
-    task picker, operator resets) against a fake follower and leader, with the operator's
-    [n] pressed after a fixed number of leader reads."""
-    from hydra import compose, initialize_config_dir
-
+def test_untimed_teleop_records_at_half_the_control_rate(tmp_path, monkeypatch):
+    """A recording session the way an operator runs one: episodes with no step limit, ended
+    by [n]; the leader followed at 60 Hz with frames kept at 30 fps; a task picked before
+    each episode; the scene reset by hand in between. Against a fake follower and leader,
+    with [n] pressed after a fixed number of leader reads."""
     from thesis.envs import teleop
 
-    config_dir = str(__import__("pathlib").Path(__file__).resolve().parents[1] / "configs")
-    with initialize_config_dir(config_dir=config_dir, version_base=None):
-        cfg = compose(config_name="base", overrides=[
-            "run=b601_record", "eval.repo_id=me/shipped", f"eval.record_root={tmp_path / 'ds'}",
-            "eval.episodes=2", "eval.push_to_hub=never",
-            "eval.stream_cameras=false", "eval.stream_metrics=false",
-        ])
-    ev_cfg = cfg.eval
-    assert ev_cfg.actor.type == "teleop" and ev_cfg.max_episode_steps is None
-    assert ev_cfg.control_fps == 2 * ev_cfg.fps
+    ev_cfg = _cfg(actor={"type": "teleop", "teleop": {}, "home_tolerance_deg": 10.0}, success="none",
+                  record_dataset=True, repo_id="me/untimed", record_root=str(tmp_path / "ds"),
+                  episodes=2, fps=30, control_fps=60, max_episode_steps=None,
+                  task_picker=True, repeat_task=False, record_task=None, push_to_hub="never")
 
     events = _events()
     reads = {"n": 0}
@@ -331,7 +324,7 @@ def test_the_shipped_record_config_runs_end_to_end(tmp_path, monkeypatch):
                              leader=FakeLeader())
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    ds = LeRobotDataset("me/shipped", root=tmp_path / "ds")
+    ds = LeRobotDataset("me/untimed", root=tmp_path / "ds")
     assert ds.num_episodes == 2 and ds.fps == 30
     # 20 leader reads per episode at twice the recording rate: 10 recorded frames each
     assert ds.num_frames == 20

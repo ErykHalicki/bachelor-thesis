@@ -40,9 +40,8 @@ python main.py run=b601_teleop eval=b601_twin eval.robot.twin.shadow.server=<sim
 ## Simulation and training (eryk-pc, through Slurm)
 
 ```bash
-python main.py run=b601_genesis_demos                              # scripted pick-and-place demos, unattended
-sbatch src/thesis/scripts/slurm/local/train.sbatch run=b601_genesis_train   # train on the V100
-python main.py run=b601_genesis_rollout load=outputs/checkpoints/<run>/best.pt eval.record_root=<dir>   # score in sim
+python main.py run=b601_genesis_varied_batch                       # scripted pick-and-place episodes, unattended
+sbatch src/thesis/scripts/slurm/local/train.sbatch run=value_genesis        # train the value on the V100
 squeue; tail -f outputs/slurm/thesis-train-<job id>.out            # follow a job
 ```
 

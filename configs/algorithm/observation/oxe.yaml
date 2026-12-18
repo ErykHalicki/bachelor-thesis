@@ -1,0 +1,64 @@
+# What a state and a goal are on Open-X through the mixture backend (dataset=oxe_goal): every
+# embodiment on one 5 Hz step clock, with every camera a dataset has, scene cameras and wrist
+# cameras alike, up to `views` of them. Each camera is `image_grid` tokens from the image
+# backbone (encoder/<name>); a slot the dataset cannot fill, or a camera dropped in training,
+# is masked out of attention (`valid.views`), never fed as a black frame. The trunk learns
+# which camera a token comes from from its semantic id (`view_id`: left, right, wrist,
+# front, ...; datasets/mixture/embodiment.py) added to its tokens, and the slot order is
+# shuffled per sample, so nothing rides on it.
+#
+# A state is those cameras plus the recorded state, zero-padded to `pad_size`, through a
+# per-embodiment linear layer of its own (`encoders.proprio`: each robot's state means
+# something different). It shares nothing with the image backbone, its width included. A
+# goal is the goal frame's cameras alone, under its own mask (`goal_view_valid`), so V(s, g)
+# also learns from goals showing fewer cameras than the state, down to one.
+action_dim: ${algorithm.pad_size}
+chunk: 1
+chunk_last: 0
+fps: 5
+pad_size: 72            # conq_hose_manipulation records 66 state dims
+num_embodiments: 64     # table size; the mixture's embodiment ids stay below it
+views: 4                # camera slots; robo_set, fmb and berkeley_cable_routing have 4
+image_grid: [8, 10]     # tokens per camera; the frames are 4:3
+
+model:
+  rope:
+    seq:    {share: 0.4, period: auto}
+    height: {share: 0.3, period: auto}
+    width:  {share: 0.3, period: auto}
+  camera:
+    field: view_id
+    num: 7                # embodiment.VIEW_IDS
+    streams: [state, goal]
+    input_embedding: true
+
+encoders:
+  proprio:
+    type: embodiment_linear
+    in_dim: ${algorithm.pad_size}
+    out_dim: 512
+    num: ${algorithm.num_embodiments}
+    field: embodiment_id
+
+conditioning:
+  state:
+    index: "0"
+    fps: "${algorithm.fps}"
+    parts:
+      scene:
+        from: observation.images
+        views: ${algorithm.views}
+        encoder: image
+        dim: "${algorithm.image_dim}"
+        grid: "${algorithm.image_grid}"
+        valid: {views: view_valid}
+      proprio: {from: observation.state, encoder: proprio, dim: "${algorithm.encoders.proprio.out_dim}"}
+  goal:
+    from: observation.images
+    views: ${algorithm.views}
+    encoder: image
+    dim: "${algorithm.image_dim}"
+    grid: "${algorithm.image_grid}"
+    index: "@goal"
+    fps: "${algorithm.fps}"
+    valid: {views: goal_view_valid}

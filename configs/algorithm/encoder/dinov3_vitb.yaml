@@ -1,0 +1,6 @@
+# The image backbone: a frozen DINOv3 ViT-B/16 (86M; timm's copy), as encoder/dinov3_vits_plus
+# with tokens twice as wide. A frame cache of it is twice the size too.
+image_dim: 768
+
+encoders:
+  image: {type: dinov3, arch: vit_base_patch16_dinov3, tag: lvd1689m, pool_grid: "${algorithm.image_grid}", frozen: true}

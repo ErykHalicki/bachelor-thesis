@@ -31,6 +31,8 @@ serve = ["bachelor-thesis[wandb,lerobot,stereo]"]
 # Fast-FoundationStereo (utils/stereo.py): the external/fast-foundationstereo submodule is read
 # off sys.path, so its imports are listed here; gdown fetches its weights
 stereo = ["timm>=1.0,<1.1", "imageio", "pyyaml", "gdown"]
+# DINOv3 backbones (algorithms/encoders.py DINOv3Encoder), from timm's ungated copies
+dinov3 = ["timm>=1.0.20,<1.1"]
 # the agent harness's Claude Code client (scripts/agent_mcp.py) and its stereo depth
 agent = ["bachelor-thesis[lerobot,stereo]", "mcp>=1.2,<2"]
 # Genesis 1.5 needs torch>=2.8; uv.toml drops its opencv-python (clashes with lerobot's

@@ -1,4 +1,0 @@
-defaults:
-  - lewm_common
-  - jepa_env@_here_: b601
-  - _self_

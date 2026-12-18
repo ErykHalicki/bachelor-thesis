@@ -1,0 +1,24 @@
+# @package _global_
+# run=b601_genesis_varied on the GPU: the varied, fallible scripted expert (scripted.B601Varied)
+# in many rooms at once (eval=b601_genesis_batch), recorded as one dataset with the simulator's
+# verdicts in next.success / next.done / next.reward.
+#
+#   python main.py run=b601_genesis_varied_batch                      # 10k episodes
+#   python main.py run=b601_genesis_varied_batch eval.episodes=200 eval.repo_id=local/varied_small
+defaults:
+  - override /eval: b601_genesis_batch
+experiment:
+  tasks: [rollout]
+wandb:
+  mode: disabled
+eval:
+  actor:
+    type: scripted
+    name: b601_varied
+    task: ${..robot.scene.task}
+  success: env
+  repo_id: local/b601_genesis_varied
+  push_to_hub: never
+  episodes: 10000
+  max_episode_steps: 1800   # 60 s at 30 fps; a slow episode with two corrected mistakes takes ~45
+  record_task: put the red cube on the green square

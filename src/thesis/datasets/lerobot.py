@@ -1,5 +1,6 @@
 import fnmatch
 import os
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -156,6 +157,10 @@ class LeRobotSource(BaseSource):
       drop_boundary  drop decision points whose window would run past the end of its
                      episode (default true). The start of an episode is never dropped:
                      offsets before it clamp onto its first frame.
+      frame_keys     visual fields served as `frame/<field>` (R,) int64 frame indices (the
+                     dataset's `index` column) in place of their pixels, rows laid out as
+                     the pixels' would be, so a frozen frame-local encoder reads them from a
+                     frame cache (utils/frame_cache.py) and the videos never decode.
     """
 
     def __init__(self, cfg, split=None, subsample=None, cache_fields=None, cache_draws=1,
@@ -179,6 +184,7 @@ class LeRobotSource(BaseSource):
         drop_boundary = cfg.get("drop_boundary", True)
 
         meta = LeRobotDatasetMetadata(self._repo_id, root=self._root, revision=self._revision)
+        self._meta = meta
         features = meta.features
         fps = meta.fps
         self._meta_stats = getattr(meta, "stats", None) or {}
@@ -274,6 +280,11 @@ class LeRobotSource(BaseSource):
             indices = resolve_slice(patterns, names, field)
             self._slices[field] = torch.tensor(indices, dtype=torch.long)
 
+        self._frame_keys = frozenset(cfg.get("frame_keys") or ())
+        for field in self._frame_keys:
+            if field not in visual:
+                raise ValueError(f"frame key '{field}' is not a visual field a spec entry reads; "
+                                 f"visual fields: {sorted(visual)}")
         for field in self._cache_fields:
             if field not in field_to_col:
                 raise ValueError(
@@ -296,8 +307,11 @@ class LeRobotSource(BaseSource):
         col_offsets = {col: sorted(steps) for col, steps in col_offsets.items()}
         uncached_cols = {
             col for field, col in field_to_col.items()
-            if field not in self._cache_fields or field in self._keep_pixels
+            if (field not in self._cache_fields or field in self._keep_pixels)
+            and field not in self._frame_keys
         }
+        # a sampled row's columns, read one frame at a time; frame-key videos are left out
+        self._sampled_cols = sorted({field_to_col[f] for f in self._sampled if f not in self._frame_keys})
         self._delta_timestamps = {
             col: [s / fps for s in steps] for col, steps in col_offsets.items()
             if steps and col in uncached_cols
@@ -320,9 +334,13 @@ class LeRobotSource(BaseSource):
         self._index = []
         self._ep_starts = []
         self._lengths = []
+        # each selected episode's first frame in the dataset's own `index`: frame keys' space
+        self._abs_starts = []
+        abs_from = np.asarray(meta.episodes["dataset_from_index"])
         start = 0
         for ep in selected:
             length = int(lengths_all[ep])
+            self._abs_starts.append(int(abs_from[ep]))
             self._ep_starts.append(start)
             self._lengths.append(length)
             bound = length - ahead if drop_boundary else length
@@ -423,8 +441,15 @@ class LeRobotSource(BaseSource):
 
             self._ds = open_dataset(self._delta_timestamps or None)
             self._prune_hf_columns(self._ds)
-            # a second handle with no delta_timestamps decodes a sampled row as ONE frame
-            self._goal_ds = open_dataset(None) if self._sampled else None
+            # a second handle with no delta_timestamps decodes a sampled row as ONE frame;
+            # with frame keys it asks for its columns at offset 0 instead, so the frame-key
+            # videos (unrequested) never decode
+            if not self._sampled:
+                self._goal_ds = None
+            elif self._frame_keys:
+                self._goal_ds = open_dataset({c: [0.0] for c in self._sampled_cols} or None)
+            else:
+                self._goal_ds = open_dataset(None)
             self._ds_pid = pid
         return self._ds, self._goal_ds
 
@@ -472,7 +497,11 @@ class LeRobotSource(BaseSource):
                 rows[name] = (int(np.random.randint(total)) if off == SAMPLE_OTHER
                               else frame + off)
         sampled_items = {}
+        for field in self._frame_keys:
+            batch[f"frame/{field}"] = self._frame_rows(field, ep_ord, local_t, rows)
         for field, col in self._field_to_col.items():
+            if field in self._frame_keys:
+                continue
             draw = None
             if field in self._cache_fields:
                 # one draw per field per sample, so two cameras augment independently
@@ -493,7 +522,9 @@ class LeRobotSource(BaseSource):
                 # them from the end
                 if rows[name] not in sampled_items:
                     sampled_items[rows[name]] = goal_ds[rows[name]]
-                parts.append(sampled_items[rows[name]][col].unsqueeze(0))
+                value = sampled_items[rows[name]][col]
+                # a windowed handle (frame keys) already gives the row its own axis
+                parts.append(value if self._frame_keys and field not in self._visual else value.unsqueeze(0))
             tensor = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
             if field in self._visual and self._image_size:
                 tensor = self._resize(tensor)
@@ -514,6 +545,53 @@ class LeRobotSource(BaseSource):
         if "task" in item:
             batch["task"] = item["task"]
         return batch
+
+    def _frame_rows(self, field, ep_ord, local_t, rows):
+        """A frame-key field's rows as dataset frame indices: its relative offsets clamped
+        into the episode, as the decoder clamps them, then its sampled rows in name order."""
+        start, length = self._abs_starts[ep_ord], self._lengths[ep_ord]
+        out = [start + min(max(local_t + s, 0), length - 1) for s in self._windows[field]]
+        for name in self._sampled.get(field, ()):
+            g = rows[name]
+            ep = int(np.searchsorted(self._ep_starts, g, side="right")) - 1
+            out.append(self._abs_starts[ep] + g - self._ep_starts[ep])
+        return torch.tensor(out, dtype=torch.long)
+
+    def frame_count(self):
+        """Frames in the whole dataset: the size of a frame cache over it."""
+        return int(self._meta.total_frames)
+
+    def iter_frames(self, field):
+        """Every frame of visual `field` across the whole dataset, as (frame index, (H, W, 3)
+        uint8), decoding each video file once from start to end: the frame cache's build."""
+        import av
+
+        meta, col = self._meta, self._field_to_col[field]
+        eps = meta.episodes
+        fps = float(meta.fps)
+        key = f"videos/{col}"
+        files = {}
+        for i in range(len(eps["episode_index"])):
+            f = (int(eps[f"{key}/chunk_index"][i]), int(eps[f"{key}/file_index"][i]))
+            files.setdefault(f, []).append((float(eps[f"{key}/from_timestamp"][i]), int(eps["length"][i]),
+                                            int(eps["dataset_from_index"][i])))
+        root = Path(meta.root)
+        for (chunk, file), spans in sorted(files.items()):
+            spans.sort()
+            path = root / meta.video_path.format(video_key=col, chunk_index=chunk, file_index=file)
+            starts = np.array([s[0] for s in spans])
+            with av.open(str(path)) as container:
+                stream = container.streams.video[0]
+                stream.thread_type = "AUTO"
+                for frame in container.decode(stream):
+                    t = float(frame.pts * stream.time_base)
+                    j = int(np.searchsorted(starts, t + 0.5 / fps, side="right")) - 1
+                    if j < 0:
+                        continue
+                    t0, length, first = spans[j]
+                    local = int(round((t - t0) * fps))
+                    if 0 <= local < length:
+                        yield first + local, frame.to_ndarray(format="rgb24")
 
     def _resize(self, tensor):
         if tuple(tensor.shape[-2:]) == self._image_size:

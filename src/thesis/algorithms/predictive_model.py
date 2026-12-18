@@ -541,6 +541,20 @@ class PredictiveModel(BaseAlgorithm):
         if "parts" in spec:
             return self._encode_parts(spec, batch)
         fields = spec_fields(name, spec)
+        frame_key = f"frame/{fields[0]}"
+        if frame_key in batch and fields[0] not in batch:
+            # frame indices in place of pixels (dataset `frame_keys:`): the chain's root
+            # serves those frames' tokens from its frame cache (utils/frame_cache.py)
+            if len(fields) != 1 or int(spec.get("views", 1)) > 1:
+                raise ValueError(f"stream '{name}' reads {fields} with frame keys: a frame cache "
+                                 f"serves one camera per stream; give each camera its own part")
+            chain = self._encoder_chains[spec["encoder"]]
+            index = batch[frame_key]
+            sel = self._selectors[name]
+            if sel is not None:
+                index = index[:, sel]
+            x = self.encoders[chain[0]].lookup(fields[0], index)
+            return self._run_stages(chain[1:], x, batch)
         key_field = f"enc_cache/{fields[0]}"
         cache = getattr(self, "_enc_cache", None)
         if key_field in batch:

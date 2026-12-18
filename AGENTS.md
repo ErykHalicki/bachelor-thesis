@@ -25,6 +25,19 @@ Where a new script goes:
 
 So the same training code runs in any environment. To add one (the real arm, Genesis, MuJoCo), write a module in `envs` that implements the interface in `src/thesis/envs/goal_env.py`, then add one branch to `make_env`.
 
+# A new experiment is a config
+
+A new experiment type is a new config over the classes that already exist, or a new capability added to one of them (`GenericModel`, `TransformerTrunk`, an encoder, a loss term). It is not a new subfolder inside `src/thesis/algorithms/`. Add a class or a subpackage there only when a config or an extension of an existing class is truly impossible or impractical, and say why when you do.
+
+# Only scripts name a config
+
+A config is chosen by whoever launches a run. The launchers are `scripts/` and `debug/`, job files included: they may name the config they launch. Nothing below them does, so a config can be renamed, retuned or deleted without touching library code or a test, and neither keeps a config alive.
+
+- **Library code** (`src/thesis` outside `scripts/` and `debug/`, and `main.py`) never names a file under `configs/`: no `run=<name>` or `eval/<name>` in a string, and no default that is a config's name (`scene_config="cube_zed"`). A function that needs a config takes it, or its file, as an argument with no default. Only a few library files open `configs/` at all, each for a file it was told about; they are listed with their reasons as `DOORWAYS` in the check.
+- **Tests** never depend on a file under `configs/`. A test builds the config it needs inline, and when the config system itself is under test it writes a config tree of its own in `tmp_path`. What a shipped config does is covered by tests of the code it configures, on configs the test owns. The one test that reads `configs/` is `tests/test_configs.py`, which composes whatever runs and methods it finds there and names none.
+
+Docstrings and comments are free, so a usage example can name a config. `tests/test_nothing_names_a_config.py` enforces the rest on every string literal.
+
 # What an environment provides
 
 Every environment declares the keys it provides, and every policy, scripted expert, teleoperator or training task declares the keys it requires. `thesis.utils.spec.check_requirements` compares them before anything is built or moves, and names what is missing.

@@ -1,0 +1,15 @@
+# Held-out loss plus whether the value tracks progress: V(s_t, g = the episode's last frame)
+# over held-out episodes (experiments/eval/value_progress.py).
+backend: value_progress
+dataset: ${dataset}
+stream: value
+gamma: ${algorithm.gamma}
+unit: ${algorithm.chunk}
+fps: ${algorithm.fps}
+
+batch_size: 32
+max_batches: 50
+num_workers: 4
+seed: 0
+progress_episodes: 40
+progress_stride: 5

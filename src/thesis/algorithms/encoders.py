@@ -38,6 +38,7 @@ __all__ = [
     "VJEPA2Encoder",
     "LeVJEPAEncoder",
     "ResNetEncoder",
+    "DINOv3Encoder",
     "AttentivePoolEncoder",
     "EmbodimentLinearEncoder",
     "NormEncoder",
@@ -991,12 +992,99 @@ class SelectEncoder(Encoder):
         return x.float().index_select(-1, self.dims)
 
 
+class DINOv3Encoder(Encoder):
+    """A DINOv3 ViT (Simeoni et al. 2025) over (B, T, C, H, W) uint8 frames, through timm,
+    whose re-hosted weights are not gated as Meta's Hugging Face repos are. Frozen by
+    default. Each frame is encoded on its own (`frame_local`), so a frame's tokens can be
+    computed once and served from a frame cache (utils/frame_cache.py) instead.
+
+    A frame is resized to `img_size` [H, W] (each a multiple of the 16-px patch; null
+    rounds the frame's own size to the nearest multiple), and its patch grid is average-
+    pooled to `pool_grid` [gh, gw]: (B, T * gh * gw, dim) tokens, which the consuming
+    stream's `grid` must match. `pool_grid: null` keeps the full patch grid, and
+    `pooling: cls` gives the class token alone, (B, T, dim), for a `grid: [1, 1]` stream.
+
+    Spec: `arch` (a timm DINOv3 name: vit_small_patch16_dinov3 21M / vit_small_plus_patch16_dinov3
+    29M, distilled / vit_base_patch16_dinov3 86M / ..., default vit_small_plus), `tag` (timm
+    pretrained tag, default lvd1689m), `img_size`, `pool_grid`, `pooling` (grid | cls).
+    `dim` is the arch's width (384 for the small ones).
+
+    Frame-cache keys: when a batch carries `frame/<field>` (B, R) int64 frame indices in
+    place of the field's pixels (dataset `frame_keys:`), the model asks `lookup` for those
+    frames' tokens instead of running the backbone (predictive_model._encode).
+    """
+
+    default_frozen = True
+    frame_local = True
+
+    def __init__(self, spec):
+        super().__init__(spec)
+        try:
+            import timm
+        except ImportError as err:
+            raise ImportError("DINOv3Encoder needs timm>=1.0.20: uv pip install 'bachelor-thesis[dinov3]'") from err
+        arch = spec.get("arch", "vit_small_plus_patch16_dinov3")
+        tag = spec.get("tag", "lvd1689m")
+        pretrained = spec.get("weights", "pretrained") == "pretrained"
+        self.backbone = timm.create_model(f"{arch}.{tag}" if pretrained else arch, pretrained=pretrained,
+                                          num_classes=0, dynamic_img_size=True)
+        self.dim = self.backbone.embed_dim
+        self.patch = self.backbone.patch_embed.patch_size[0]
+        self.prefix = self.backbone.num_prefix_tokens
+        size = spec.get("img_size")
+        self.img_size = tuple(int(v) for v in size) if size else None
+        grid = spec.get("pool_grid")
+        self.pool_grid = tuple(int(g) for g in grid) if grid else None
+        self.pooling = spec.get("pooling", "grid")
+        assert self.pooling in ("grid", "cls"), f"unknown pooling '{self.pooling}'"
+        cfg = self.backbone.pretrained_cfg
+        self.register_buffer("mean", torch.tensor(cfg.get("mean", _IMAGENET_MEAN)).view(3, 1, 1))
+        self.register_buffer("std", torch.tensor(cfg.get("std", _IMAGENET_STD)).view(3, 1, 1))
+        self.frame_cache = None
+
+    def frame_size(self, hw):
+        """The size a frame of `hw` is encoded at: img_size, or hw rounded to whole patches."""
+        if self.img_size:
+            return self.img_size
+        return tuple(max(self.patch, int(round(v / self.patch)) * self.patch) for v in hw)
+
+    def forward(self, frames):
+        if frames.ndim == 4:
+            frames = frames.unsqueeze(1)
+        B, T = frames.shape[:2]
+        x = frames.flatten(0, 1).float()
+        if frames.dtype == torch.uint8:
+            x = x / 255.0
+        size = self.frame_size(x.shape[-2:])
+        if tuple(x.shape[-2:]) != size:
+            x = F.interpolate(x, size=size, mode="bilinear", antialias=True, align_corners=False)
+        x = (x - self.mean) / self.std
+        out = self.backbone.forward_features(x)                  # (B*T, prefix + h*w, dim)
+        if self.pooling == "cls":
+            return out[:, 0].reshape(B, T, self.dim)
+        h, w = size[0] // self.patch, size[1] // self.patch
+        grid = out[:, self.prefix:].transpose(1, 2).reshape(-1, self.dim, h, w)
+        if self.pool_grid:
+            grid = F.adaptive_avg_pool2d(grid, self.pool_grid)
+        return grid.flatten(2).transpose(1, 2).reshape(B, -1, self.dim)
+
+    def lookup(self, field, index):
+        """(B, R) int64 frame indices of `field` -> (B, R * tokens, dim): the cached tokens
+        of those frames, as forward would make of them (to fp16 rounding)."""
+        if self.frame_cache is None:
+            raise ValueError(f"the batch carries frame keys for '{field}' but no frame cache is "
+                             f"attached to its encoder (training attaches one; see utils/frame_cache.py)")
+        z = self.frame_cache.lookup(field, index, self.mean.device)
+        return z.reshape(index.shape[0], -1, z.shape[-1]).to(self.mean.dtype)
+
+
 _ENCODER_TYPES = {
     "select": SelectEncoder,
     "vit": ViTEncoder,
     "vjepa2": VJEPA2Encoder,
     "levjepa": LeVJEPAEncoder,
     "resnet": ResNetEncoder,
+    "dinov3": DINOv3Encoder,
     "attentive_pool": AttentivePoolEncoder,
     "embodiment_linear": EmbodimentLinearEncoder,
     "norm": NormEncoder,

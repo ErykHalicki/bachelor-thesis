@@ -1,0 +1,12 @@
+# The room (eval=b601_genesis_room) as many environments stepped and rendered together on the GPU
+# (envs/b601_genesis_batch.py), for scripted episodes at scale (experiments/eval/genesis_batch.py).
+# Backdrops and table tops are per environment (env i shows hdris[i % 6], table_textures[i % 19]).
+defaults:
+  - b601_genesis_room
+  - _self_
+
+backend: genesis_batch
+n_envs: 256          # environments stepped together; ~15 MB of JPEG frames each held per running episode
+writers: 3           # processes recording shards, merged into eval.repo_id at the end
+expert_workers: 7    # processes running the scripted experts (their IK is the CPU cost), overlapped with rendering
+seed: null

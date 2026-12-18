@@ -105,3 +105,66 @@ def test_ode_solve_cfg_differs():
     torch.manual_seed(7)
     guided = model.ode_solve(clean, sources, num_steps=2, cfg_scale=3.0, cfg_drop=("language",))
     assert not torch.allclose(plain["action"], guided["action"], atol=1e-6)
+
+
+def direct_trunk(**other):
+    """A direct head on `frames` beside a second conditioning stream `other`."""
+    conditioning = {"frames": {"dim": 4, "index": "0..2", "fps": 1.0},
+                    "action": {"dim": 2, "index": "0..2", "fps": 1.0, **other}}
+    predict = {"frames_next": {"type": "direct", "input": "frames", "dim": 4, "index": "1..3",
+                               "fps": 1.0}}
+    return TransformerTrunk(conditioning, predict, model_dim=16, depth=2, num_heads=2,
+                            causal=True, attn_backend="sdpa",
+                            rope={"time": {"share": 1.0, "period": "auto"}})
+
+
+def test_direct_stream_refuses_a_neighbour_whose_block_spans_its_target():
+    """One layer never shows frame i its target, frame i + 1. Two do, once another stream
+    has a token whose causal block covers both steps: it reads frame i + 1 and frame i reads
+    it back."""
+    def reaches_target(trunk):
+        hop = trunk._mask().float()
+        two = (hop @ hop) > 0
+        sl = trunk.stream_slices["frames"]
+        return bool(two[sl.start, sl.start + 1])
+
+    assert not reaches_target(direct_trunk())
+    for wide in ({"block_size": 2}, {"fps": 0.5}):
+        with pytest.raises(AssertionError, match="two layers"):
+            direct_trunk(**wide)
+    hidden = TransformerTrunk(
+        {"frames": {"dim": 4, "index": "0..2", "fps": 1.0, "attends": []},
+         "action": {"dim": 2, "index": "0..2", "fps": 1.0, "block_size": 2}},
+        {"frames_next": {"type": "direct", "input": "frames", "dim": 4, "index": "1..3",
+                         "fps": 1.0}},
+        model_dim=16, depth=2, num_heads=2, causal=True, attn_backend="sdpa",
+        rope={"time": {"share": 1.0, "period": "auto"}})
+    assert not reaches_target(hidden)
+
+
+def value_trunk(**model):
+    return TransformerTrunk(
+        {"state": {"dim": 4, "index": "0"}},
+        {"value": {"type": "mse", "dim": 1, "index": "0"}},
+        model_dim=16, depth=2, num_heads=2, rope={"seq": {"share": 1.0, "period": "auto"}},
+        **model)
+
+
+def test_a_trunk_nothing_conditions_is_plain_and_starts_at_zero():
+    """No flow timestep and no `via: cond` stream: no adaLN anywhere, a final norm, and the
+    default init leaves the head's zero output projection alone."""
+    trunk = value_trunk()
+    assert not trunk.modulated and trunk.final_norm is not None
+    assert not any("adaLN" in name for name, _ in trunk.named_parameters())
+    ref = torch.randn(2, 1, 4)
+    out = trunk({"state": ref, **trunk.query_tokens(ref)})["value"]
+    assert torch.equal(out, torch.zeros_like(out))
+    mlp_in = trunk.blocks[0].mlp[0].w.weight
+    assert 0.01 < float(mlp_in.std()) < 0.03, "the blocks take the scaled trunc-normal init"
+
+
+def test_options_that_would_do_nothing_are_refused():
+    with pytest.raises(AssertionError, match="independent_flow_time"):
+        value_trunk(independent_flow_time=True)
+    with pytest.raises(AssertionError, match="experts"):
+        value_trunk(experts={"a": ["context"], "b": ["noisy"]})

@@ -1,15 +1,12 @@
 """arm.move_ee on the B601's own chain: a straight step in the gripper's frame or the base frame."""
 
-from pathlib import Path
-
 import numpy as np
 import pytest
-import yaml
 
 from thesis.experiments.agent.arm import Arm
 from thesis.utils.kinematics import Chain, rpy_matrix
 
-EFFECTOR = yaml.safe_load((Path(__file__).parents[1] / "configs/embodiment/b601.yaml").read_text())["effectors"]["arm"]
+from b601_arm import EFFECTOR
 
 
 class Controller:

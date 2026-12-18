@@ -69,7 +69,7 @@ deployed in, with the leader arm as the actor (`thesis.envs.teleop`):
 ```bash
 python main.py run=b601_teleop                                   # drive the arm, record nothing
 python main.py run=b601_record eval.repo_id=<user>/<dataset>     # record, resume, push to the Hub
-python main.py run=b601_genesis_demos                            # scripted demos in Genesis, unattended
+python main.py run=b601_genesis_varied_batch                     # scripted episodes in Genesis, unattended
 ```
 
 The b601 scripts need the `b601` extra (`uv pip install -e ".[b601]"`). They detect the

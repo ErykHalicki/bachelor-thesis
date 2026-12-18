@@ -1,0 +1,6 @@
+# The image backbone: a frozen ImageNet ResNet-18, its final conv map average-pooled to the
+# observation's `image_grid` (a 240 x 320 frame's own map is 8 x 10).
+image_dim: 512
+
+encoders:
+  image: {type: resnet, variant: resnet18, weights: pretrained, pooling: grid, pool_grid: "${algorithm.image_grid}", frozen: true}

@@ -474,4 +474,4 @@ def test_flow_token_in_width_leaves_block_mlp_alone():
     )
     hidden = {p.shape[0] for n, p in trunk.blocks[0].named_parameters()
               if n.startswith("mlp.0") and p.ndim == 2}
-    assert hidden == {128}
+    assert hidden == {85}, "a SwiGLU MLP at ratio 4 is 2/3 * 4 * 32 wide"

@@ -1,15 +1,13 @@
 """arm.move_to on the B601's own chain: one motion through lift, transit, descent and approach legs."""
 
-from pathlib import Path
-
 import numpy as np
 import pytest
-import yaml
 
 from thesis.experiments.agent.arm import Arm
 from thesis.utils.kinematics import Chain, rpy_matrix
 
-EFFECTOR = yaml.safe_load((Path(__file__).parents[1] / "configs/embodiment/b601.yaml").read_text())["effectors"]["arm"]
+from b601_arm import EFFECTOR, WRIST_CAMERA
+
 DOWN = [0, 90, 0]
 
 
@@ -247,8 +245,7 @@ def test_rounding_never_pushes_a_joint_past_its_limit(arm):
 
 def wrist_arm():
     from thesis.experiments.agent.arm import mount_pose
-    spec = yaml.safe_load((Path(__file__).parents[1] / "configs/embodiment/b601_zed_and_wrist.yaml").read_text())
-    cam = spec["effectors"]["arm"]["cameras"]["wrist_cam"]
+    cam = WRIST_CAMERA
     chain = Chain.from_config(EFFECTOR)
     q0 = chain.inverse([0.3, 0.0, 0.15], rpy_matrix(0, np.pi / 2, 0), np.array([0, -60, -60, 30, 0, 0.0]))
     f = 180 / np.tan(np.radians(cam["fov"]) / 2)

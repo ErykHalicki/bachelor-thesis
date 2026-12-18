@@ -2,16 +2,14 @@
 and the effector overlay built from them out of the embodiment config."""
 
 import copy
-from pathlib import Path
-
 import numpy as np
 import pytest
-import yaml
 
 from thesis.experiments.agent.arm import Arm
 from thesis.utils.kinematics import Chain, rpy_matrix
 
-EFFECTOR = yaml.safe_load((Path(__file__).parents[1] / "configs/embodiment/b601.yaml").read_text())["effectors"]["arm"]
+from b601_arm import EFFECTOR
+
 W, H, FOV = 672, 376, 54.2
 D = np.array([-0.05, 0.01, 0.0, 0.0, 0.0])
 GREY = 40

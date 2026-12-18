@@ -5,9 +5,9 @@ entry point that pre-selects the groups a workflow always uses, and the rest sta
 
 ```bash
 source .venv/bin/activate
-python main.py run=goal_pusht algorithm=gc_gcbc          # goal reaching on Push-T, GCBC
-python main.py run=b601_genesis_train algorithm=ht_b601_genesis
-python main.py experiment=base dataset=pusht_expert algorithm=lewm_pusht eval=holdout
+python main.py run=value_genesis                          # the goal-conditioned value on Genesis data
+python main.py run=value_oxe algorithm/encoder@algorithm=resnet18      # on Open-X, ResNet-18 instead of DINOv3 ViT-B
+python main.py run=agent_genesis                          # the agent harness on the Genesis rig
 ```
 
 `base.yaml` is Hydra's default config and the entry point. It owns the run-level keys
@@ -22,7 +22,7 @@ runs live in `run/`, one subfolder per study.
 | group | holds |
 | --- | --- |
 | `run/` | workflow entry points (training per environment, collection, recording, teleop, the real-arm eval, smoke) and study runs; subfolders group a study's runs: `run/<study>/<arm>.yaml` is `run=<study>/<arm>`, and an arm can build on another with `- /run/<name>` in its defaults |
-| `algorithm/` | a method: its modality spec, encoders, losses and actor. `*_common` files are a family's shared body; `gc_env/` and `jepa_env/` say what a state, goal or frame is in each environment |
+| `algorithm/` | a method: its modality spec, encoders, losses and actor. `*_common` files are a family's shared body; `observation/` says what a state and a goal are in each setup, and `encoder/` is the frozen image backbone the cameras go through |
 | `dataset/` | which repo, which episodes, which columns |
 | `eval/` | how a trained model is scored: held-out loss, goal reaching in a sim, rollouts on a rig |
 | `experiment/` | training-loop recipes (batch size, steps, checkpoint cadence); `experiment.tasks` picks the stages |
@@ -30,8 +30,12 @@ runs live in `run/`, one subfolder per study.
 | `mixture/` | the embodiments and RLDS datasets a cross-embodiment mixture reads |
 | `sim/`, `sim_scene/` | simulator settings; the Genesis world around a simulated arm |
 
-`algorithm/vision/` is a group nested inside `algorithm/`: it holds the camera head,
-chosen with `- override vision: <option>` at the END of an algorithm's defaults list.
+`algorithm/observation/` and `algorithm/encoder/` are groups nested inside `algorithm/`,
+chosen with `algorithm/observation@algorithm=<setup>` and `algorithm/encoder@algorithm=<backbone>`.
+Two values cross between them: an encoder file states the token width (`image_dim`) and
+defines `encoders.image`; an observation file states the tokens per camera (`image_grid`)
+and names `encoder: image` on its camera parts. Anything else an observation needs, such as
+Open-X's per-embodiment proprio layer, is its own encoder in the observation file.
 
 A finished run is changed by `algorithm.*` overrides (CLI or an eval's `model_overrides`),
 never by editing its yaml: a post-hoc eval rebuilds the model from the config the run stored.

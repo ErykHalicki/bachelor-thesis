@@ -1,14 +1,21 @@
 # @package _global_
 # A goal-conditioned value on Open-X: TRL (algorithm=gc_trl) over the 40 RLDS conversions
-# through the mixture backend (dataset=oxe_goal), validated on held-out loss.
+# through the mixture backend (dataset=oxe_goal), over a frozen DINOv3 ViT-B that encodes
+# every camera online (the mixture has no frame cache), validated on held-out loss.
 #
 #   python main.py run=value_oxe
+#   python main.py run=value_oxe algorithm/encoder@algorithm=resnet18
 #   python main.py run=value_oxe dataset.members=[bridge,droid,taco_play]
 defaults:
   - override /dataset: oxe_goal
   - override /algorithm: gc_trl
-  - override /algorithm/gc_env@algorithm: oxe
+  - override /algorithm/observation@algorithm: oxe
+  - override /algorithm/encoder@algorithm: dinov3_vitb
   - override /eval: holdout
+algorithm:
+  model:
+    model_dim: 256
+    depth: 4
 experiment:
   batch_size: 128
   effective_batch: null

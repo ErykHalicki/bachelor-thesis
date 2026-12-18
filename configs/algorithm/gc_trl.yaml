@@ -1,16 +1,28 @@
-# A goal-conditioned value alone: V(s, g) = gamma ** (decisions from s to g), learned by
-# TRL (Park et al. 2025, arXiv 2510.22512; rl_losses.TRLLoss) from hindsight goals and
-# in-trajectory waypoints. No reward, no policy, no world model: gcsearch's value without
-# the rest. Robot seconds to the goal are log_gamma(V) * chunk / fps. An env file
-# (gc_env/<env>) says what a state and a goal are, as for every gc_<method>.
+# A goal-conditioned value: V(s, g) = gamma ** (decisions from s to g), learned by TRL (Park
+# et al. 2025, arXiv 2510.22512; rl_losses.TRLLoss) from hindsight goals and in-trajectory
+# waypoints. No reward, no policy, no world model. Robot seconds to the goal are
+# log_gamma(V) * chunk / fps.
+#
+# This file is the method and the trunk's size. Two groups fill in the rest:
+#   observation/<setup>   what a state and a goal are: cameras, proprio, fps, chunk
+#   encoder/<backbone>    the frozen image backbone the cameras go through
 #
 #   python main.py run=value_oxe                          # Open-X through the mixture
-#   python main.py run=b601_genesis_train algorithm=gc_trl algorithm/gc_env@algorithm=b601
+#   python main.py run=value_genesis                      # the B601 in Genesis
+#   python main.py run=value_oxe algorithm/encoder@algorithm=resnet18
 defaults:
-  - gc_env@_here_: oxe
+  - observation@_here_: oxe
+  - encoder@_here_: resnet18
   - _self_
 
 name: generic_model
+
+model:
+  type: transformer
+  model_dim: 512
+  depth: 8
+  num_heads: 8
+  dropout: 0.1
 
 gamma: 0.99
 expectile: 0.7

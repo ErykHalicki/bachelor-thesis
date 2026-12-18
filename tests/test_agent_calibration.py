@@ -2,11 +2,8 @@
 camera from its own projections, the pose is written into a run config without disturbing it,
 and the harness serves a matching sample. The GUI's card is in test_agent_gui.py."""
 
-import shutil
 import threading
 import types
-from pathlib import Path
-
 import numpy as np
 import pytest
 from omegaconf import OmegaConf
@@ -73,19 +70,22 @@ def test_poses_are_kept_in_their_own_file_one_camera_at_a_time(tmp_path):
     assert np.allclose(poses["zed_left"]["pose"], second, atol=1e-6)
 
 
-def test_the_real_rig_config_includes_the_file_when_there_is_one(tmp_path, monkeypatch):
+def test_a_run_config_picks_the_file_up_as_an_optional_default(tmp_path):
+    """The file is a Hydra config that places itself (its `# @package` header), so a run
+    names it as an optional default and gets the poses when there is a file, {} when not."""
     from hydra import compose, initialize_config_dir
 
-    configs = tmp_path / "configs"
-    shutil.copytree(Path(__file__).parents[1] / "configs", configs)
-    (configs / "calibration" / "cameras.yaml").unlink(missing_ok=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "rig.yaml").write_text(
+        "defaults:\n  - _self_\n  - optional /calibration: cameras\nagent:\n  camera_poses: {}\n")
 
     def poses():
-        with initialize_config_dir(str(configs), version_base=None):
-            return OmegaConf.to_container(compose("base", overrides=["run=agent_real"]).agent.camera_poses)
+        with initialize_config_dir(str(tree), version_base=None):
+            return OmegaConf.to_container(compose("rig").agent.camera_poses)
 
     assert poses() == {}
-    write_camera_pose("zed_left", camera_pose(), "x", configs / "calibration" / "cameras.yaml")
+    write_camera_pose("zed_left", camera_pose(), "x", tree / "calibration" / "cameras.yaml")
     assert np.allclose(poses()["zed_left"]["pose"], camera_pose(), atol=1e-6)
 
 

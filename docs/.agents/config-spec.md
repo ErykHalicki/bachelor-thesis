@@ -130,7 +130,9 @@ heads, `depth: 0` a single Linear; with `in_steps`/`out_steps` a chunk-level cod
 `norm` (`kind: layer | batch`), `embodiment_linear` (a projection per embodiment id),
 `reshape` (the codec's regrouping with no network: an exact, parameter-free bijection
 between rows and features), `attentive_pool` (learned-query pooling, the CLS a backbone never had),
-`pixel_decoder` (latents back to an image — see Pixel probes below), `smolvlm` (stub). Two
+`pixel_decoder` (latents back to an image — see Pixel probes below), `smolvlm` (stub),
+`dinov3` (a frozen DINOv3 ViT through timm's ungated weights, each frame alone, its patch grid
+pooled to `pool_grid`). Two
 keys every entry understands make them composable:
 
 - `frozen: true|false` — no grads, permanent eval mode. Pretrained types default frozen,
@@ -161,7 +163,7 @@ whose predicted tokens are the previous latents, and the two can be mixed in one
 | --- | --- | --- | --- | --- |
 | `flow` (default) | noise `x_t` | `x1 - x0` (a velocity) | timestep + `cond` streams | its own positions |
 | `direct` | reads its `input` stream's tokens | its own encoded `index` window | `cond` streams only | none |
-| `mse` | learned query tokens, or zero actions at t = 0 (`query: zeros`) | its own encoded `index` window | timestep (t = 0) + `cond` streams | its own positions |
+| `mse` | learned query tokens, or zero actions at t = 0 (`query: zeros`) | its own encoded `index` window | `cond` streams; under `query: zeros` the timestep (t = 0) too | its own positions |
 
 A `direct` stream adds no tokens: it names an `input` token stream, reads a head off that
 stream's token slice, and its `index` is the *target* window, paired positionally with the
@@ -187,6 +189,19 @@ three heads are zero-initialized.
 AdaLN conditioning is a concatenation of fixed slots (timestep first when any stream is `flow`,
 then one per `via: cond` stream), each zeroed where it does not apply. The timestep slot is
 zeroed on a direct stream's input tokens, so `t` never reaches the direct path.
+
+The streams decide the block; there is no `block:` key. The blocks are adaLN-modulated only
+when something conditions them: a `flow` stream, a `query: zeros` readout of one, or a
+`via: cond` stream. A trunk with none of those, such as the goal-conditioned value (learned
+`mse` queries over conditioning tokens), is a plain pre-norm ViT: affine norms, no gates, a
+final RMSNorm before the heads and `init: scaled_trunc_normal` by default. `via: cross`
+streams add a cross-attention branch to either kind. The block MLP is SwiGLU with inner
+width 2/3 * `mlp_ratio` * `model_dim`, so `mlp_ratio: 4` has a GELU MLP's parameters
+(12 d^2 a block with attention); `mlp_dim` names the inner width itself.
+
+A `direct` stream is refused beside any stream its input can attend whose causal block
+(`block_size / fps`) is longer than the input's step: a token in such a block reads the
+direct head's target and is read back, so the target reaches its own input in two layers.
 
 ### Projections into and out of the trunk (`token_in` / `token_out`)
 
@@ -272,12 +287,12 @@ shapes that encoder through x0 as well as x1. Nothing on this path is stop-gradd
 codec latent is kept from collapsing by `ae_recon` and `sigreg`, which ground it, rather
 than by cutting gradients.
 
-Nothing currently shipped seeds from anything but noise (`flow_wam_b601` — dz_noise, the
-default): x0 is Gaussian, matching DreamZero. World-model rollouts
+No shipped config has a flow stream; the default seed is noise (dz_noise): x0 is Gaussian,
+matching DreamZero. World-model rollouts
 (`rollout_final_state`/`rollout_latent`) do not thread seeds and integrate from noise regardless.
 
-Similarly, nothing shipped currently uses `adaln` (`flow_common` sets `mlp` explicitly on
-`token_in`/`token_out`, DreamZero's own projections, which is also the default now) — see the
+Similarly, nothing shipped uses `adaln` (`mlp`, DreamZero's own projections, is the default
+for `token_in`/`token_out`) — see the
 table above for what declaring `token_in`/`token_out: {type: adaln}` on a predicted stream
 would restore.
 
@@ -298,7 +313,19 @@ old numbers is reading a unit change as an improvement.
 `units: raw` needs the model to carry `norm_stats` and only applies to a stream reading a
 normalized field; on a codec-latent stream there is no physical unit and the term raises. The
 label gets a `_raw` suffix (`loss/int_action_raw`), so both can be reported side by side —
-which is what `flow_common.yaml` and `flow_wam_common.yaml` now do, both at `weight: 0.0`.
+which a flow config can do at `weight: 0.0`.
+
+### Frame keys: a frame cache for a frame-local encoder
+
+A frozen encoder that sees one frame at a time (`dinov3`) can be served from a frame cache
+instead of decoding video. List the camera fields under the dataset's `frame_keys:`, and the
+dataset then emits `frame/<field>` (R,) int64 dataset frame indices where the pixels would be,
+including sampled rows (`@goal`, `@waypoint`), which the window-level encoding cache cannot
+serve. On the first run, training encodes every frame of those fields once into
+`<frame_cache_dir>/<fingerprint>/<field>.npy` (fp16 `[frames, tokens, dim]`, memory-mapped;
+utils/frame_cache.py) and attaches it to the encoder. Each camera must be its own stream or
+part, because stitched views can't come from a per-frame cache. `observation/b601` with
+`encoder/dinov3_vits_plus` is the example.
 
 ## The batch contract between datasets and algorithms
 

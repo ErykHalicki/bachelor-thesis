@@ -183,8 +183,9 @@ class B601Varied:
             # a pick mistake has to come before a carry mistake: the episode meets them in order
             "mistakes": sorted(drawn, key=lambda m: m in CARRY_MISTAKES),
             "failure": failure,
-            # where a give-up or stall happens: before picking, holding the cube, or over the target
-            "fail_at": str(r.choice(["start", "lifted", "over"])) if failure in FAILURES else None,
+            # where a give-up or stall happens: hovering over the cube, holding it, or over the target;
+            # never before the arm has moved, which would leave an episode of the arm at rest
+            "fail_at": str(r.choice(["approach", "lifted", "over"])) if failure in FAILURES else None,
             "speed": float(r.uniform(*self.speed_range)),
             "noise_deg": float(r.uniform(*self.noise_range)),
             "home": bool(r.random() < self.p_home),
@@ -220,22 +221,24 @@ class B601Varied:
         return self._action(np.concatenate([target[:6] + self.noise, target[6:]]))
 
     def _episode(self):
-        p, pending, retries = self.plan, list(self.plan["mistakes"]), 0
+        p, pending, retries, failed = self.plan, list(self.plan["mistakes"]), 0, False
         uncorrected = p["failure"] == "uncorrected"
         if p["wander"]:
             yield from self._wander()
-        if (yield from self._maybe_fail("start")):
-            return
         while True:
             mistake = pending.pop(0) if pending and pending[0] in PICK_MISTAKES else None
             lifted = yield from self._pick(mistake)
+            if lifted == "ended":
+                return
             if lifted is None:
                 self._log("unreachable")
+                failed = True
                 break
             if not lifted:
                 retries += mistake is None
                 if (mistake and uncorrected) or retries > self.max_retries:
                     self._log("abandon")
+                    failed = True
                     break
                 continue
             if (yield from self._maybe_fail("lifted")):
@@ -249,28 +252,35 @@ class B601Varied:
             retries += mistake is None
             if (mistake and uncorrected) or retries > self.max_retries:
                 self._log("abandon")
+                failed = True
                 break
-        yield from self._finish()
+        yield from self._finish(linger=failed)
 
     def _maybe_fail(self, where):
         """A give-up or a stall, if this episode's failure happens here: True ends it."""
         p = self.plan
-        if p["fail_at"] != where:
+        if p["fail_at"] != where or p.get("failed"):
             return False
+        p["failed"] = True
         self._log(p["failure"])
-        if where != "start" and p["failure"] == "give_up" and self.rng.random() < 0.6:
+        if where != "approach" and p["failure"] == "give_up" and self.rng.random() < 0.6:
             # let go of the cube where it is before giving up
             self._go(self.end[:6], OPEN_DEG, 0.4)
             self._wait(0.5)
         if p["failure"] == "stall":
-            self._wait(self.rng.uniform(2.0, 5.0))
+            # frozen in place, as a stuck policy is until the rollout times out
+            self._wait(self.rng.uniform(8.0, 25.0))
             yield
             return True
-        yield from self._finish()
+        yield from self._finish(linger=True)
         return True
 
-    def _finish(self):
+    def _finish(self, linger=False):
+        """Lift clear and maybe go home. After a failure the arm first lingers where it gave
+        up, so the failed state stays on camera rather than the episode cutting off."""
         r = self.rng
+        if linger:
+            self._wait(r.uniform(2.0, 6.0))
         grip = self.end[6]
         up = self._fk_pos(self.end[:6])
         if up is not None and up[2] < 0.12:
@@ -285,7 +295,8 @@ class B601Varied:
     # -- phases -------------------------------------------------------------------------
 
     def _pick(self, mistake):
-        """Approach, grasp and lift the cube: True if it came up, False if not, None if out of reach."""
+        """Approach, grasp and lift the cube: True if it came up, False if not, None if out of
+        reach, "ended" if the episode's give-up or stall happened on the approach."""
         r = self.rng
         cube, cube_yaw = self._cube()
         z0 = cube[2]
@@ -299,13 +310,16 @@ class B601Varied:
         offset = r.uniform(0, 0.006) * self._unit()
         grasp_z = cube[2] - CUBE / 4 + r.uniform(-0.004, 0.006)
         if mistake == "miss":
-            offset = r.uniform(0.028, 0.045) * self._unit()
+            # wide of the open jaws (up to 2 x 5 cm apart) in any direction, or the cube is still caught
+            offset = r.uniform(0.06, 0.08) * self._unit()
         elif mistake == "early_close":
             grasp_z = cube[2] + CUBE / 2 + r.uniform(0.01, 0.04)
         elif mistake == "knock":
-            yield from self._knock(cube, yaw)
-            self._log("knocked")
-            return False
+            if (yield from self._knock(cube, yaw)):
+                self._log("knocked")
+                return False
+            # no sweep reaches the cube from this side: a plain pick instead
+            self._log("knock_unreachable")
         approach = cube[2] + r.uniform(0.06, 0.16)
         above = self._ik_or_none((*(cube[:2] + offset), approach), yaw, tilt)
         grasp = self._ik_or_none((*(cube[:2] + offset), grasp_z), yaw, tilt, seed=above)
@@ -317,6 +331,10 @@ class B601Varied:
                 return None
         self._go(above, open_deg, r.uniform(1.4, 2.4))
         self._hesitate()
+        if self.plan["fail_at"] == "approach":
+            yield
+            if (yield from self._maybe_fail("approach")):
+                return "ended"
         self._go(grasp, open_deg, r.uniform(0.7, 1.3))
         if r.random() < 0.3:
             self._wait(r.uniform(0.1, 0.4))
@@ -334,7 +352,8 @@ class B601Varied:
         return lifted
 
     def _knock(self, cube, yaw):
-        """Sweep the open fingers through the cube at its height, pushing it aside."""
+        """Sweep the open fingers through the cube at its height, pushing it aside: False,
+        without moving, when the sweep is out of reach."""
         r = self.rng
         d = self._unit()
         start = (*(cube[:2] + 0.06 * d), CUBE / 2)
@@ -343,12 +362,13 @@ class B601Varied:
         q_start = self._ik_or_none(start, yaw, seed=q_above)
         q_through = self._ik_or_none(through, yaw, seed=q_start)
         if q_above is None or q_start is None or q_through is None:
-            return
+            return False
         self._go(q_above, OPEN_DEG, r.uniform(1.2, 2.0))
         self._go(q_start, OPEN_DEG, r.uniform(0.6, 1.0))
         self._go(q_through, OPEN_DEG, r.uniform(0.3, 0.6))
         self._go(q_above, OPEN_DEG, 0.8)
         yield
+        return True
 
     def _carry(self, mistake):
         """Carry the lifted cube and set it down: True on the target, False elsewhere, None
@@ -390,7 +410,7 @@ class B601Varied:
         if mistake == "drop":
             # let go partway along the carry
             path = [via, over] if via is not None else [over]
-            self._go_through(path, CLOSED_DEG, seconds * r.uniform(0.3, 0.7))
+            self._go_through(path, CLOSED_DEG, seconds * 0.6, stop=r.uniform(0.3, 0.7))
             self._go(self.end[:6], OPEN_DEG, 0.3)
             self._wait(r.uniform(0.3, 0.8))
             yield
@@ -486,23 +506,26 @@ class B601Varied:
     def _go(self, arm, grip, seconds):
         self._go_through([arm], grip, seconds)
 
-    def _go_through(self, arms, grip, seconds):
+    def _go_through(self, arms, grip, seconds, stop=1.0):
         """One eased move through joint waypoints `arms` (the gripper going to `grip`), at rest
-        only at its two ends: the easing runs along the joint-space path's length."""
+        only at its two ends: the easing runs along the joint-space path's length. `stop` < 1
+        halts that fraction of the way along the path."""
         points = np.array([self.end] + [[*a, grip] for a in arms])
         lengths = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points[:, :6], axis=0), axis=1))]
-        total = lengths[-1]
+        total = lengths[-1] * stop
         n = self._steps(seconds)
+        frame = points[-1].copy()
         for i in range(1, n + 1):
             w = 0.5 - 0.5 * np.cos(np.pi * i / n)
             if total < 1e-9:
-                self.queue.append(points[0] + w * (points[-1] - points[0]))
-                continue
-            k = min(int(np.searchsorted(lengths, w * total, side="right")) - 1, len(points) - 2)
-            u = (w * total - lengths[k]) / max(lengths[k + 1] - lengths[k], 1e-9)
-            arm = points[k, :6] + u * (points[k + 1, :6] - points[k, :6])
-            self.queue.append(np.array([*arm, points[0, 6] + w * (grip - points[0, 6])]))
-        self.end = points[-1].copy()
+                frame = points[0] + w * stop * (points[-1] - points[0])
+            else:
+                k = min(int(np.searchsorted(lengths, w * total, side="right")) - 1, len(points) - 2)
+                u = (w * total - lengths[k]) / max(lengths[k + 1] - lengths[k], 1e-9)
+                arm = points[k, :6] + u * (points[k + 1, :6] - points[k, :6])
+                frame = np.array([*arm, points[0, 6] + w * (grip - points[0, 6])])
+            self.queue.append(frame)
+        self.end = frame.copy()
 
     def _wait(self, seconds):
         self.queue.extend([self.end.copy()] * self._steps(seconds))

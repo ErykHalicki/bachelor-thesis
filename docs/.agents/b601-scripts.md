@@ -176,7 +176,7 @@ An environment provides a set of keys (`observation.state`, `observation.images.
 `observation.depth.<cam>`) and, in simulation only, `privileged.*` state and capabilities
 (`privileged.cube_pose`, `privileged.reset_scene`, `privileged.task_success`). An actor
 requires a set; the session refuses to start when one is missing, before anything moves.
-So `run=b601_genesis_demos`, whose scripted expert reads the cube pose from the simulator,
+So `run=b601_genesis_varied`, whose scripted expert reads the cube pose from the simulator,
 runs unattended in Genesis and is refused on the real arm; a policy trained on depth is
 refused by a rig without a depth camera. Privileged values reach the actor only and are
 never recorded, so a sim dataset has exactly the real rig's keys.

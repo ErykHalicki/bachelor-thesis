@@ -1,0 +1,31 @@
+# What a state and a goal are on the B601 arm (real or Genesis): the ZED's left eye and the
+# wrist camera, each its own part of `image_grid` tokens from the image backbone
+# (encoder/<name>), and the 21-d joint state as one more token. A goal is the goal frames'
+# tokens alone.
+action_dim: 7
+chunk: 10
+chunk_last: 9
+fps: 30
+image_grid: [6, 10]     # tokens per camera; both cameras are 16:9
+
+model:
+  rope:
+    time:   {share: 0.4, min_period: 0.0667, max_period: 2.0}
+    seq:    {share: 0.2, period: auto}
+    height: {share: 0.2, period: auto}
+    width:  {share: 0.2, period: auto}
+
+conditioning:
+  state:
+    index: "0"
+    fps: "${algorithm.fps}"
+    parts:
+      zed:     {from: observation.images.zed_left, encoder: image, dim: "${algorithm.image_dim}", grid: "${algorithm.image_grid}"}
+      wrist:   {from: observation.images.wrist_cam, encoder: image, dim: "${algorithm.image_dim}", grid: "${algorithm.image_grid}"}
+      proprio: {from: observation.state, dim: 21}
+  goal:
+    index: "@goal"
+    fps: "${algorithm.fps}"
+    parts:
+      goal_zed:   {from: observation.images.zed_left, encoder: image, dim: "${algorithm.image_dim}", grid: "${algorithm.image_grid}"}
+      goal_wrist: {from: observation.images.wrist_cam, encoder: image, dim: "${algorithm.image_dim}", grid: "${algorithm.image_grid}"}
