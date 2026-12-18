@@ -1,10 +1,11 @@
 # The image backbone: a frozen DINOv3 ViT-S+/16 (29M, distilled; timm's copy). Each camera is
-# encoded alone at its own aspect and its patch grid pooled to the observation's `image_grid`,
+# encoded alone at its own aspect and its patch grid pooled to the observation's `backbone_grid`,
 # so a frame cache can serve it (dataset `frame_keys`).
 #
 # An encoder file states the token width (`image_dim`) and defines `encoders.image`; the
-# observation file states `image_grid` and reads both.
+# observation file states `backbone_grid` (the grid this backbone is pooled to) and `image_grid`
+# (the tokens per camera the trunk sees) and reads both.
 image_dim: 384
 
 encoders:
-  image: {type: dinov3, arch: vit_small_plus_patch16_dinov3, tag: lvd1689m, pool_grid: "${algorithm.image_grid}", frozen: true}
+  image: {type: dinov3, arch: vit_small_plus_patch16_dinov3, tag: lvd1689m, pool_grid: "${algorithm.backbone_grid}", frozen: true}

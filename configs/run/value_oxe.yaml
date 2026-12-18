@@ -12,18 +12,15 @@ defaults:
   - override /algorithm/observation@algorithm: oxe
   - override /algorithm/encoder@algorithm: dinov3_vitb
   - override /eval: holdout
-algorithm:
-  model:
-    model_dim: 256
-    depth: 4
 experiment:
-  batch_size: 128
+  batch_size: 96
+  gradient_checkpointing: true
   effective_batch: null
   max_steps: 50000
   eval_every: 2000
   save_every: 2000
   log_every: 100
-  num_workers: 10
+  num_workers: 4
   lr_warmup_steps: 500
   optimizer:
     name: adamw

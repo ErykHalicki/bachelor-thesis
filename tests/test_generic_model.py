@@ -21,7 +21,7 @@ MODEL = {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4, "dim_head": 
          "mlp_ratio": 2.0, "causal": True}
 
 
-def lewm_cfg():
+def next_latent_cfg():
     return OmegaConf.create({
         "name": "generic_model",
         "model": dict(MODEL),
@@ -52,7 +52,7 @@ def lewm_cfg():
 def mixed_cfg():
     # the action chunk sits at index >= 1 so the block-causal mask keeps the context
     # tokens (index <= 0) from attending to the noisy ones
-    cfg = lewm_cfg()
+    cfg = next_latent_cfg()
     cfg.predict.action_chunk = {
         "from": "action", "type": "flow", "dim": 2, "index": "1..4", "fps": 1.0,
     }
@@ -63,7 +63,8 @@ def mixed_cfg():
 
 def make_batch(action_rows, b=4):
     # each field carries the union of the windows reading it: pixels span -2..1 (4
-    # rows); `action` spans -2..0 for lewm (3), plus the flow chunk's 1..4 for mixed (7)
+    # rows); `action` spans -2..0 for the next-latent config (3), plus the flow chunk's
+    # 1..4 for mixed (7)
     torch.manual_seed(0)
     return {
         "observation.images.pixels": (torch.rand(b, 4, 3, 96, 96) * 255).to(torch.uint8),
@@ -77,7 +78,7 @@ def randomize(model):
 
 
 def test_direct_stream_adds_no_tokens_and_is_not_a_policy():
-    algo = build_algorithm(lewm_cfg())
+    algo = build_algorithm(next_latent_cfg())
     assert algo.predictor.num_tokens == 3
     assert algo.predictor.direct_input == {"future_video": "video_context"}
     assert algo.predictor.flow_names == []
@@ -97,7 +98,7 @@ def test_a_stream_named_anything_still_carries_the_actions():
 
 
 def test_role_marks_the_action_stream_when_the_column_is_named_otherwise():
-    cfg = lewm_cfg()
+    cfg = next_latent_cfg()
     cfg.predict.arm_cmd = {
         "from": "observation.joint_target", "role": "action", "type": "flow",
         "dim": 2, "index": "1..4", "fps": 1.0,
@@ -130,7 +131,7 @@ def test_a_declared_role_outranks_a_stream_named_action():
 
 
 def test_loss_logs_prediction_and_sigreg_and_trains():
-    algo = build_algorithm(lewm_cfg())
+    algo = build_algorithm(next_latent_cfg())
     out = algo.loss(make_batch(action_rows=3))
     assert "loss/future_video" in out
     assert any(k.startswith("loss/sigreg") for k in out)
@@ -140,7 +141,7 @@ def test_loss_logs_prediction_and_sigreg_and_trains():
 
 
 def test_rollout_latent_matches_encoded_goal_space():
-    algo = build_algorithm(lewm_cfg())
+    algo = build_algorithm(next_latent_cfg())
     n, horizon = 6, 8
     obs = {"observation.images.pixels": (torch.rand(n, 3, 3, 96, 96) * 255).to(torch.uint8)}
     final = algo.rollout_latent(obs, torch.randn(n, horizon, 2), stream="future_video")
@@ -151,8 +152,8 @@ def test_rollout_latent_matches_encoded_goal_space():
     assert cost.shape == (n,) and torch.isfinite(cost).all()
 
 
-def lewm_mlp_action_cfg():
-    cfg = lewm_cfg()
+def mlp_action_cfg():
+    cfg = next_latent_cfg()
     cfg.encoders["act_mlp"] = {"type": "mlp", "in_dim": 2, "hidden_dim": 16, "out_dim": 32}
     cfg.conditioning.action.encoder = "act_mlp"
     cfg.conditioning.action.dim = 32
@@ -163,7 +164,7 @@ def test_action_encoder_applied_in_training_and_rollout():
     """rollout_latent hand-assembles trunk inputs instead of going through _condition,
     so it must apply the action stream's encoder itself."""
     torch.manual_seed(0)
-    algo = build_algorithm(lewm_mlp_action_cfg())
+    algo = build_algorithm(mlp_action_cfg())
     n = 4
     px = (torch.rand(n, 3, 3, 96, 96) * 255).to(torch.uint8)
     actions = torch.randn(n, 3, 2)
@@ -180,7 +181,7 @@ def test_action_encoder_applied_in_training_and_rollout():
 
 
 def test_mlp_action_encoder_trains():
-    algo = build_algorithm(lewm_mlp_action_cfg())
+    algo = build_algorithm(mlp_action_cfg())
     # AdaLN-zero passes zero gradient to its INPUT until its weights move, so
     # perturb it to test the wiring
     for m in algo.predictor.modules():
@@ -244,7 +245,7 @@ def test_timestep_slot_is_zeroed_only_on_direct_tokens():
 
 
 def test_per_timestep_sigreg_trains_end_to_end():
-    cfg = lewm_cfg()
+    cfg = next_latent_cfg()
     cfg.losses[1]["statistic"] = "per_timestep"
     algo = build_algorithm(cfg)
     out = algo.loss(make_batch(action_rows=3))
@@ -254,7 +255,7 @@ def test_per_timestep_sigreg_trains_end_to_end():
 
 def flow_overlap_cfg():
     # the video token at step 0 spans [0, 1)s and time-overlaps the first chunk actions
-    cfg = lewm_cfg()
+    cfg = next_latent_cfg()
     cfg.predict = OmegaConf.create({
         "action_chunk": {"from": "action", "type": "flow", "dim": 2, "index": "0..3",
                          "fps": 1.0},
@@ -303,7 +304,7 @@ def test_block_size_needs_causal_to_mean_anything():
 
 
 def test_a_direct_stream_refuses_to_build_unmasked():
-    cfg = lewm_cfg()
+    cfg = next_latent_cfg()
     del cfg.model.causal
     with pytest.raises(AssertionError, match="need `model.causal: true`"):
         build_algorithm(cfg)

@@ -33,9 +33,11 @@ runs live in `run/`, one subfolder per study.
 `algorithm/observation/` and `algorithm/encoder/` are groups nested inside `algorithm/`,
 chosen with `algorithm/observation@algorithm=<setup>` and `algorithm/encoder@algorithm=<backbone>`.
 Two values cross between them: an encoder file states the token width (`image_dim`) and
-defines `encoders.image`; an observation file states the tokens per camera (`image_grid`)
-and names `encoder: image` on its camera parts. Anything else an observation needs, such as
-Open-X's per-embodiment proprio layer, is its own encoder in the observation file.
+defines `encoders.image`; an observation file states the grid that backbone is pooled to
+(`backbone_grid`) and the tokens per camera the trunk sees (`image_grid`), and names an
+encoder on its camera parts: `image` itself, or one chained after it. Anything else an
+observation needs, such as Open-X's per-embodiment proprio layer or its pixel unshuffle of
+the backbone's patch tokens, is its own encoder in the observation file.
 
 A finished run is changed by `algorithm.*` overrides (CLI or an eval's `model_overrides`),
 never by editing its yaml: a post-hoc eval rebuilds the model from the config the run stored.

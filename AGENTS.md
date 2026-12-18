@@ -38,6 +38,20 @@ A config is chosen by whoever launches a run. The launchers are `scripts/` and `
 
 Docstrings and comments are free, so a usage example can name a config. `tests/test_nothing_names_a_config.py` enforces the rest on every string literal.
 
+# Tests cover capabilities, not methods
+
+A test file and a test are named for the general capability they check: the trunk's causal mask, the mixture's camera stack, one encoder pass shared between streams. They are never named for a method that happens to use that capability: tests of a causal trunk and of the mixture backend do not live in a file named after the world model that first used them.
+
+- A method gets tests of its own only where a specific function or class implements that method, such as a loss term (`TRLLoss`). Those tests cover that function.
+- A method that is only a config has no tests about it. What the config exercises is covered by tests of the code it configures, on configs the test builds inline.
+
+# General-purpose code has no method names
+
+Code that serves any method is named for what it does or builds, never for the paper or model that first used it. This covers a function, class, helper, fixture, variable, file and config key.
+
+- A method's name appears only on code that implements that one method, such as a loss term or an encoder type, and in comments or docstrings that cite it.
+- Test helpers follow the same rule. A helper that builds a config is named for the config: one that predicts the next latent directly, one that draws a flow time per stream, one where future frames attend to a clean copy of the action chunk. It is not named for the world model those settings came from.
+
 # What an environment provides
 
 Every environment declares the keys it provides, and every policy, scripted expert, teleoperator or training task declares the keys it requires. `thesis.utils.spec.check_requirements` compares them before anything is built or moves, and names what is missing.

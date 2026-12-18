@@ -3,4 +3,4 @@
 image_dim: 768
 
 encoders:
-  image: {type: dinov3, arch: vit_base_patch16_dinov3, tag: lvd1689m, pool_grid: "${algorithm.image_grid}", frozen: true}
+  image: {type: dinov3, arch: vit_base_patch16_dinov3, tag: lvd1689m, pool_grid: "${algorithm.backbone_grid}", frozen: true}

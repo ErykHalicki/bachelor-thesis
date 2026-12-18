@@ -7,7 +7,7 @@ import torch
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.losses import IntegrationLoss
 
-from test_a2a import ae_cfg, make_batch, wam_cfg
+from test_flow_sources import ae_cfg, make_batch, wam_cfg
 
 INT = {"type": "integration", "stream": "action_chunk", "weight": 1.0, "num_steps": 3}
 
@@ -49,7 +49,7 @@ def test_training_solve_reproduces_the_inference_rollout():
     assert torch.allclose(endpoint, algo.predict(batch)["action_chunk"], atol=1e-5)
 
 
-def test_integration_starts_from_the_a2a_seed():
+def test_integration_starts_from_the_source_seed():
     """With the field frozen at v = 0 (zeroed heads) the endpoint IS the seed."""
     algo = build_algorithm(int_cfg())
     algo.eval()

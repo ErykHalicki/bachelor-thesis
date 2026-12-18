@@ -10,7 +10,7 @@ from thesis.algorithms import build_algorithm
 ROPE = {"time": {"share": 0.6, "period": "auto"}, "seq": {"share": 0.2, "period": "auto"}}
 
 
-def uwm_cfg(**flow_time):
+def independent_time_cfg(**flow_time):
     return OmegaConf.create({
         "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4, "mlp_ratio": 2.0},
@@ -60,14 +60,14 @@ def batch(n=8):
 
 
 def test_each_stream_gets_its_own_embedder():
-    model = build_algorithm(uwm_cfg())
+    model = build_algorithm(independent_time_cfg())
     trunk = model.predictor
     assert trunk.independent_flow_time and trunk.t_embedder is None
     assert sorted(trunk.t_embedders) == ["action", "future", "wrist"]
 
 
 def test_loss_trains_both_streams():
-    model = wake(build_algorithm(uwm_cfg(noise_prob=0.1, clean_prob=0.1)))
+    model = wake(build_algorithm(independent_time_cfg(noise_prob=0.1, clean_prob=0.1)))
     out = model.loss(batch())
     out["loss"].backward()
     assert torch.isfinite(out["loss"])
@@ -77,14 +77,15 @@ def test_loss_trains_both_streams():
 
 
 def test_endpoint_probabilities_pin_the_draw():
-    model = build_algorithm(uwm_cfg(noise_prob={"future": 1.0}, clean_prob={"action": 1.0}))
+    model = build_algorithm(independent_time_cfg(noise_prob={"future": 1.0},
+                                                 clean_prob={"action": 1.0}))
     t = model._sample_independent_time(flow(64))
     assert torch.all(t["future"] == 0.0)
     assert torch.all(t["action"] == 1.0)
 
 
 def test_a_stream_handed_in_clean_scores_zero():
-    model = build_algorithm(uwm_cfg(clean_prob={"action": 1.0}))
+    model = build_algorithm(independent_time_cfg(clean_prob={"action": 1.0}))
     ctx = model._build_context(batch())
     assert torch.equal(ctx["pred"]["action"], ctx["target"]["action"])
     assert not torch.equal(ctx["pred"]["future"], ctx["target"]["future"])
@@ -101,7 +102,7 @@ def test_a_stream_handed_in_clean_scores_zero():
     ],
 )
 def test_every_mode_samples(clamp, returned):
-    model = build_algorithm(uwm_cfg())
+    model = build_algorithm(independent_time_cfg())
     out = model.predict(batch(), clamp=clamp)
     assert set(out) == returned
     for v in out.values():
@@ -109,7 +110,7 @@ def test_every_mode_samples(clamp, returned):
 
 
 def test_a_clean_clamp_conditions_on_the_given_value():
-    model = wake(build_algorithm(uwm_cfg()))
+    model = wake(build_algorithm(independent_time_cfg()))
     torch.manual_seed(0)
     a = model.predict(batch(), clamp={"action": 1.0})["future"]
     other = batch()
@@ -120,14 +121,14 @@ def test_a_clean_clamp_conditions_on_the_given_value():
 
 
 def test_inference_clamp_config_is_the_default_mode():
-    cfg = uwm_cfg()
+    cfg = independent_time_cfg()
     cfg.inference_clamp = {"future": 0.0, "wrist": 0.0}
     model = build_algorithm(cfg)
     assert set(model.predict(batch())) == {"action"}
 
 
 def test_shared_time_models_are_unchanged():
-    cfg = uwm_cfg()
+    cfg = independent_time_cfg()
     del cfg["flow_time"]
     model = build_algorithm(cfg)
     assert model.predictor.t_embedder is not None and not model.predictor.t_embedders
@@ -136,7 +137,7 @@ def test_shared_time_models_are_unchanged():
 
 
 def grouped_cfg(**flow_time):
-    return uwm_cfg(groups=[["future", "wrist"]], **flow_time)
+    return independent_time_cfg(groups=[["future", "wrist"]], **flow_time)
 
 
 def test_a_time_group_shares_every_draw():
@@ -149,7 +150,7 @@ def test_a_time_group_shares_every_draw():
 
 
 def test_ungrouped_streams_draw_apart():
-    model = build_algorithm(uwm_cfg())
+    model = build_algorithm(independent_time_cfg())
     t = model._sample_independent_time(flow(64))
     assert not torch.equal(t["future"], t["wrist"])
 
@@ -165,7 +166,7 @@ def test_ungrouped_streams_draw_apart():
 )
 def test_bad_groups_fail_at_build(groups, extra, message):
     with pytest.raises(ValueError, match=message):
-        build_algorithm(uwm_cfg(groups=groups, **extra))
+        build_algorithm(independent_time_cfg(groups=groups, **extra))
 
 
 def test_pinning_part_of_a_group_is_refused():
@@ -177,10 +178,10 @@ def test_pinning_part_of_a_group_is_refused():
     assert set(model.predict(batch(), clamp={"future": 0.0, "wrist": 0.0})) == {"action"}
 
 
-def test_a_stream_pinned_at_noise_holds_its_a2a_seed():
+def test_a_stream_pinned_at_noise_holds_its_source_seed():
     """With a `source:` seed, t=0 IS the seed (training noises toward it), so a stream
     pinned at noise must hold the seed, not a fresh Gaussian."""
-    model = build_algorithm(uwm_cfg())
+    model = build_algorithm(independent_time_cfg())
     trunk = model.predictor
     seen = []
     real_forward = trunk.forward

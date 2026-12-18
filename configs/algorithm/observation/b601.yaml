@@ -7,6 +7,7 @@ chunk: 10
 chunk_last: 9
 fps: 30
 image_grid: [6, 10]     # tokens per camera; both cameras are 16:9
+backbone_grid: ${algorithm.image_grid}   # the backbone's map is average-pooled straight to it
 
 model:
   rope:

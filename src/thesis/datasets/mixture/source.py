@@ -33,9 +33,14 @@ class LeRobotV3Source:
     """One dataset directory. Low-dim columns are loaded once and kept as arrays, which
     forked DataLoader workers share. Video decoders are opened lazily per process."""
 
-    # one per (camera, video file) a worker reads; a mixture of many multi-camera datasets
-    # thrashes a small cache, and reopening a file costs more than decoding a frame
-    MAX_OPEN_DECODERS = 128
+    # one per (camera, video file) a worker reads, least recently used out first. The cap is
+    # for the whole process, every dataset of a mixture together: an open decoder holds
+    # about 8 MB, and a cap per dataset let a worker drawing a fresh episode per sample from
+    # 40 datasets grow to 1000 open files and 8 GB. Reopening a file costs more than decoding
+    # a frame, so the datasets with few files stay open and the large ones turn over. 32 is
+    # 270 MB a worker; training and validation workers are alive together.
+    MAX_OPEN_DECODERS = 32
+    _open, _open_pid = {}, None
 
     def __init__(self, root):
         self.root = Path(root).expanduser()
@@ -52,8 +57,6 @@ class LeRobotV3Source:
         self.first_row = self._episodes["dataset_from_index"].astype(np.int64)
         self.lengths = self._episodes["length"].astype(np.int64)
         self._columns = {}
-        self._decoders = {}
-        self._pid = None
 
     @property
     def num_episodes(self):
@@ -75,21 +78,23 @@ class LeRobotV3Source:
         return self._columns[name]
 
     def _decoder(self, video_key, episode):
-        if self._pid != os.getpid():
-            self._decoders, self._pid = {}, os.getpid()
+        cls = LeRobotV3Source
+        if cls._open_pid != os.getpid():
+            cls._open, cls._open_pid = {}, os.getpid()
+        opened = cls._open
         chunk = int(self._episodes[f"videos/{video_key}/chunk_index"][episode])
         file = int(self._episodes[f"videos/{video_key}/file_index"][episode])
-        key = (video_key, chunk, file)
-        decoder = self._decoders.pop(key, None)
+        key = (str(self.root), video_key, chunk, file)
+        decoder = opened.pop(key, None)
         if decoder is None:
             from torchcodec.decoders import VideoDecoder
 
             path = self.root / self.info["video_path"].format(
                 video_key=video_key, chunk_index=chunk, file_index=file)
             decoder = VideoDecoder(str(path), seek_mode="approximate", num_ffmpeg_threads=1)
-            if len(self._decoders) >= self.MAX_OPEN_DECODERS:
-                self._decoders.pop(next(iter(self._decoders)))
-        self._decoders[key] = decoder
+            while len(opened) >= self.MAX_OPEN_DECODERS:
+                opened.pop(next(iter(opened)))
+        opened[key] = decoder
         return decoder
 
     def frames(self, video_key, episode, frame_idxs):

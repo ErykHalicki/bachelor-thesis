@@ -1,3 +1,5 @@
+import pathlib
+
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -342,3 +344,78 @@ def test_batch_norm_encoder_takes_a_single_row_in_training():
     y = enc(torch.randn(1, 1, 5))
     assert y.shape == (1, 1, 5) and torch.isfinite(y).all()
     assert torch.equal(enc.norm.running_mean, before)
+
+
+def make_unshuffle(**overrides):
+    return build_encoder({"type": "pixel_unshuffle", "in_dim": 2, "grid": [6, 8],
+                          "block": [3, 4], **overrides})
+
+
+def test_pixel_unshuffle_concatenates_each_block_row_major():
+    enc = make_unshuffle()
+    steps, (h, w), d = 3, (6, 8), 2
+    x = torch.arange(5 * steps * h * w * d, dtype=torch.float32).reshape(5, steps * h * w, d)
+    out = enc(x)
+    assert out.shape == (5, steps * 2 * 2, 3 * 4 * d)
+    grid = x.reshape(5, steps, h, w, d)
+    blocks = out.reshape(5, steps, 2, 2, 3 * 4 * d)
+    for row, col in [(0, 0), (0, 1), (1, 0), (1, 1)]:
+        want = grid[:, :, 3 * row:3 * row + 3, 4 * col:4 * col + 4].reshape(5, steps, -1)
+        assert torch.equal(blocks[:, :, row, col], want)
+
+
+def test_pixel_unshuffle_is_exact_and_frame_local_without_a_projection():
+    enc = make_unshuffle()
+    assert enc.frame_local and not list(enc.parameters())
+    assert enc.dim == 24 and enc.out_grid == (2, 2)
+    x = torch.randn(4, 48, 2)
+    assert torch.equal(enc(x).flatten(1).sort(1).values, x.flatten(1).sort(1).values)
+
+
+def test_pixel_unshuffle_projects_to_out_dim():
+    enc = make_unshuffle(out_dim=16)
+    assert enc.dim == 16 and enc.proj.in_features == 24
+    assert enc(torch.randn(4, 96, 2)).shape == (4, 8, 16)
+    assert all(p.requires_grad for p in enc.parameters())
+
+
+@pytest.mark.parametrize("overrides", [{"block": [4, 4]}, {"block": [3, 3]}, {"grid": [6]},
+                                       {"block": [0, 4]}])
+def test_pixel_unshuffle_rejects_a_block_that_does_not_divide_the_grid(overrides):
+    with pytest.raises(ValueError):
+        make_unshuffle(**overrides)
+
+
+def test_pixel_unshuffle_rejects_a_token_count_off_its_grid():
+    with pytest.raises(ValueError):
+        make_unshuffle()(torch.randn(2, 50, 2))
+
+
+def test_embodiment_linear_picks_per_sample_weights():
+    enc = build_encoder({"type": "embodiment_linear", "in_dim": 4, "out_dim": 3, "num": 2})
+    x = torch.randn(2, 5, 4)
+    out = enc(x, embodiment_id=torch.tensor([0, 1]))
+    torch.testing.assert_close(out[0], x[0] @ enc.weight[0] + enc.bias[0])
+    torch.testing.assert_close(out[1], x[1] @ enc.weight[1] + enc.bias[1])
+    with pytest.raises(ValueError, match="out of range"):
+        enc(x, embodiment_id=torch.tensor([0, 2]))
+
+
+@pytest.mark.skipif(not (pathlib.Path(__file__).resolve().parents[1] / "external/levjepa/module.py").exists(),
+                    reason="external/levjepa submodule not initialised")
+def test_unfrozen_levjepa_checkpoints_its_blocks():
+    enc = build_encoder({"type": "levjepa", "arch": "vit_tiny", "crop_size": [32, 48],
+                         "repeat": 1, "attn_mode": "full", "frozen": False})
+    frames = torch.randint(0, 255, (2, 3, 3, 32, 48), dtype=torch.uint8)
+    enc.train()
+    ref = enc(frames)
+    ref.sum().backward()
+    grads = [p.grad.clone() for p in enc.parameters() if p.grad is not None]
+    enc.zero_grad()
+    enc.gradient_checkpointing = True
+    out = enc(frames)
+    out.sum().backward()
+    assert out.shape == (2, 3, 192)
+    torch.testing.assert_close(out, ref)
+    for g, p in zip(grads, [p for p in enc.parameters() if p.grad is not None]):
+        torch.testing.assert_close(p.grad, g, rtol=1e-4, atol=1e-5)

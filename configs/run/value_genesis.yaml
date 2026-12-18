@@ -15,11 +15,6 @@ defaults:
   - override /eval: value_progress
 best_metric: progress/voc
 best_mode: max
-algorithm:
-  model:
-    model_dim: 1024
-    depth: 16
-    num_heads: 16
 experiment:
   batch_size: 32
   effective_batch: null

@@ -13,7 +13,7 @@ from thesis.algorithms.dummy import DummyAlgorithm
 from thesis.experiments import Experiment
 from thesis.experiments.training.base import TrainingMixin
 
-from test_generic_model import lewm_cfg, make_batch
+from test_generic_model import make_batch, next_latent_cfg
 from test_smoke import _cfg
 
 
@@ -112,7 +112,7 @@ def test_accumulated_gradient_matches_the_full_batch():
 
 
 def test_gradient_checkpointing_reaches_trunk_and_encoders():
-    algo = build_algorithm(lewm_cfg())
+    algo = build_algorithm(next_latent_cfg())
     algo.set_gradient_checkpointing(True)
     assert algo.predictor.gradient_checkpointing
     assert algo.encoders["vit"].gradient_checkpointing
@@ -124,7 +124,7 @@ def test_gradient_checkpointing_reaches_trunk_and_encoders():
 
 def test_checkpointed_forward_matches_the_plain_one():
     torch.manual_seed(0)
-    algo = build_algorithm(lewm_cfg())
+    algo = build_algorithm(next_latent_cfg())
     batch = make_batch(action_rows=3, b=2)
     algo.train()
 

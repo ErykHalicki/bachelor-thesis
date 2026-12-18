@@ -40,6 +40,7 @@ __all__ = [
     "ResNetEncoder",
     "DINOv3Encoder",
     "AttentivePoolEncoder",
+    "PixelUnshuffleEncoder",
     "EmbodimentLinearEncoder",
     "NormEncoder",
     "MLPEncoder",
@@ -738,6 +739,60 @@ class AttentivePoolEncoder(Encoder):
         return q.reshape(b, -1, q.shape[-1])
 
 
+class PixelUnshuffleEncoder(Encoder):
+    """Space-to-depth over another encoder's patch grid: each `block` [bh, bw] of neighbouring
+    tokens becomes one token holding their features side by side,
+    (B, steps * H * W, in_dim) -> (B, steps * (H / bh) * (W / bw), bh * bw * in_dim).
+
+    Chained after a patch-token encoder (`input: <name>`), it cuts a backbone's token count
+    without averaging anything away. The regrouping is exact, so what a block keeps of its
+    patches is decided by the projection after it, not by a fixed mean, and the output is
+    still a spatial grid: a token is a fixed image region, so the trunk's height and width
+    positions keep their meaning (an attentive pool's queries have none).
+
+    `out_dim` adds that projection here, one Linear from the concatenated block to
+    `out_dim`; left null the tokens stay `bh * bw * in_dim` wide, for a chained `mlp` or the
+    stream's own `token_in` to project. A block's tokens are concatenated row-major.
+
+    The consuming stream declares `grid: [H / bh, W / bw]` and `dim: out_dim`.
+
+    Spec: `in_dim` (the source encoder's dim), `grid` [H, W] (the source's tokens per step),
+    `block` [bh, bw] (each must divide its side of the grid), `out_dim` (default null),
+    `frozen` (default false).
+    """
+
+    frame_local = True
+
+    def __init__(self, spec):
+        super().__init__(spec)
+        self.in_dim = int(spec["in_dim"])
+        self.grid = tuple(int(g) for g in spec["grid"])
+        self.block = tuple(int(b) for b in spec["block"])
+        if len(self.grid) != 2 or len(self.block) != 2:
+            raise ValueError(f"pixel_unshuffle needs grid [H, W] and block [bh, bw], got "
+                             f"{list(self.grid)} and {list(self.block)}")
+        if any(b < 1 or g % b for g, b in zip(self.grid, self.block)):
+            raise ValueError(f"pixel_unshuffle block {list(self.block)} does not divide grid "
+                             f"{list(self.grid)}")
+        self.out_grid = (self.grid[0] // self.block[0], self.grid[1] // self.block[1])
+        width = self.block[0] * self.block[1] * self.in_dim
+        out_dim = spec.get("out_dim")
+        self.proj = nn.Linear(width, int(out_dim)) if out_dim else None
+        self.dim = int(out_dim) if out_dim else width
+
+    def forward(self, x):
+        b, n, d = x.shape
+        (h, w), (bh, bw) = self.grid, self.block
+        if d != self.in_dim:
+            raise ValueError(f"pixel_unshuffle got {d}-dim tokens, not in_dim={self.in_dim}")
+        if n % (h * w):
+            raise ValueError(f"pixel_unshuffle got {n} tokens, not a multiple of its "
+                             f"{h} x {w} grid")
+        x = x.reshape(b, n // (h * w), h // bh, bh, w // bw, bw, d)
+        x = x.permute(0, 1, 2, 4, 3, 5, 6).reshape(b, -1, bh * bw * d)
+        return x if self.proj is None else self.proj(x.to(self.proj.weight.dtype))
+
+
 class EmbodimentLinearEncoder(Encoder):
     """One linear projection per embodiment: (B, T, in_dim) -> (B, T, out_dim), the weights
     picked per sample by its embodiment id (RoboJEPA's MultiEmbodimentLinear). Every
@@ -1086,6 +1141,7 @@ _ENCODER_TYPES = {
     "resnet": ResNetEncoder,
     "dinov3": DINOv3Encoder,
     "attentive_pool": AttentivePoolEncoder,
+    "pixel_unshuffle": PixelUnshuffleEncoder,
     "embodiment_linear": EmbodimentLinearEncoder,
     "norm": NormEncoder,
     "mlp": MLPEncoder,

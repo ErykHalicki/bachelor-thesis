@@ -1,8 +1,12 @@
 # What a state and a goal are on Open-X through the mixture backend (dataset=oxe_goal): every
-# embodiment on one 5 Hz step clock, with every camera a dataset has, scene cameras and wrist
-# cameras alike, up to `views` of them. Each camera is `image_grid` tokens from the image
-# backbone (encoder/<name>); a slot the dataset cannot fill, or a camera dropped in training,
-# is masked out of attention (`valid.views`), never fed as a black frame. The trunk learns
+# embodiment on one 5 Hz step clock, with a dataset's cameras, scene cameras and wrist
+# cameras alike, up to `views` of them (a random subset per sample when it has more). Each
+# camera goes through the image backbone (encoder/<name>) at its whole patch grid
+# (`backbone_grid`), and `encoders.image_tokens` regroups that into `image_grid` tokens: each
+# `block` of neighbouring patches concatenated and projected to the trunk's width (pixel
+# unshuffle), so a token is still a fixed image region and nothing is averaged. A slot the
+# dataset cannot fill, or a camera dropped in training, is masked out of attention
+# (`valid.views`), never fed as a black frame. The trunk learns
 # which camera a token comes from from its semantic id (`view_id`: left, right, wrist,
 # front, ...; datasets/mixture/embodiment.py) added to its tokens, and the slot order is
 # shuffled per sample, so nothing rides on it.
@@ -18,8 +22,9 @@ chunk_last: 0
 fps: 5
 pad_size: 72            # conq_hose_manipulation records 66 state dims
 num_embodiments: 64     # table size; the mixture's embodiment ids stay below it
-views: 4                # camera slots; robo_set, fmb and berkeley_cable_routing have 4
-image_grid: [8, 10]     # tokens per camera; the frames are 4:3
+views: 2                # camera slots; a dataset with more (up to 4) shows a random 2 per sample
+backbone_grid: [15, 20] # the backbone's patch tokens per camera: a 240 x 320 frame at 16 px
+image_grid: [5, 5]      # tokens per camera the trunk sees: one per 3 x 4 block of those patches
 
 model:
   rope:
@@ -33,6 +38,13 @@ model:
     input_embedding: true
 
 encoders:
+  image_tokens:
+    type: pixel_unshuffle
+    input: image
+    in_dim: ${algorithm.image_dim}
+    grid: ${algorithm.backbone_grid}
+    block: [3, 4]           # backbone_grid / image_grid
+    out_dim: ${algorithm.model.model_dim}
   proprio:
     type: embodiment_linear
     in_dim: ${algorithm.pad_size}
@@ -48,16 +60,16 @@ conditioning:
       scene:
         from: observation.images
         views: ${algorithm.views}
-        encoder: image
-        dim: "${algorithm.image_dim}"
+        encoder: image_tokens
+        dim: "${algorithm.model.model_dim}"
         grid: "${algorithm.image_grid}"
         valid: {views: view_valid}
       proprio: {from: observation.state, encoder: proprio, dim: "${algorithm.encoders.proprio.out_dim}"}
   goal:
     from: observation.images
     views: ${algorithm.views}
-    encoder: image
-    dim: "${algorithm.image_dim}"
+    encoder: image_tokens
+    dim: "${algorithm.model.model_dim}"
     grid: "${algorithm.image_grid}"
     index: "@goal"
     fps: "${algorithm.fps}"

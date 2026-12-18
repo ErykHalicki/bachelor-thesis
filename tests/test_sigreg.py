@@ -338,3 +338,22 @@ def test_head_trains_and_is_the_only_thing_the_term_owns():
     z = torch.randn(64, 2, d, requires_grad=True)
     term({"latent": {"s": z}}).backward()
     assert term.head.weight.grad is not None and term.head.weight.grad.abs().sum() > 0
+
+
+def test_sigreg_never_sees_padded_tokens():
+    term = SIGRegLoss(["a"], 1.0, stream_dims={"a": 8}, stream_frames={"a": 5},
+                      statistic="per_timestep", head="mlp", proj_hidden=16)
+    term.train()
+    z = torch.randn(6, 5 * 2, 8)
+    valid = torch.ones(6, 5, 2, dtype=torch.bool)
+    valid[0, 3:] = False
+    valid[2, :, 1] = False
+    valid = valid.flatten(1)
+    junk = z.clone()
+    junk[~valid] = 1e3
+
+    def score(latent):
+        torch.manual_seed(0)
+        return term({"latent": {"a": latent}, "latent_valid": {"a": valid}})
+
+    torch.testing.assert_close(score(z), score(junk))

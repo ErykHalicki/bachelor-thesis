@@ -1,4 +1,4 @@
-"""Per-stream `attends:` visibility and SelfWAM clean-action conditioning: futures read a
+"""Per-stream `attends:` visibility and clean-action conditioning: futures read a
 clean copy of the executed chunk, the action stream provably cannot, by any path."""
 
 import pytest
@@ -12,7 +12,7 @@ from thesis.algorithms.masking import (assert_no_attention_path,
 from test_generic_model import ENCODER, PROJ, ROPE, randomize
 
 
-def selfwam_cfg():
+def clean_action_cfg():
     return OmegaConf.create({
         "name": "generic_model",
         "model": {"rope": ROPE, "model_dim": 32, "depth": 2, "num_heads": 4,
@@ -56,7 +56,7 @@ def make_batch(b=2):
 
 
 def test_mask_matches_declared_visibility():
-    trunk = build_algorithm(selfwam_cfg()).predictor
+    trunk = build_algorithm(clean_action_cfg()).predictor
     mask, sl = trunk._mask(), trunk.stream_slices
     sees = lambda q, k: bool(mask[sl[q], sl[k]].any())
     assert sees("future_video", "action_clean")
@@ -72,7 +72,7 @@ def test_mask_matches_declared_visibility():
 
 def test_no_path_rejects_transitive_leak():
     """Context reading the clean copy reopens the route clean -> context -> policy."""
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.conditioning.video_context.attends = ["video_context", "action_clean"]
     with pytest.raises(ValueError, match="no_path violated"):
         build_algorithm(cfg)
@@ -80,7 +80,7 @@ def test_no_path_rejects_transitive_leak():
 
 def test_action_stream_is_blind_to_the_clean_copy():
     """Empirical leak test, independent of how the mask was built."""
-    algo = build_algorithm(selfwam_cfg())
+    algo = build_algorithm(clean_action_cfg())
     trunk = algo.predictor
     randomize(trunk)  # heads are zero-init, which would make both checks pass vacuously
     torch.manual_seed(1)
@@ -97,27 +97,17 @@ def test_action_stream_is_blind_to_the_clean_copy():
     assert not torch.equal(a["future_video"], b["future_video"])
 
 
-def test_selfwam_trains_and_integrates():
-    algo = build_algorithm(selfwam_cfg())
-    out = algo.loss(make_batch())
-    assert {"loss/action_chunk", "loss/future_video"} <= set(out)
-    out["loss"].backward()
-    pred = algo.predict(make_batch())
-    assert pred["action_chunk"].shape == (2, 4, 2)
-    assert pred["future_video"].shape == (2, 1, 32)
-
-
 def test_attends_and_no_path_reject_unknown_or_non_token_streams():
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.predict.future_video.attends = ["video_context", "nonexistent"]
     with pytest.raises(ValueError, match="not a token stream"):
         build_algorithm(cfg)
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.conditioning.action_cond = {"from": "action", "via": "cond", "dim": 2,
                                     "index": "-2..0", "attends": ["video_context"]}
     with pytest.raises(AssertionError, match="not a token stream"):
         build_algorithm(cfg)
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.model.attention.no_path = [["action_clean", "typo_stream"]]
     with pytest.raises(ValueError, match="unknown stream 'typo_stream'"):
         build_algorithm(cfg)
@@ -148,7 +138,7 @@ def test_no_path_walks_arbitrarily_deep_chains():
 
 
 def _full_pass():
-    algo = build_algorithm(selfwam_cfg())
+    algo = build_algorithm(clean_action_cfg())
     randomize(algo.predictor)
     obs = make_batch()
     x0 = {"action_chunk": torch.randn(2, 4, 2), "future_video": torch.randn(2, 1, 32)}
@@ -187,7 +177,7 @@ def test_futures_only_integration_matches_full_pass():
 
 
 def test_subset_refused_when_outputs_would_change():
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.predict.future_video.attends = ["video_context", "action_clean", "action_chunk"]
     algo = build_algorithm(cfg)
     clean, sources, cond, _ = algo._condition(make_batch())
@@ -197,7 +187,7 @@ def test_subset_refused_when_outputs_would_change():
 
 
 def test_inference_streams_config_default():
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.inference_streams = ["action_chunk"]
     algo = build_algorithm(cfg)
     out = algo.predict(make_batch())
@@ -210,7 +200,7 @@ def test_inference_streams_config_default():
 def test_no_float64_buffers_anywhere():
     """MPS cannot hold float64, so one breaks Mac serving (regression: time_start/time_end,
     2026-08-29). Flex-only block_start/block_end are exempt: flex never resolves on MPS."""
-    algo = build_algorithm(selfwam_cfg())
+    algo = build_algorithm(clean_action_cfg())
     bad = [n for n, b in algo.named_buffers()
            if b.dtype == torch.float64 and not n.endswith(("block_start", "block_end"))]
     assert not bad, bad
@@ -218,7 +208,7 @@ def test_no_float64_buffers_anywhere():
 
 def test_short_clean_window_fails_loudly_not_with_shape_error():
     """Regression: 83-vs-119 SDPA mask error on the Mac server, 2026-08-29."""
-    algo = build_algorithm(selfwam_cfg())
+    algo = build_algorithm(clean_action_cfg())
     obs = make_batch()
     obs["action"] = obs["action"][:, :2]  # history-ish only; clean window rows missing
     with pytest.raises(Exception, match="action_clean|missing rows|tokens"):
@@ -240,7 +230,7 @@ def test_serve_model_overrides_merge_and_scope():
 
 
 def mse_cfg():
-    cfg = selfwam_cfg()
+    cfg = clean_action_cfg()
     cfg.predict.future_video.type = "mse"
     cfg.losses = [
         {"type": "flow", "stream": "action_chunk", "weight": 1.0},

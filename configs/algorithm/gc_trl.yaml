@@ -12,17 +12,17 @@
 #   python main.py run=value_oxe algorithm/encoder@algorithm=resnet18
 defaults:
   - observation@_here_: oxe
-  - encoder@_here_: resnet18
+  - encoder@_here_: dinov3_vitb
   - _self_
 
 name: generic_model
 
 model:
   type: transformer
-  model_dim: 512
-  depth: 8
-  num_heads: 8
-  dropout: 0.1
+  model_dim: 1024
+  depth: 16
+  num_heads: 16
+  dropout: 0.0
 
 gamma: 0.99
 expectile: 0.7

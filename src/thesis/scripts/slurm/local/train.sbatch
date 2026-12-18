@@ -17,4 +17,4 @@ export PYTHONUNBUFFERED=1
 export LD_LIBRARY_PATH=$(ls -d "$PWD"/.venv/lib/python3.12/site-packages/nvidia/*/lib | tr '\n' ':')${LD_LIBRARY_PATH:-}
 echo "job $SLURM_JOB_ID on $(hostname): $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader)"
 export MUJOCO_GL=egl
-srun .venv/bin/python main.py experiment.num_workers=$((SLURM_CPUS_PER_TASK - 1)) "$@"
+srun .venv/bin/python main.py "$@"

@@ -185,3 +185,10 @@ def test_time_axis_resolves_one_action_step():
     cos = rotated @ rotated[0]
     assert cos[1] < 0.99
     assert cos[n // 2] < cos[1]
+
+
+def test_pos_ids_carry_the_view_slot():
+    pos = make_pos_ids(torch.tensor([0.0, 0.5]), (1, 1), views=2)
+    assert pos["time"].tolist() == [0.0, 0.0, 0.5, 0.5]
+    assert pos["view"].tolist() == [0.0, 1.0, 0.0, 1.0]
+    assert "view" not in make_pos_ids(torch.tensor([0.0]), (2, 2))

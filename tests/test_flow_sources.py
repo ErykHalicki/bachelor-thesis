@@ -1,4 +1,4 @@
-"""A2A flow sources (per-stream `source:` blocks), the mlp chunk codec, and the ae_recon
+"""Flow sources (per-stream `source:` blocks), the mlp chunk codec, and the ae_recon
 term. The seed replaces the Gaussian x0 of a flow stream in training and rollout."""
 
 import pytest

@@ -69,12 +69,12 @@ view_masks:                       # camera dropout (datasets/mixture/clips.py `v
   # the goal: a uniform number of its cameras, from one to all of them, so a goal image
   # from a single camera is as common in training as a full set
   goal_view_valid: {count: uniform, min: 1, max: null}
-episode_reuse: 8                  # samples a loader worker draws from one episode in a row
+episode_reuse: 1                  # every sample from a freshly drawn episode (needs the data on an SSD)
 image_size: [240, 320]
 random_resized_crop: {scale: [0.8, 1.0], ratio: [1.25, 1.42]}   # one box per camera per sample
 manifests: build
 val_windows_per_member: 32
-epoch_size: 100000
+epoch_size: 1000000
 seed: 0
 
 conditioning: ${algorithm.conditioning}

@@ -13,14 +13,14 @@ from thesis.algorithms.masking import block_causal_mask, block_intervals
 from thesis.algorithms.rope import RopeND, axes_from_positions, make_pos_ids
 
 from test_generic_model import randomize
-from test_selfwam_attends import make_batch, mse_cfg, selfwam_cfg
+from test_stream_attends import clean_action_cfg, make_batch, mse_cfg
 
 # the MoT-flow split: the world model's tokens in one expert, the policy's in the other
 EXPERTS = {"state": ["video_context", "future_video"],
            "action": ["action_clean", "action_chunk"]}
 
 
-def mot_cfg(experts=EXPERTS, base=selfwam_cfg):
+def mot_cfg(experts=EXPERTS, base=clean_action_cfg):
     cfg = base()
     cfg.model.experts = experts
     return cfg
@@ -63,7 +63,7 @@ def test_experts_build_mot_blocks_with_the_declared_table():
 
 
 def test_without_experts_the_trunk_is_the_shared_one_unchanged():
-    trunk = build_algorithm(selfwam_cfg()).predictor
+    trunk = build_algorithm(clean_action_cfg()).predictor
     assert trunk.expert_names == [] and not hasattr(trunk, "all_expert_ids")
     assert all(isinstance(b, TransformerBlock) and b.modulated for b in trunk.blocks)
 
@@ -89,7 +89,7 @@ def test_group_aliases_resolve_like_attends():
 
 def test_tied_experts_reproduce_the_shared_trunk():
     torch.manual_seed(0)
-    shared = build_algorithm(selfwam_cfg())
+    shared = build_algorithm(clean_action_cfg())
     randomize(shared)
     mot = build_algorithm(mot_cfg())
     tie_experts(mot, shared)
@@ -140,7 +140,7 @@ def expert_params(trunk, expert):
 
 
 def test_losses_reach_experts_only_through_the_mask():
-    """Under the selfwam mask nobody attends the policy's chunk, so the future-video
+    """Under the clean-action mask nobody attends the policy's chunk, so the future-video
     loss leaves the action expert's weights untouched -- and the action loss reaches
     the state expert only because the policy reads the context tokens it processes."""
     algo = build_algorithm(mot_cfg({"state": ["video_context", "future_video", "action_clean"],
@@ -206,7 +206,7 @@ def test_mse_stream_routes_its_query_tokens():
 
 
 def test_experts_double_the_trunk_and_nothing_else():
-    shared = build_algorithm(selfwam_cfg())
+    shared = build_algorithm(clean_action_cfg())
     mot = build_algorithm(mot_cfg())
     count = lambda m, pred: sum(p.numel() for n, p in m.named_parameters() if pred(n))
     in_blocks = lambda n: n.startswith("predictor.blocks.")  # not the ViT encoder's blocks

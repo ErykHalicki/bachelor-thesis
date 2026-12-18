@@ -128,3 +128,14 @@ def test_evaluate_carries_a_named_input_s_mask():
         again = m.evaluate(["value"], junk, inputs={"goal": "waypoint_goal"},
                            meta=ctx["meta"], valid=ctx["cond_valid"])["value"]
     torch.testing.assert_close(again, base)
+
+
+def test_each_camera_frame_is_encoded_once_and_only_where_a_stream_reads_it():
+    m, b, seen = model(), batch(), []
+    hook = m.encoders["resnet"].register_forward_hook(lambda mod, args, out: seen.append(args[0].shape[0]))
+    with torch.no_grad():
+        m.loss(b)
+    hook.remove()
+    # per sample: the anchor and the waypoint under the state's 2 cameras, the goal and the
+    # waypoint under the goal's 1; the anchor is never a goal, nor the goal a state
+    assert sum(seen) == B * (2 + 2 + 1 + 1)

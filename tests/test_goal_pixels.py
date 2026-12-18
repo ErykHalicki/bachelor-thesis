@@ -58,7 +58,7 @@ def test_batched_frames_match_one_at_a_time():
 
 
 @pytest.mark.skipif(not PUSHT_VAL.exists(), reason="the LeWM Push-T val file is on eryk-pc")
-def test_frames_match_the_lewm_dataset():
+def test_pusht_frames_match_the_recorded_dataset():
     h5py = pytest.importorskip("h5py")
     pytest.importorskip("hdf5plugin")
     with h5py.File(PUSHT_VAL) as f:

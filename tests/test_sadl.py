@@ -6,7 +6,7 @@ import torch
 
 from thesis.algorithms import build_algorithm
 from thesis.algorithms.sadl import SupplyRegularizer, excitation, transmission
-from test_generic_model import lewm_cfg, make_batch
+from test_generic_model import make_batch, next_latent_cfg
 
 
 def test_excitation_scores_isotropic_high_and_shared_mean_low():
@@ -57,7 +57,7 @@ def test_penalty_is_one_sided_and_pushes_a_degraded_h():
 
 
 def _with_sadl(sigreg_overrides):
-    cfg = lewm_cfg()
+    cfg = next_latent_cfg()
     cfg.losses[1] = {**dict(cfg.losses[1]), **sigreg_overrides}
     return build_algorithm(cfg)
 
@@ -79,7 +79,7 @@ def _assert_sadl_logs_and_grads(algo):
 
 
 def test_sigreg_term_without_sadl_is_unchanged():
-    algo = build_algorithm(lewm_cfg())
+    algo = build_algorithm(next_latent_cfg())
     out = algo.loss(make_batch(action_rows=3))
     assert not any("/sadl/" in k for k in out)
     assert algo.loss_terms[1].aux_loss == 0.0

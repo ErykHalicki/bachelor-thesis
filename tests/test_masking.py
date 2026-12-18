@@ -103,3 +103,12 @@ def test_flex_mask_matches_dense():
         dense = block_causal_mask(*args)
         flex = block_causal_flex_mask(*args, flex_block_size=1)
         assert torch.equal(flex.to_dense().squeeze().bool(), dense)
+
+
+def test_window_keeps_the_last_w_steps():
+    idx = torch.arange(10)
+    fps = 5.0
+    start, end = block_intervals(idx, fps)
+    mask = block_causal_mask(start, end, window=3 / fps)
+    for q in range(10):
+        assert mask[q].nonzero().squeeze(1).tolist() == list(range(max(0, q - 2), q + 1))

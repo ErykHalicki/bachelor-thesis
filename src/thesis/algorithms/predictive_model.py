@@ -217,6 +217,17 @@ class PredictiveModel(BaseAlgorithm):
         for name, spec in {**self.conditioning, **self.predict_spec}.items():
             if spec.get("type") in TARGETLESS or "parts" in spec:
                 self._selectors[name] = None
+        # {(field, encoder, masks): [streams]} -- the multi-camera streams that share one
+        # pass over a field's frames (_frame_encoded), which covers the rows any of them reads
+        self._frame_streams = {}
+        for name, spec in entries.items():
+            enc, fields = spec.get("encoder"), spec_fields(name, spec)
+            if (enc is not None and "index" in spec and int(spec.get("views", 1)) > 1
+                    and len(fields) == 1 and self._raw_per_step[name] == 1
+                    and self._frame_local(enc)):
+                block = spec.get("valid") or {}
+                key = (fields[0], enc, block.get("steps"), block.get("views"))
+                self._frame_streams.setdefault(key, []).append(name)
 
         # eval rollout geometry: obs_len is the SPAN back to the earliest conditioning
         # offset, and a window may be sparse, so drivers sample `field_offsets` out of a
@@ -609,9 +620,7 @@ class PredictiveModel(BaseAlgorithm):
         block = spec.get("valid") or {}
         if (len(fields) == 1 and self._raw_per_step.get(name, 1) == 1
                 and self._frame_local(enc)):
-            full = self._frame_encoded(fields[0], enc, views, block, batch)
-            sel = self._selectors[name]
-            out = full if sel is None else full[:, sel]
+            out = self._frame_encoded(fields[0], enc, views, block, batch, self._selectors[name])
             if out.shape[1] != raw.shape[1]:
                 raise ValueError(f"stream '{name}': {raw.shape[1]} rows, sliced {out.shape[1]}")
             return out.reshape(out.shape[0], -1, out.shape[-1])
@@ -630,34 +639,56 @@ class PredictiveModel(BaseAlgorithm):
         return all(getattr(self.encoders[s], "frame_local", False)
                    for s in self._encoder_chains[enc])
 
-    def _frame_encoded(self, field, enc, views, block, batch):
-        """(B, R, V, k, dim) latents of every row of a (B, R, V, ...) camera field, from one
-        encoder pass over its real frames only (valid step AND valid camera slot), zeros
-        elsewhere. Memoized per (field, encoder, masks) while a loss context is being built,
-        so every stream reading the field under the same masks reuses the pass (a goal
-        masked apart from the state gets its own)."""
-        memo = getattr(self, "_frame_memo", None)
-        key = (field, enc, block.get("steps"), block.get("views"))
-        if memo is not None and key in memo:
-            return memo[key]
+    @staticmethod
+    def _picked_rows(sel, total):
+        """The rows of a `total`-row field a stream's selector picks, in its order."""
+        if sel is None:
+            return list(range(total))
+        return list(range(total))[sel] if isinstance(sel, slice) else [range(total)[i] for i in sel]
+
+    def _frame_encoded(self, field, enc, views, block, batch, sel=None):
+        """(B, rows, V, k, dim) latents of the rows `sel` picks (all of them when None) out of a
+        (B, R, V, ...) camera field, from one encoder pass over real frames only (valid step
+        AND valid camera slot), zeros elsewhere. While a loss context is being built the pass
+        covers the rows of every stream reading the field under the same masks
+        (`_frame_streams`) and is memoized, so a context window and its shifted target share
+        it (a goal masked apart from the state gets its own), and a row none of them reads
+        is never encoded. Outside a context it covers the asked rows alone."""
         x = batch[field]
         B, R = x.shape[:2]
-        keep = torch.ones(B, R, views, dtype=torch.bool, device=x.device)
-        if block.get("steps"):
-            steps = batch[block["steps"]].bool()
-            if steps.shape[1] != R:
-                raise ValueError(f"'{block['steps']}' has {steps.shape[1]} rows, '{field}' {R}")
-            keep &= steps[:, :, None]
-        if block.get("views"):
-            keep &= batch[block["views"]].bool()[:, None, :]
-        rows = {k: v[:, None, None].expand(B, R, views)[keep] for k, v in batch.items()
-                if torch.is_tensor(v) and v.ndim == 1 and v.shape[0] == B}
-        z = self.run_encoder(enc, x[keep].unsqueeze(1), batch=rows)   # (M, k, dim)
-        out = z.new_zeros(B, R, views, *z.shape[1:])
-        out[keep] = z
-        if memo is not None:
-            memo[key] = out
-        return out
+        rows = self._picked_rows(sel, R)
+        memo = getattr(self, "_frame_memo", None)
+        key = (field, enc, block.get("steps"), block.get("views"))
+        hit = memo.get(key) if memo is not None else None
+        if hit is None or any(r not in hit[1] for r in rows):
+            todo = set(rows)
+            if memo is not None:
+                for other in self._frame_streams.get(key, ()):
+                    try:
+                        todo.update(self._picked_rows(self._selectors[other], R))
+                    except IndexError:      # a rollout's field lacks that stream's rows
+                        pass
+            todo = sorted(todo)
+            keep = torch.ones(B, len(todo), views, dtype=torch.bool, device=x.device)
+            if block.get("steps"):
+                steps = batch[block["steps"]].bool()
+                if steps.shape[1] != R:
+                    raise ValueError(f"'{block['steps']}' has {steps.shape[1]} rows, '{field}' {R}")
+                keep &= steps[:, todo, None]
+            if block.get("views"):
+                keep &= batch[block["views"]].bool()[:, None, :]
+            meta = {k: v[:, None, None].expand(B, len(todo), views)[keep] for k, v in batch.items()
+                    if torch.is_tensor(v) and v.ndim == 1 and v.shape[0] == B}
+            frames = x if len(todo) == R else x[:, todo]
+            z = self.run_encoder(enc, frames[keep].unsqueeze(1), batch=meta)   # (M, k, dim)
+            out = z.new_zeros(B, len(todo), views, *z.shape[1:])
+            out[keep] = z
+            hit = (out, {r: i for i, r in enumerate(todo)})
+            if memo is not None:
+                memo[key] = hit
+        out, at = hit
+        picked = [at[r] for r in rows]
+        return out if picked == list(range(out.shape[1])) else out[:, picked]
 
     @staticmethod
     def _rows(batch, keep):

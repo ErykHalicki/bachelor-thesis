@@ -130,6 +130,8 @@ heads, `depth: 0` a single Linear; with `in_steps`/`out_steps` a chunk-level cod
 `norm` (`kind: layer | batch`), `embodiment_linear` (a projection per embodiment id),
 `reshape` (the codec's regrouping with no network: an exact, parameter-free bijection
 between rows and features), `attentive_pool` (learned-query pooling, the CLS a backbone never had),
+`pixel_unshuffle` (space-to-depth over a patch grid: each `block` of neighbouring tokens
+concatenated into one, optionally projected to `out_dim`; fewer tokens, still a spatial grid),
 `pixel_decoder` (latents back to an image — see Pixel probes below), `smolvlm` (stub),
 `dinov3` (a frozen DINOv3 ViT through timm's ungated weights, each frame alone, its patch grid
 pooled to `pool_grid`). Two

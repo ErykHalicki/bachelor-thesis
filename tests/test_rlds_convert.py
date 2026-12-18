@@ -165,6 +165,21 @@ def test_frames_follow_their_episode(converted):
         np.testing.assert_allclose(level, expected, atol=4)
 
 
+def test_open_decoders_are_capped_across_every_source_of_a_process(converted, monkeypatch):
+    out, eps = converted
+    monkeypatch.setattr(LeRobotV3Source, "MAX_OPEN_DECODERS", 1)
+    monkeypatch.setattr(LeRobotV3Source, "_open_pid", None)
+    a, b = LeRobotV3Source(out), LeRobotV3Source(out)
+    b.root = out / "."                       # a second dataset, as far as the cache can tell
+    want = a.frames("observation.images.image", 0, [0])
+    assert len(LeRobotV3Source._open) == 1
+    b.frames("observation.images.image", 0, [0])
+    assert len(LeRobotV3Source._open) == 1
+    assert next(iter(LeRobotV3Source._open))[0] == str(b.root)
+    assert (a.frames("observation.images.image", 0, [0]) == want).all()
+    assert next(iter(LeRobotV3Source._open))[0] == str(a.root)
+
+
 def test_tasks_and_metadata(converted):
     import pyarrow.parquet as pq
     out, _ = converted
