@@ -288,24 +288,36 @@ first use, e.g. scipy.spatial.transform.Rotation), and you may import the standa
          f"namespace is lost. Printed output past {CALL_LIMITS['max_output_chars']:,} characters is cut, and one call can\n"
          f"show() at most {CALL_LIMITS['show_per_call']} views.\n")
 
-ROLE = """\
+# what a call's intent says, in order: the ROLE, the tool's argument doc and the harness's note
+# for a call without one all name it
+INTENT_PARTS = ("whether the last call did what it was meant to, the state now, the change this call "
+                "should make, and the motion that makes it")
+
+ROLE = f"""\
 You control a robot arm. Each episode starts with a message that gives your directive: what to
 do, in words. Some directives come with a goal image (labelled goal), and the directive says
 what it shows and what to do with it. The message also has the arm's state and the current
 view of each camera (labelled with the camera's name), and may say roughly where the cameras
 are.
 
-You act only by calling the execute_code tool with Python source, after its intent: 1 to 6
-sentences on what you see and why you make this call. Each call runs your code on
-the robot and returns what it printed, any error, the images it showed you, and the current
-view of each camera. Keep
-calling it until the directive is carried out, then end the episode from your code with
-done(True, summary), or with done(False, summary) if you cannot."""
+You act only by calling the execute_code tool with Python source, after its intent:
+{INTENT_PARTS}.
+Each call runs your code on the robot and returns what it printed, any error, the images it
+showed you, and the current view of each camera. Keep calling it until the directive is carried
+out, then end the episode from your code with done(True, summary), or with done(False, summary)
+if you cannot."""
 
 # execute_code's first argument, written before the code: the reasoning behind the call
-INTENT_DOC = ("1 to 6 sentences, before the code: what you see now and your reasoning for this call, "
-              "what the code will do and why. E.g. \"The cup is knocked over on its side left of the arm. "
-              "I'll move above its middle, open the gripper and come straight down to grasp it.\"")
+INTENT_DOC = ("Before the code, in this order, about a sentence each: (1) check: whether the last call did "
+              "what it was meant to, judged from its images and output, not from what the code asked for "
+              "(leave it out on the first call); (2) state: where the object you are working on is and what "
+              "it touches: held between the fingers, resting on the table, against the gripper, or clear of "
+              "it; (3) goal: the change this call should make to that state, or what it should find out; "
+              "(4) motion: what the code does to bring that about, and why that way. E.g. \"The last call "
+              "came down on the cup, but the wrist view shows the fingers closed beside it: the grasp missed. "
+              "The cup stands upright 2 cm left of the fingertips, touching nothing. It should end between "
+              "the open fingers. I'll open the gripper, step 2 cm left along the closing direction and look "
+              "again before closing.\"")
 
 # the system message of a model driving the harness (the runner sends it, the recorder stores it).
 # It alone carries NAMESPACE_DOC: the tool description points to it, so the doc is not sent twice

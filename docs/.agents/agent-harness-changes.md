@@ -117,3 +117,12 @@ Change:
 - `camera_matrix` says K leaves out lens distortion, and points to `project` / `pixel_to_plane`, which include it.
 - Image labels: a `show()` crop names its box in the full frame (`zed_left, crop [x0, y0, x1, y1] of 672x376 (100x50)`), and any image scaled down to be sent names the size it came from.
 - Camera notes in words give way to a calibrated camera's measured pose.
+
+## 9. The intent is structured: check, state, goal, motion (2026-12-18)
+
+- The `intent` argument now asks for four parts in order, about a sentence each: whether the last call did what it was meant to (judged from its images and output), the state of the object being worked on and what it touches, the change this call should make, and the motion that makes it.
+- Source: pi1's motion-level reasoning (after EgoLAP: object state and contact relations, the desired change, the motion) plus its task-level check of the last step against visual evidence. In the Qwen4 prototype episodes the budget went on motion-level failures (IK sweeps, grasps closing on air noticed many turns late), not on losing track of the plan.
+- It stays one string in `intent`, not separate schema fields: `intent` is the one reasoning field every client sends and the harness records verbatim, and separate fields would make the tool-call JSON more fragile and be empty on the first call.
+- `INTENT_PARTS` in `api.py` is the one-line summary shared by the system prompt, the missing-intent note and the runner's malformed-call error.
+- Episodes recorded before this date have the old free-form intent ("1 to 6 sentences on what you see and why").
+- Not yet done: a pi1/MEM-style plan and memory block that replaces old turns in context.

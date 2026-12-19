@@ -79,7 +79,7 @@ from thesis.utils.kinematics import REPO_ROOT
 
 LENS_DIR = REPO_ROOT / "configs" / "calibration"
 
-from .api import CALL_LIMITS, EXECUTE_CODE_SCHEMA, NAMESPACE_DOC, SYSTEM_PROMPT
+from .api import CALL_LIMITS, EXECUTE_CODE_SCHEMA, INTENT_PARTS, NAMESPACE_DOC, SYSTEM_PROMPT
 from .arm import Arm, downscale
 from .controller import EVENTS_FEATURE, OUTCOME_FEATURES, Controller
 
@@ -1031,7 +1031,7 @@ class Harness:
             notes = [n for n in (note, later) if n]
             if intent == "":
                 notes.append('[harness] the call ran, but execute_code takes an "intent" before the code: '
-                             "1 to 6 sentences on what you see and why you make the call")
+                             f"{INTENT_PARTS}")
             if timed_out:
                 self.controller.stop()
                 notes.append(f"[harness] the call timed out after {self.opts['exec_timeout_s']:g} s; the arm was stopped")
