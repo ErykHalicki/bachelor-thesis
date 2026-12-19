@@ -121,6 +121,9 @@ def _vector3(value, what):
     return v
 
 
+# what a call may not do, while it must move the arm, until it has
+LOOKS = ("arm.camera", "arm.depth", "arm.points", "arm.segment", "arm.locate", "arm.annotate", "show")
+
 class Arm:
     """One effector of the robot, steered through the control thread.
 
@@ -201,7 +204,25 @@ class Arm:
         methods = ("joint_names", "cameras", "state", "limits", "velocity", "torque", "camera", "depth_cameras", "depth", "points",
                    "camera_matrix", "calibrated_cameras", "camera_pose", "project", "pixel_to_plane", "annotate", "segment", "locate", "fk", "ik",
                    "ik_line", "move_joints", "move_ee", "move_to", "set_gripper", "wait")
-        return {**{f"arm.{m}": getattr(self, m) for m in methods}, "show": self.show, "done": self.done}
+        table = {**{f"arm.{m}": getattr(self, m) for m in methods}, "show": self.show, "done": self.done}
+        for name in LOOKS:
+            table[name] = self._until_moved(name, table[name])
+        return table
+
+    def _until_moved(self, name, method):
+        """`method` refused while the harness requires this call to move (`must_move`, the
+        number of calls in a row that left the arm still) and it has not yet: show() only when
+        it would read a camera, not an image the code already has."""
+        def guarded(*args, **kwargs):
+            view = args[0] if args else kwargs.get("view")
+            if self.must_move and not self.moved and (name != "show" or isinstance(view, str)):
+                raise RuntimeError(
+                    f"{name} refused: the last {self.must_move} calls left the arm still, so this call must move it "
+                    "(arm.move_to, arm.move_ee, arm.move_joints or arm.set_gripper) before it reads a camera. Looking "
+                    "again from the same place will not sharpen the estimate: move toward the object, then look.")
+            return method(*args, **kwargs)
+        guarded.__doc__ = method.__doc__
+        return guarded
 
     def begin_episode(self):
         """Every episode starts at the robot's own grip force, whatever the last one set."""
@@ -211,7 +232,7 @@ class Arm:
             self.controller.call(lambda robot: robot.set_gripper_torque_ratio(ratio))
 
     def begin_call(self):
-        self.shown, self.finished, self.moved = [], None, False
+        self.shown, self.finished, self.moved, self.must_move = [], None, False, 0
 
     def end_call(self):
         """(shown images [{label, image}], (success, summary) or None) of the call just run."""

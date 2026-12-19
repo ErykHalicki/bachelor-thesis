@@ -31,6 +31,7 @@ agent:
   show_per_call: 4             # show() calls allowed per execute_code call
   reopen_after_episode: true   # finalize and resume the dataset after each saved episode, so its files are complete on disk
   call_views: moved            # a call that moved the arm or gripper also returns each camera's view as it ended; true: every call; false: never (never after done())
+  max_still_calls: 2           # after this many calls in a row that leave the arm still, a model's call may not read a camera (camera, depth, points, segment, locate, annotate, show of a camera) until it has moved the arm or gripper; 0 = off
   record_thinking: null        # record every tick while the model thinks (the scene goes on); false: only motion ticks, and a robot that can pause freezes meanwhile; null = on, off for a robot that can pause (privileged.pause)
   ik_tol_m: 0.03               # an IK solution counts as reaching a pose within this distance...
   ik_tol_deg: 15.0             # ...and this turn: loose so fingers-down poses above wrist_flex's reach (z > ~0.15-0.20 m) tilt a little instead of failing; otherwise arm.ik says reached: false and moves refuse it

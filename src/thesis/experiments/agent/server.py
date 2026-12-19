@@ -103,6 +103,7 @@ DEFAULTS = {
     "record_max_side": None,
     "keepout": [],
     "call_views": "moved",
+    "max_still_calls": 2,
     "reopen_after_episode": True,
     "jpeg_quality": 90,
     "judge": "auto",
@@ -348,6 +349,7 @@ class Harness:
         self.started_at = None
         self.last_return = None
         self.calls = 0
+        self.still_calls = 0
         self.seed = None
         self.live_lock = threading.Lock()
         self.live_log, self.live_generation = [], 0
@@ -1012,6 +1014,7 @@ class Harness:
             self.controller.reset_scene(self.self_resetting)
             goal_items = [self._goal(i + 1, g) for i, g in enumerate(goals)]
             self.calls = 0
+            self.still_calls = 0
             text = f"Directive: {directive}\n{self._status_line()}"
             if notes:
                 text += "\nHardware notes:\n" + notes
@@ -1047,6 +1050,10 @@ class Harness:
             call = {"type": "function", "function": {"name": "execute_code", "arguments": json.dumps(arguments)}}
             self.controller.enqueue_events([_row("assistant", None, [call])])
             self.arm.begin_call()
+            limit = int(self.opts.get("max_still_calls") or 0)
+            still = getattr(self, "still_calls", 0)
+            if intent is not None and limit and still >= limit:
+                self.arm.must_move = still
             self._live({"kind": "code", "code": code, **({"intent": intent} if intent else {})})
             t0 = time.monotonic()
             think = t0 - (self.last_return or t0)
@@ -1064,6 +1071,11 @@ class Harness:
             sent, refs = self._encode(shown)
             later = self._surface_control_error()
             notes = [n for n in (note, later) if n]
+            if intent is not None and finished is None:
+                self.still_calls = 0 if moved else still + 1
+                if limit and self.still_calls == limit:
+                    notes.append(f"[harness] the last {limit} calls left the arm still: the next one must move it "
+                                 "before it reads a camera.")
             if intent == "":
                 notes.append('[harness] the call ran, but execute_code takes an "intent" before the code: '
                              f"{INTENT_PARTS}")

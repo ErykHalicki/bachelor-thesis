@@ -127,3 +127,7 @@ Change:
 - Episodes recorded before this date have the old free-form intent ("1 to 6 sentences on what you see and why").
 - Labelled from later on 2026-12-18: the four parts are lines starting `Check:`, `State:`, `Goal:`, `Motion:`, all four on every call (`Check: none, first call.` on the first), each one or two full sentences. The unlabelled version gave terse intents from Opus 5.5 (mostly 1-2 sentences, a check in about 8 of 19 calls). The labels also make the parts parseable from transcripts.
 - Not yet done: a pi1/MEM-style plan and memory block that replaces old turns in context.
+
+## 10. Calls that leave the arm still are capped (2026-12-18)
+
+Qwen4 spent 16 calls re-measuring one ring-on-peg scene from the same static camera (depth profiles, colour masks, circle fits), and only made progress once it moved. `agent.max_still_calls` (default 2): after that many model calls in a row that leave the arm and gripper still, the next call's camera reads (`arm.camera`, `depth`, `points`, `segment`, `locate`, `annotate`, `show` of a camera) raise until the call has moved something. Computation, `ik`, `project`, `state` and `torque` stay allowed, so a call can plan and then move. The call that reaches the cap gets a `[harness]` note saying the next one must move, and the prompt says so. A person at a REPL (no intent) is never held; 0 turns it off.

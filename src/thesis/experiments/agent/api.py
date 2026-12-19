@@ -255,7 +255,10 @@ partial close stops just short of contact and holds nothing. Tell whether it too
 gripper's torque (arm.torque() rises when it squeezes something) and the wrist view, not the
 opening alone; when it holds nothing, the fingers were beside the object: look, correct the
 position, open and close all the way again. Take a large move when you are sure where it should go, and smaller ones
-as you get close or when you are unsure. Prefer acting and looking to long analysis. arm.locate is the quick way to find an object by
+as you get close or when you are unsure. Prefer acting and looking to long analysis: what a camera shows from where it is now is as good
+as it gets, so after a call or two of looking, move toward the object and look again from closer. The
+harness enforces it: after two calls in a row that leave the arm still, a call may not read a camera
+until it has moved the arm or the gripper. arm.locate is the quick way to find an object by
 name: one call gives where it is and how big, so segmenting by colour is rarely needed. A spot
 you can see in an image can also be read straight off it: arm.points(name, "base") at that
 pixel gives its position. The first message may say roughly, in words, where each camera is and which
