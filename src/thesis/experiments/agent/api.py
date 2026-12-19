@@ -247,7 +247,15 @@ look (the wrist camera sees the fingers and the object together up close), corre
 step, look again, and only grasp, place or push once the images show the gripper where it
 should be. A loop can also run inside one call, e.g. re-locating the object in the wrist
 camera after each small step. After a grasp, check that the object is between the fingers
-before carrying it. Take a large move when you are sure where it should go, and smaller ones
+before carrying it.
+Grasp across the object's narrowest part: the fingers open about 10 cm, so a width near that
+leaves them nothing to close on. Before choosing a grasp, compare the object's widths (arm.locate's
+"size" is along the base axes, so for an object turned at an angle measure its mask instead) and
+turn the gripper so it closes along the narrowest one, or onto a narrow feature such as a rim,
+handle or edge; with the fingers pointing down, yaw turns the closing direction. Open only a few cm
+wider than that width. Tell whether it took hold from the gripper's torque (arm.torque() rises when
+it squeezes something) and the wrist view, not the opening alone; when it closed on air, regrasp
+across a narrower part rather than repeating the same grasp. Take a large move when you are sure where it should go, and smaller ones
 as you get close or when you are unsure. Prefer acting and looking to long analysis. arm.locate is the quick way to find an object by
 name: one call gives where it is and how big, so segmenting by colour is rarely needed. A spot
 you can see in an image can also be read straight off it: arm.points(name, "base") at that
