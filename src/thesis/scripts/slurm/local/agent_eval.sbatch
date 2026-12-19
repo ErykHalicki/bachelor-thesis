@@ -31,7 +31,9 @@ REPO=${REPO:-$PWD}
 OUT=${OUT:?set OUT to the output directory}
 TASKS=${TASKS:-place bin stack color}
 SEEDS=${SEEDS:-1000 1001 1002 1003 1004 1005 1006 1007 1008 1009}
-BUDGET=${BUDGET:-65536}
+# context tokens per episode; llama-server gets PAR x this as one shared KV cache (~11 KB a token at
+# q8: only every 4th layer has full attention), and auto-fit moves experts to RAM to make room
+BUDGET=${BUDGET:-131072}
 DIRECTIVE=${DIRECTIVE:-"Make the scene look like the goal image, which shows zed_left's view of the scene as it should be when you are done."}
 MAX_TURNS=${MAX_TURNS:-40}
 THINK=${THINK:-16384}
