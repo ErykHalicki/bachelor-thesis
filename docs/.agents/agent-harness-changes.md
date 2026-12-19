@@ -125,4 +125,5 @@ Change:
 - It stays one string in `intent`, not separate schema fields: `intent` is the one reasoning field every client sends and the harness records verbatim, and separate fields would make the tool-call JSON more fragile and be empty on the first call.
 - `INTENT_PARTS` in `api.py` is the one-line summary shared by the system prompt, the missing-intent note and the runner's malformed-call error.
 - Episodes recorded before this date have the old free-form intent ("1 to 6 sentences on what you see and why").
+- Labelled from later on 2026-12-18: the four parts are lines starting `Check:`, `State:`, `Goal:`, `Motion:`, all four on every call (`Check: none, first call.` on the first), each one or two full sentences. The unlabelled version gave terse intents from Opus 5.5 (mostly 1-2 sentences, a check in about 8 of 19 calls). The labels also make the parts parseable from transcripts.
 - Not yet done: a pi1/MEM-style plan and memory block that replaces old turns in context.

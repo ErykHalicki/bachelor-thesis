@@ -290,8 +290,8 @@ first use, e.g. scipy.spatial.transform.Rotation), and you may import the standa
 
 # what a call's intent says, in order: the ROLE, the tool's argument doc and the harness's note
 # for a call without one all name it
-INTENT_PARTS = ("whether the last call did what it was meant to, the state now, the change this call "
-                "should make, and the motion that makes it")
+INTENT_PARTS = ("four labelled lines, Check: (did the last call do what it was meant to), State: (the "
+                "object and what it touches), Goal: (the change this call makes) and Motion: (what the code does)")
 
 ROLE = f"""\
 You control a robot arm. Each episode starts with a message that gives your directive: what to
@@ -308,16 +308,23 @@ out, then end the episode from your code with done(True, summary), or with done(
 if you cannot."""
 
 # execute_code's first argument, written before the code: the reasoning behind the call
-INTENT_DOC = ("Before the code, in this order, about a sentence each: (1) check: whether the last call did "
-              "what it was meant to, judged from its images and output, not from what the code asked for "
-              "(leave it out on the first call); (2) state: where the object you are working on is and what "
-              "it touches: held between the fingers, resting on the table, against the gripper, or clear of "
-              "it; (3) goal: the change this call should make to that state, or what it should find out; "
-              "(4) motion: what the code does to bring that about, and why that way. E.g. \"The last call "
-              "came down on the cup, but the wrist view shows the fingers closed beside it: the grasp missed. "
-              "The cup stands upright 2 cm left of the fingertips, touching nothing. It should end between "
-              "the open fingers. I'll open the gripper, step 2 cm left along the closing direction and look "
-              "again before closing.\"")
+INTENT_DOC = """\
+Before the code: four lines, each starting with its label, in this order, and each one or two full
+sentences. Write all four on every call.
+Check: whether the last call did what it was meant to, judged from its images and output, not from
+what the code asked for. On the first call: "Check: none, first call."
+State: where the object you are working on is and what it touches: held between the fingers, resting
+on the table, against the gripper, or clear of it.
+Goal: the change this call should make to that state, or what it should find out.
+Motion: what the code does to bring that about, and why that way.
+E.g.
+Check: The last call came down on the cup, but the wrist view shows the fingers closed beside it, so
+the grasp missed.
+State: The cup stands upright on the table 2 cm left of the fingertips, touching nothing; the gripper
+is closed and empty.
+Goal: The cup should end between the open fingers, with the fingertips level with its middle.
+Motion: I'll open the gripper, step 2 cm left along the closing direction and look in the wrist view
+again before closing, since the last estimate was off by about that much."""
 
 # the system message of a model driving the harness (the runner sends it, the recorder stores it).
 # It alone carries NAMESPACE_DOC: the tool description points to it, so the doc is not sent twice

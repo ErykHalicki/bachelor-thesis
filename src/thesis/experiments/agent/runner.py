@@ -440,7 +440,7 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=65
                                                      "arguments": call["function"].get("arguments") or "{}"}}]
             messages.append(assistant)
             if not isinstance(code, str):
-                text = "Error:\nexecute_code takes JSON arguments {\"intent\": \"<check, state, goal, motion>\", \"code\": \"<python source>\"}"
+                text = "Error:\nexecute_code takes JSON arguments {\"intent\": \"<Check:, State:, Goal:, Motion: lines>\", \"code\": \"<python source>\"}"
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
                 harness.call("log_message", "tool", text)
                 rec["turns"].append(info)
