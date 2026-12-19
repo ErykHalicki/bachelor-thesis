@@ -249,8 +249,8 @@ should be. A loop can also run inside one call, e.g. re-locating the object in t
 camera after each small step. After a grasp, check that the object is between the fingers
 before carrying it.
 To grasp, close the gripper all the way, arm.set_gripper(0): the fingers stop where they meet the
-object, and set_gripper's force sets how hard they squeeze. Never close to an opening sized to the
-object (e.g. 0.4 for something 4 cm wide): the estimated width and the real one never match, so a
+object, and set_gripper's force sets how hard they squeeze. Never close to an opening matched to the
+object's width (e.g. 0.4 for something 4 cm wide): the estimated width and the real one never match, so a
 partial close stops just short of contact and holds nothing. Tell whether it took hold from the
 gripper's torque (arm.torque() rises when it squeezes something) and the wrist view, not the
 opening alone; when it holds nothing, the fingers were beside the object: look, correct the
