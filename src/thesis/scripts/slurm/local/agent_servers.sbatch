@@ -28,11 +28,13 @@ PORT=${PORT:-8093}
 SERVE_PORT=${SERVE_PORT:-8080}
 BUDGET=${BUDGET:-65536}
 THINK=${THINK:-1024}
-LLAMA=${LLAMA:-$HOME/projects/DeformGuava/.cache/llama.cpp/build/bin/llama-server}
+# llama.cpp built from source against the CUDA 12.8 in ~/opt/cuda-12.8 (CUDA 13 dropped the V100)
+LLAMA=${LLAMA:-$HOME/opt/llama.cpp/src/build/bin/llama-server}
 SNAP=$HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad
 GGUF=${GGUF:-$SNAP/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
-MMPROJ=${MMPROJ:-$HOME/projects/DeformGuava/.cache/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-Q8_0.gguf}
-[ -f "$MMPROJ" ] || MMPROJ=$SNAP/mmproj-F16.gguf
+MMPROJ=${MMPROJ:-$HOME/.cache/huggingface/hub/models--ggml-org--Qwen4-35B-A3B-GGUF/snapshots/3491e7cd686ae33d406931faf76db98fc6cb9c06/mmproj-Qwen4-35B-A3B-Q8_0.gguf}
+# a missing file stops the job: falling back to another would serve different weights under a new weights id
+for f in "$LLAMA" "$GGUF" "$MMPROJ"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
 export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
 
 V100=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | awk -F', ' '/V100/{print $1}')
