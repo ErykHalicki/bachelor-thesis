@@ -279,7 +279,7 @@ class Watcher:
                         self.samples.append((now, reply["state"]))
                         while self.samples and now - self.samples[0][0] > CHART_SECONDS:
                             self.samples.popleft()
-                    self.flags = {k: reply.get(k) for k in ("active", "pending", "compliant", "repo_id", "episode_index")}
+                    self.flags = {k: reply.get(k) for k in ("active", "pending", "compliant", "repo_id", "episode_index", "saving")}
                     self.error = None
                 self.generation, cursor = reply["generation"], reply["cursor"]
                 time.sleep(self.poll_s)
@@ -607,18 +607,22 @@ class App:
             if rec.get("error"):
                 self.message = f"the episode hit an error: {rec['error'][:400]}"
             ended = rec.get("ended") or {}
+            auto = None
             if rec["end"] == "aborted":
                 self.phase = "abort_choice"
             elif rec.get("robot_verdict") is not None:
                 self.phase = "verdict"
-                self.verdict(("success" if rec["robot_verdict"] else "fail"), by="robot")
+                auto = ("success" if rec["robot_verdict"] else "fail"), "robot"
             elif ended.get("pending") and (self.about or {}).get("judge"):
                 self.phase = "verdict"
             elif ended.get("pending"):
                 self.phase = "verdict"
-                self.verdict("skip")
+                auto = "skip", "operator"
             else:
                 self.phase = "idle"
+        # outside the lock: the save takes a while and the page keeps polling state() meanwhile
+        if auto is not None:
+            self.verdict(*auto)
 
     def abort(self):
         with self.lock:
@@ -631,12 +635,16 @@ class App:
             self.message = f"could not interrupt the running call: {err!r}"
 
     def verdict(self, choice, by="operator"):
-        """success / fail / skip after an episode; after an abort also discard."""
+        """success / fail / skip after an episode; after an abort also discard. The harness
+        saves the episode meanwhile, phase "saving", without the page's lock, so state() and
+        the save's progress (the watcher's `saving` flag) keep updating."""
         with self.lock:
             self._need("verdict", "abort_choice")
+            if choice == "discard" and self.phase != "abort_choice":
+                raise RuntimeError("discard is offered after an abort only")
+            back, self.phase = self.phase, "saving"
+        try:
             if choice == "discard":
-                if self.phase != "abort_choice":
-                    raise RuntimeError("discard is offered after an abort only")
                 self.control.call("discard_episode")
                 saved, label = {"episode_index": None}, "discarded"
             else:
@@ -645,6 +653,11 @@ class App:
                 label = {"success": "success", "fail": "failure", "skip": "no verdict"}[choice]
                 if by == "robot":
                     label += " (robot)"
+        except Exception:
+            with self.lock:
+                self.phase = back
+            raise
+        with self.lock:
             rec = (self.current or {}).get("rec") or {}
             current = self.current or {}
             self.history.append({"repo_id": (self.dataset or {}).get("repo_id"), "episode_index": saved.get("episode_index"),
@@ -690,7 +703,7 @@ class App:
             flags = self.watchers[0].flags if about and self.watchers else {}
             if flags:
                 about = {**about, "compliant": bool(flags.get("compliant")), "pending": bool(flags.get("pending")),
-                         "episode_active": bool(flags.get("active"))}
+                         "episode_active": bool(flags.get("active")), "saving": flags.get("saving")}
             return {"phase": self.phase, "message": self.message, "harness": self.harness, "about": about,
                     "dataset": self.dataset, "repo_ids": self.repo_ids, "watch_only": self.watch_only,
                     "goals": [{k: g[k] for k in ("id", "tag", "source", "src")} for g in self.goals],

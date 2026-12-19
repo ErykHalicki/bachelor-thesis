@@ -63,6 +63,7 @@ while the model thinks (see record_thinking); `privileged.goal_image.<cam>` rend
 `control.compliant` lets the arm be posed by hand between episodes (`pose_by_hand`).
 """
 
+import contextlib
 import hashlib
 import io
 import json
@@ -210,6 +211,38 @@ def record_downscale(obs_features, max_side):
                 out[key] = (2 * round(w * scale / 2), 2 * round(h * scale / 2))
     return out
 
+@contextlib.contextmanager
+def datasets_progress(report):
+    """While inside, every progress bar the `datasets` library opens also calls
+    report(desc, n, total) as it advances: LeRobot's save_episode runs a datasets Map over the
+    episode's frames to embed its images, which takes a while on a long episode. Patches
+    datasets' own tqdm class for the duration; one save runs at a time (finish_episode holds
+    the harness lock)."""
+    import datasets.arrow_dataset as arrow
+
+    base = arrow.hf_tqdm
+
+    class Reporting(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # a disabled tqdm keeps no desc and never advances n: count here
+            self._desc, self._total = str(kwargs.get("desc") or "saving"), kwargs.get("total")
+            self._count = int(kwargs.get("initial") or 0)
+            report(self._desc, self._count, self._total)
+
+        def update(self, n=1):
+            out = super().update(n)
+            self._count += int(n or 0)
+            report(self._desc, self._count, self._total)
+            return out
+
+    arrow.hf_tqdm = Reporting
+    try:
+        yield
+    finally:
+        arrow.hf_tqdm = base
+
+
 class Harness:
     """The robot, its control thread, the sandbox and the recorder, and the episode they
     share. Its public methods are what the `agent` session serves (api.py)."""
@@ -318,6 +351,7 @@ class Harness:
         self.seed = None
         self.live_lock = threading.Lock()
         self.live_log, self.live_generation = [], 0
+        self.saving = None
 
     def _intrinsics(self, stereo):
         """{camera: 3x3 K} for arm.camera_matrix(): a depth camera's from its stereo
@@ -712,7 +746,8 @@ class Harness:
     def watch(self, generation=None, cursor=0, max_side=672):
         """The live log since `cursor` (all of it when `generation` is not the current
         episode's), the latest frame of every camera, the latest state and the harness's
-        state (episode active or waiting for a verdict, posing by hand, the open dataset)."""
+        state (episode active or waiting for a verdict, posing by hand, the open dataset, and
+        while finish_episode saves, `saving`: {"desc", "n", "total", "elapsed_s"})."""
         with self.live_lock:
             fresh = generation != self.live_generation
             entries = self.live_log if fresh else self.live_log[int(cursor):]
@@ -726,7 +761,7 @@ class Harness:
         except Exception as err:  # noqa: BLE001 - a watcher must not take the harness down
             out["frames"], out["state"], out["frames_error"] = {}, {}, repr(err)
         out.update(active=self.active, pending=self.pending is not None, compliant=self.compliant,
-                   repo_id=self.repo_id, episode_index=self.episode_index)
+                   repo_id=self.repo_id, episode_index=self.episode_index, saving=self.saving)
         return out
 
     def live(self, entries):
@@ -1088,17 +1123,28 @@ class Harness:
             if self.pending is None:
                 raise RuntimeError("no ended episode is waiting for a verdict")
             verdict = None if verdict is None else bool(verdict)
-            index = self.controller.save_recording(verdict)
-            ended, self.pending = self.pending, None
-            if index is not None:
-                self.dataset_episodes.append({"index": int(index), "frames": ended["frames"],
-                                              "task": ended["directive"], "verdict": verdict if self.judge else None,
-                                              "player": ended["player"], "session": True})
-            if self.recorder is not None:
-                self.episode_index = self.recorder.num_episodes
-            print(f"episode {index} saved: verdict={verdict}", flush=True)
-            if index is not None:
-                self._reopen_dataset()
+            t0 = time.monotonic()
+            self.saving = {"desc": "saving", "n": 0, "total": self.pending["frames"], "elapsed_s": 0.0}
+
+            def report(desc, n, total):
+                self.saving = {"desc": desc, "n": n, "total": total, "elapsed_s": round(time.monotonic() - t0, 1)}
+
+            try:
+                with datasets_progress(report):
+                    index = self.controller.save_recording(verdict)
+                    ended, self.pending = self.pending, None
+                    if index is not None:
+                        self.dataset_episodes.append({"index": int(index), "frames": ended["frames"],
+                                                      "task": ended["directive"], "verdict": verdict if self.judge else None,
+                                                      "player": ended["player"], "session": True})
+                    if self.recorder is not None:
+                        self.episode_index = self.recorder.num_episodes
+                    print(f"episode {index} saved: verdict={verdict}", flush=True)
+                    if index is not None:
+                        report("reopening the dataset", None, None)
+                        self._reopen_dataset()
+            finally:
+                self.saving = None
             self._live({"kind": "saved", "episode_index": index, "verdict": verdict})
             return {"episode_index": index, "frames": ended["frames"], "verdict": verdict}
 

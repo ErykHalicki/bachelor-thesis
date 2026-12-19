@@ -27,6 +27,9 @@ header .health { display: flex; gap: 14px; }
 #phase { margin-left: auto; padding: 4px 10px; border: 1.2px solid var(--ink); border-radius: 5px; background: var(--lavender-tint); }
 #message { margin: -6px 0 12px; min-height: 16px; color: #333; white-space: pre-wrap; }
 #message.error { color: #8a2240; }
+.progress { height: 12px; border: 1.2px solid var(--ink); border-radius: 5px; overflow: hidden; margin-top: 6px; background: #fff; }
+.progress > div { height: 100%; width: 0; background: var(--lavender); transition: width 0.4s; }
+.progress.busy > div { width: 100%; background: repeating-linear-gradient(45deg, var(--lavender-tint) 0 8px, var(--lavender) 8px 16px); }
 main { display: grid; grid-template-columns: 430px 1fr; gap: 18px; align-items: start; }
 main.watch { grid-template-columns: 1fr; }
 main.watch #controls, main.watch #episode-card { display: none; }
@@ -165,6 +168,8 @@ tr.mine td { background: var(--lavender-tint); }
     <div class="hidden" id="b-verdict"><div>Did the scene reach the goal?</div>
       <div class="buttons"><button data-v="success" class="primary">Success</button><button data-v="fail" class="danger">Fail</button>
         <button data-v="skip" class="quiet">Skip</button></div></div>
+    <div class="hidden" id="b-saving"><div id="saving-text">Saving the episode…</div>
+      <div class="progress" id="saving-progress"><div id="saving-bar"></div></div></div>
     <div class="hidden" id="b-abort"><div>Aborted. Keep it?</div>
       <div class="buttons"><button data-v="fail" class="danger">Save as failure</button>
         <button data-v="discard" class="quiet">Discard</button><button data-v="skip" class="quiet">Save, no verdict</button></div></div>
@@ -282,7 +287,7 @@ function render() {
   const about = S.about || {}, provides = about.provides || [], phase = S.phase;
   $("main").className = WATCH_ONLY ? "watch" : "";
   $("phase").textContent = {disconnected: "not connected", idle: "ready", running: "running", aborting: "aborting…",
-    verdict: "waiting for the verdict", abort_choice: "aborted", busy: "an episode is running elsewhere", watching: "watching"}[phase] || phase;
+    verdict: "waiting for the verdict", saving: "saving the episode…", abort_choice: "aborted", busy: "an episode is running elsewhere", watching: "watching"}[phase] || phase;
   if (S.message && !$("message").classList.contains("error")) say(S.message);
   for (const k of ["harness", "endpoint"]) {
     const [ok, note] = S.health[k] || [false, ""];
@@ -345,9 +350,28 @@ function render() {
   $("abort").disabled = phase !== "running";
   $("b-verdict").classList.toggle("hidden", phase !== "verdict");
   $("b-abort").classList.toggle("hidden", phase !== "abort_choice");
+  renderSaving(phase, about.saving);
   renderHistory();
   renderDataset();
   renderBudget();
+}
+
+// The harness's save of the ended episode: LeRobot embeds every frame's images in a datasets
+// Map, a minute or more for a long episode. Its progress comes through the watcher's `saving` flag.
+function renderSaving(phase, sv) {
+  $("b-saving").classList.toggle("hidden", phase !== "saving" && !sv);
+  if (phase !== "saving" && !sv) return;
+  const known = sv && sv.total && sv.n != null;
+  $("saving-progress").classList.toggle("busy", !known);
+  if (!known) {
+    $("saving-text").textContent = sv ? `Saving the episode: ${sv.desc}…` : "Saving the episode…";
+    return;
+  }
+  const frac = Math.min(1, sv.n / sv.total), rate = sv.elapsed_s > 0 ? sv.n / sv.elapsed_s : 0;
+  const left = rate > 0 ? Math.round((sv.total - sv.n) / rate) : null;
+  $("saving-bar").style.width = (100 * frac).toFixed(1) + "%";
+  $("saving-text").textContent = `Saving the episode: ${sv.desc} ${Math.round(100 * frac)}%, ` +
+    `${sv.n.toLocaleString()} / ${sv.total.toLocaleString()} frames` + (left != null ? `, ~${left} s left` : "");
 }
 
 function renderGoals() {

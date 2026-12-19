@@ -28,6 +28,7 @@ class FakeHarness:
         self.calls, self.active, self.pending, self.compliant = [], False, None, False
         self.repo_id, self.episodes, self.hold, self.interrupted = None, [], False, threading.Event()
         self.live_log, self.generation = [], 0
+        self.saving, self.save_gate = None, None
         self.robot = type("R", (), {"name": "fake_arm"})()
         self.cameras, self.fps = ["front", "wrist"], 30
 
@@ -106,6 +107,10 @@ class FakeHarness:
 
     def finish_episode(self, verdict=None):
         self.calls.append(("finish_episode", verdict))
+        if self.save_gate is not None:
+            self.saving = {"desc": "Map", "n": 300, "total": 1200, "elapsed_s": 1.5}
+            self.save_gate.wait(10)
+            self.saving = None
         self.pending = None
         self.episodes.append({"index": len(self.episodes), "frames": 10, "task": "t", "verdict": verdict,
                               "player": None, "session": True})
@@ -133,7 +138,7 @@ class FakeHarness:
                 "frames": {c: np.full((24, 32, 3), 120, np.uint8) for c in self.cameras},
                 "state": {"j1.pos": 0.1, "j1.vel": 0.0, "j2.pos": 0.2}, "active": self.active,
                 "pending": self.pending is not None, "compliant": self.compliant, "repo_id": self.repo_id,
-                "episode_index": len(self.episodes)}
+                "episode_index": len(self.episodes), "saving": self.saving}
 
     @property
     def controller(self):
@@ -219,6 +224,26 @@ def test_an_episode_runs_to_its_verdict_and_into_the_history(served, monkeypatch
     with pytest.raises(RuntimeError, match="after an abort"):
         app.phase = "verdict"
         app.verdict("discard")
+
+
+def test_the_page_keeps_answering_and_shows_progress_while_the_episode_saves(served, monkeypatch):
+    harness, app, address = served
+    monkeypatch.setattr(gui, "ChatClient", lambda *a, **k: FakeChat("done(True)"))
+    app.connect(address)
+    app.open_dataset("local/new")
+    app.start({"directive": "stack", "backend": "llama"})
+    assert wait_for(lambda: app.phase == "verdict")
+    harness.save_gate = threading.Event()
+    clicked = threading.Thread(target=app.verdict, args=("success",), daemon=True)
+    clicked.start()
+    assert wait_for(lambda: app.state()["phase"] == "saving")
+    assert wait_for(lambda: (app.state()["about"] or {}).get("saving", {}) == {"desc": "Map", "n": 300, "total": 1200, "elapsed_s": 1.5})
+    with pytest.raises(RuntimeError, match="not now"):
+        app.verdict("fail")
+    harness.save_gate.set()
+    clicked.join(10)
+    assert app.phase == "idle" and app.history[0]["verdict"] == "success"
+    assert wait_for(lambda: (app.state()["about"] or {}).get("saving") is None)
 
 
 def test_abort_interrupts_the_running_call_and_offers_discard(served, monkeypatch):
