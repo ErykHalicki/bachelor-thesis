@@ -11,3 +11,4 @@ all CC0 (public domain). Fetched with `src/thesis/scripts/sim/fetch_polyhaven.py
 | `models/food_apple_01/` | [Apple](https://polyhaven.com/a/food_apple_01), 2k glTF |
 | `models/lemon/` | [Lemon](https://polyhaven.com/a/lemon), 2k glTF |
 | `models/potted_plant_01/` | [Potted Plant 01](https://polyhaven.com/a/potted_plant_01), 2k glTF |
+| `textures/<name>_diff_1k.jpg` | table-top and floor colour maps, 1k (`https://polyhaven.com/a/<name>`) |
