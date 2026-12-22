@@ -5,7 +5,7 @@ import torch
 
 
 def save_checkpoint(model, optimizer, out_dir, step, save_intermittent=False, best=False,
-                    config=None, final=False):
+                    config=None, final=False, train_state=None):
     """Save weights + optimizer + step to out_dir/model.pt. If a wandb run is active, also
     log it as a 'model' artifact so `resume=`/`load=<run id>` can fetch it later.
 
@@ -22,6 +22,9 @@ def save_checkpoint(model, optimizer, out_dir, step, save_intermittent=False, be
     which pruning never deletes, so consumers can address the end-of-training weights as
     `model-<run id>:final` without knowing when the run stopped.
 
+    `train_state` is whatever else the loop needs to continue exactly where it stopped: the
+    fp16 loss scaler, the step guard's counters, the data position (training/base.py).
+
     `config` (the run's root OmegaConf) is embedded as `config_yaml`, a YAML string, so
     the checkpoint alone can rebuild the exact model. This exists because KEY ORDER is
     semantic (GenericModel's token and rope layouts follow declaration order) and
@@ -30,17 +33,27 @@ def save_checkpoint(model, optimizer, out_dir, step, save_intermittent=False, be
     order; loaders prefer this over the wandb round trip (ckpt_utils.config_from_checkpoint).
     """
     out_dir = Path(out_dir)
+    # a diverged model must never replace the last good checkpoint: the save a cancel
+    # triggers would otherwise write NaN weights over model.pt
+    state = model.state_dict()
+    broken = [k for k, v in state.items()
+              if torch.is_tensor(v) and v.is_floating_point() and not torch.isfinite(v).all()]
+    if broken:
+        raise ValueError(f"refusing to save a checkpoint with non-finite weights "
+                         f"({len(broken)} tensors, first {broken[:3]}); {out_dir} is untouched")
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / ("best.pt" if best else "model.pt")
     run_id = _run_id()
     payload = {
-        "model": model.state_dict(),
+        "model": state,
         "optimizer": optimizer.state_dict(),
         "step": step,
         "source_run_id": run_id,
         "norm_stats": getattr(model, "norm_stats", None),
         "norm_method": getattr(model, "norm_method", None),
     }
+    if train_state is not None:
+        payload["train_state"] = train_state
     if config is not None:
         # never fail a checkpoint over config serialization; resolve what the process
         # can (hydra: refs need the hydra runtime, present during training)
@@ -78,18 +91,33 @@ def run_ckpt_dir(fallback):
     return Path("outputs/checkpoints") / run_id if run_id else Path(fallback)
 
 
-def load_checkpoint(model, optimizer, path):
+def load_checkpoint(model, optimizer, path, with_state=False):
     """Load weights (and optimizer state, if an optimizer is given) from a .pt checkpoint.
-    Returns the step it was saved at, so training can resume the counter.
+    Returns the step it was saved at, so training can resume the counter; with
+    `with_state`, (step, train_state), train_state {} for a checkpoint saved without one,
+    plus the checkpoint's embedded run config as `config_yaml` when it has one.
     """
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(ckpt["model"])
     if optimizer is not None and ckpt.get("optimizer") is not None:
+        # the checkpoint supplies the moments, the optimizer it is loaded into supplies the
+        # hyperparameters: a state dict also carries each group's lr and weight decay and
+        # the `initial_lr` a scheduler anchors on, which would undo an override on resume
+        configured = [{k: v for k, v in group.items() if k != "params"}
+                      for group in optimizer.param_groups]
         optimizer.load_state_dict(ckpt["optimizer"])
+        for group, hyper in zip(optimizer.param_groups, configured):
+            group.pop("initial_lr", None)
+            group.update(hyper)
     if ckpt.get("norm_stats") is not None:
         model.norm_stats = ckpt["norm_stats"]
     if ckpt.get("norm_method") is not None:
         model.norm_method = ckpt["norm_method"]
+    if with_state:
+        state = dict(ckpt.get("train_state") or {})
+        if ckpt.get("config_yaml") is not None:
+            state["config_yaml"] = ckpt["config_yaml"]
+        return ckpt.get("step", 0), state
     return ckpt.get("step", 0)
 
 
@@ -169,7 +197,9 @@ def _log_artifact(path, prune=True, aliases=None):
     import wandb
 
     artifact = wandb.Artifact(name=f"model-{run_id}", type="model")
-    artifact.add_file(str(path))
+    # skip_cache: wandb otherwise keeps a copy of every uploaded version under
+    # ~/.cache/wandb/artifacts, which pruning the remote versions never touches
+    artifact.add_file(str(path), skip_cache=True)
     # an alias is unique within a collection: tagging a new version `best` moves the
     # tag off the previous holder, which drops back into the prunable pool
     wandb.log_artifact(artifact, aliases=aliases)
@@ -207,3 +237,25 @@ def _prune_old_versions(run_id, keep=2):
             stale.delete(delete_aliases=True)
     except Exception as e:
         print(f"checkpoint artifact pruning failed (non-fatal): {e}")
+
+
+def config_differences(saved_yaml, section, current):
+    """Dotted keys where the run config embedded in a checkpoint (`saved_yaml`) and the
+    `current` config differ inside `section`: `[(key, saved, current)]`. A parameter-free
+    layer adds no weights, so loading a checkpoint into a differently configured model can
+    succeed while computing another function; this is how a resume notices."""
+    from omegaconf import OmegaConf
+
+    def flat(node, prefix=""):
+        if isinstance(node, dict):
+            out = {}
+            for k, v in node.items():
+                out.update(flat(v, f"{prefix}{k}."))
+            return out
+        return {prefix[:-1]: node}
+
+    saved = OmegaConf.create(saved_yaml).get(section)
+    saved = flat(OmegaConf.to_container(saved, resolve=False) if saved is not None else {})
+    cur = flat(OmegaConf.to_container(current, resolve=True) if current is not None else {})
+    return [(k, saved.get(k), cur.get(k)) for k in sorted(set(saved) | set(cur))
+            if saved.get(k) != cur.get(k)]

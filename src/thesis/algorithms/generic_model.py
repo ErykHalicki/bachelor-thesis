@@ -54,7 +54,7 @@ from .block import MoTBlock, TransformerBlock
 from .encoders import PixelDecoderEncoder
 from .layers import (
     FinalLayer, InputLayer, LinearHead, MLPFinalLayer, MLPInputLayer, TimestepEmbedder,
-    make_mlp,
+    TokenNorm, make_mlp, run_fp32,
 )
 from .losses import AEReconLoss, target_frames
 from .masking import (assert_no_attention_path, block_causal_flex_mask,
@@ -169,28 +169,41 @@ def _clean_in(name, spec, model_dim):
     (the default, the SwiGLU lift every clean stream used to get, inner width `mlp_dim`,
     default model_dim), `linear`, or `identity`
     (the stream's encoder already emits trunk-width tokens, e.g. a per-embodiment
-    projection)."""
+    projection).
+
+    `norm_in` / `norm_out` (`layer` or `rms`, default none) normalize each token, without
+    parameters, before / after the projection. The trunk's blocks are pre-norm, so nothing
+    downstream bounds the scale of the tokens a lift emits; the scale of the lift and of
+    the encoders feeding it is then a free direction that grows during training, and a
+    SwiGLU lift grows with the square of its input. `norm_in` bounds the lift's input,
+    `norm_out` the residual stream it starts."""
     block = dict(spec.get("token_in") or {})
     kind = block.pop("type", "mlp")
     mlp_dim = block.pop("mlp_dim", None)
+    norm_in, norm_out = block.pop("norm_in", None), block.pop("norm_out", None)
     if block:
         raise ValueError(f"'{name}' token_in declares unknown keys {sorted(block)}")
     if mlp_dim is not None and kind != "mlp":
         raise ValueError(f"'{name}' token_in is {kind}, which has no mlp_dim to set")
     dim = int(spec["dim"])
     if kind == "mlp":
-        return make_mlp(dim, int(mlp_dim or model_dim), model_dim)
-    if kind == "linear":
-        return nn.Linear(dim, model_dim)
-    if kind == "identity":
+        lift = make_mlp(dim, int(mlp_dim or model_dim), model_dim)
+    elif kind == "linear":
+        lift = nn.Linear(dim, model_dim)
+    elif kind == "identity":
         if dim != model_dim:
             raise ValueError(
                 f"'{name}' token_in is identity, so its dim {dim} must equal model_dim "
                 f"{model_dim}"
             )
-        return nn.Identity()
-    raise ValueError(f"'{name}' token_in declares unknown type '{kind}'; "
-                     f"use mlp, linear or identity")
+        lift = nn.Identity()
+    else:
+        raise ValueError(f"'{name}' token_in declares unknown type '{kind}'; "
+                         f"use mlp, linear or identity")
+    if not (norm_in or norm_out):
+        return lift
+    return nn.Sequential(*([TokenNorm(norm_in)] if norm_in else []), lift,
+                         *([TokenNorm(norm_out)] if norm_out else []))
 
 
 def _token_io(name, spec, key, default_mlp_dim):
@@ -314,6 +327,7 @@ class TransformerTrunk(FlowSolver, nn.Module):
         embodiment=None,
         camera=None,
         init=None,
+        residual_fp32=False,
     ):
         """The streams decide the block (block.py TransformerBlock): a flow stream (or a
         `query: zeros` readout of one) or a `via: cond` stream makes every block
@@ -347,11 +361,17 @@ class TransformerTrunk(FlowSolver, nn.Module):
                             each module's own, a modulated trunk's default (its zero gates
                             already make every block the identity). Either way a layer
                             zero-initialized on purpose stays zero
+          residual_fp32     under fp16 autocast, carry the residual stream in fp32 (Megatron's
+                            fp32 residual connection): the blocks' matmuls stay fp16, but the
+                            sum they write into cannot overflow. A pre-norm stream's scale is
+                            bounded by nothing but weight decay, and its last blocks peaked
+                            above 2e4 in fp16 on a trained value model
         """
         super().__init__()
         self.depth = depth
         self.attn_backend = _resolve_attn_backend(attn_backend)
         self.gradient_checkpointing = False
+        self.residual_fp32 = bool(residual_fp32)
 
         clean_streams, cross_sources, cond_sources = [], [], []
         for name, spec in conditioning.items():
@@ -1082,7 +1102,8 @@ class TransformerTrunk(FlowSolver, nn.Module):
                 f"reading future rows at inference? integrate with streams= to omit it)"
             )
             if name in self.clean_proj:
-                parts.append(self.clean_proj[name](tokens[name]))
+                # in fp32: the lift reads the stream's raw tokens, whose scale nothing bounds
+                parts.append(run_fp32(self.clean_proj[name], tokens[name]))
             else:
                 if name in self.time_concat:
                     slot = temb[name] if isinstance(temb, dict) else temb
@@ -1107,6 +1128,9 @@ class TransformerTrunk(FlowSolver, nn.Module):
             attn_mask = self._mask()
             routes = self._routes()
         x, view_ids = self._identity_terms(x, meta, idx)
+        if self.residual_fp32 and torch.is_autocast_enabled(x.device.type):
+            # each block's branches still compute under autocast; `x + branch` promotes
+            x = x.float()
         if valid:
             attn_mask = self._padded_mask(attn_mask, valid, out_slices, idx,
                                           x.shape[0], x.device)
@@ -1448,6 +1472,15 @@ class GenericModel(PredictiveModel):
         if link != "identity":
             raise ValueError(f"'{stream}' link is '{link}'; use identity or sigmoid")
         return raw
+
+    def evaluate_batch(self, streams, batch, params="live"):
+        """`evaluate` on a batch: the conditioning the predict `streams` read is encoded from
+        it, and the identity fields and token validity the trunk reads are taken from it too
+        (camera ids, empty or masked camera slots). -> {stream: output}."""
+        streams = [streams] if isinstance(streams, str) else list(streams)
+        latent = self.encode(batch, self.required_inputs(streams))
+        meta, valid = self._trunk_inputs(batch)
+        return self.evaluate(streams, latent, params=params, meta=meta, valid=valid)
 
     def evaluate(self, streams, latent, inputs=None, params="live", scale=False, meta=None,
                  valid=None):

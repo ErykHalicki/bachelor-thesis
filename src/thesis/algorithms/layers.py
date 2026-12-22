@@ -18,8 +18,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-__all__ = ["modulate", "bcast_cond", "make_mlp", "TimestepEmbedder", "InputLayer", "FinalLayer",
-           "MLPInputLayer", "MLPFinalLayer", "LinearHead"]
+__all__ = ["modulate", "bcast_cond", "make_mlp", "run_fp32", "TokenNorm", "TimestepEmbedder", "InputLayer",
+           "FinalLayer", "MLPInputLayer", "MLPFinalLayer", "LinearHead"]
 
 
 def bcast_cond(v):
@@ -50,6 +50,46 @@ class SwiGLULinear(nn.Module):
 
 def make_mlp(in_dim, hidden_dim, out_dim):
     return nn.Sequential(SwiGLULinear(in_dim, hidden_dim), nn.Linear(hidden_dim, out_dim))
+
+
+class TokenNorm(nn.Module):
+    """A parameter-free normalization of each token over its last dim, in fp32: `layer`
+    (zero mean, unit variance) or `rms` (unit root mean square). Nothing to learn, so
+    nothing whose scale can drift."""
+
+    KINDS = ("layer", "rms")
+
+    def __init__(self, kind, eps=1e-6):
+        super().__init__()
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown token norm '{kind}'; use {' or '.join(self.KINDS)}")
+        self.kind, self.eps = kind, float(eps)
+
+    def forward(self, x):
+        y = x.float()
+        if self.kind == "layer":
+            y = F.layer_norm(y, (y.shape[-1],), eps=self.eps)
+        else:
+            y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + self.eps)
+        return y.to(x.dtype)
+
+    def extra_repr(self):
+        return self.kind
+
+
+def run_fp32(module, x):
+    """`module(x)` computed in fp32 even under autocast, returned in the dtype autocast
+    computes in. For a layer whose activations outgrow fp16 though its output does not: a
+    SwiGLU lift of an unnormalized input multiplies two projections of it, so its hidden
+    grows with the square of the input's scale. One such lift into the trunk peaked at
+    61120 in fp16 (the largest finite value is 65504) and went inf on a rare sample."""
+    device = x.device.type
+    if not torch.is_autocast_enabled(device):
+        return module(x)
+    dtype = torch.get_autocast_dtype(device)
+    with torch.autocast(device, enabled=False):
+        y = module(x.float())
+    return y.to(dtype)
 
 
 class TimestepEmbedder(nn.Module):

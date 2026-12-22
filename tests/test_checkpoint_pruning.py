@@ -30,8 +30,8 @@ def make_fake_wandb(versions):
         def __init__(self, name, type):
             self.name, self.type = name, type
 
-        def add_file(self, path):
-            self.path = path
+        def add_file(self, path, skip_cache=False):
+            self.path, self.skip_cache = path, skip_cache
 
     wandb.Artifact = Artifact
     wandb.logged = []
@@ -113,6 +113,11 @@ def test_model_pt_save_carries_its_alias(tmp_path, monkeypatch, kwargs, aliases)
     fake = run_save(tmp_path, monkeypatch, [], **kwargs)
     assert (tmp_path / "model.pt").exists()
     assert fake.logged[0].aliases == aliases
+
+
+def test_an_uploaded_checkpoint_leaves_no_copy_in_the_local_artifact_cache(tmp_path, monkeypatch):
+    fake = run_save(tmp_path, monkeypatch, [])
+    assert fake.logged[0].skip_cache is True
 
 
 def test_previous_model_pt_is_kept_as_backup(tmp_path, monkeypatch):

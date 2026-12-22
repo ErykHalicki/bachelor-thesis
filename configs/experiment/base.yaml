@@ -13,6 +13,25 @@ augment_on: device
 log_every: 1
 mixed_precision: fp16           # "no" | fp16 | bf16. fp16: the V100 has no bf16 tensor cores
 grad_clip: 1.0                  # max grad norm; null disables
+# keeps a run from training on silently after it has stopped learning (utils/step_guard.py):
+# a non-finite loss is refused before backward and its batch kept in <output dir>/nonfinite;
+# the fp16 loss scale is held at or above `min_scale`; DeadRunError stops the run when, over
+# the last `window` optimizer steps, more than `max_skip_fraction` were skipped for
+# non-finite gradients, more than `max_nonfinite_fraction` of batches gave a non-finite
+# loss, more than `max_skips_at_floor` skips came with the scale already at its floor, or
+# the gradient norm was exactly 0 for `max_zero_grad_steps` steps in a row, or
+# `max_nonfinite_run` batches in a row gave a non-finite loss (non-finite weights). A
+# checkpoint with non-finite weights is never written (utils/checkpoint.py)
+step_guard:
+  min_scale: 128
+  window: 1000
+  max_skip_fraction: 0.05
+  max_nonfinite_fraction: 0.02
+  max_skips_at_floor: 20
+  max_zero_grad_steps: 50
+  max_nonfinite_run: 10
+  max_dumps: 20
+reset_optimizer: false          # resume without the checkpoint's moments, re-warming the LR
 recompute_norm_stats: false
 
 lr_warmup_steps: 500

@@ -115,6 +115,24 @@ def test_camera_ids_tell_the_cameras_apart():
     assert not torch.allclose(scores(m, swapped)[2], scores(m, b)[2])
 
 
+def test_a_batch_evaluation_reads_the_masks_and_camera_ids_from_the_batch():
+    m, b = model(), batch()
+
+    def value(x):
+        with torch.no_grad():
+            return m.linked("value", m.evaluate_batch("value", x)["value"])
+
+    ref = value(b)
+    torch.testing.assert_close(ref.mean(), scores(m, b)[2])
+    other = {k: v.clone() for k, v in b.items()}
+    other["observation.images"][:, :, 2] = 255 - other["observation.images"][:, :, 2]
+    other["observation.images"][:, 1, 1] = 255 - other["observation.images"][:, 1, 1]
+    torch.testing.assert_close(value(other), ref)
+    swapped = {k: v.clone() for k, v in b.items()}
+    swapped["view_id"][:, :2] = torch.tensor([2, 4])
+    assert not torch.allclose(value(swapped), ref)
+
+
 def test_evaluate_carries_a_named_input_s_mask():
     m, b = model(), batch()
     with torch.no_grad():

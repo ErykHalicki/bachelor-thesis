@@ -14,9 +14,11 @@ from torch.utils.data import DataLoader
 
 from ...datasets import build_dataset
 from ...utils.checkpoint import (
-    load_checkpoint, load_pretrained_weights, run_ckpt_dir, save_checkpoint,
+    config_differences, load_checkpoint, load_pretrained_weights, run_ckpt_dir, save_checkpoint,
 )
 from ...utils.optim import EMA, build_lr_scheduler, build_optimizer
+from ...utils.activation_peaks import FP16_MAX, ActivationPeaks
+from ...utils.step_guard import StepGuard, stale_moments
 from ...utils.wandb import log_eval, log_metrics, log_model_summary, read_summary, update_summary
 
 # accelerate's own mixed_precision string, translated to the autocast dtype it implies
@@ -92,7 +94,33 @@ class TrainingMixin:
             acc.print(f"init_from {init_from}: loaded {loaded}; kept init {kept}")
 
         opt = build_optimizer(self.algo.optim_params(lr=float(exp.optimizer.lr)), exp.optimizer)
-        start_step = load_checkpoint(self.algo, opt, self.ckpt_path) if self.ckpt_path else 0
+        start_step, train_state = (load_checkpoint(self.algo, opt, self.ckpt_path, with_state=True)
+                                   if self.ckpt_path else (0, {}))
+        # `reset_optimizer` drops the checkpoint's moments and ramps the LR back up. A
+        # checkpoint from a run whose gradients had died carries moments that are all zero
+        # in the mean and decayed in the variance: resuming on them makes the first updates
+        # several times too large, so such a checkpoint is reset whatever the config says
+        reset_moments = bool(exp.get("reset_optimizer", False)) and start_step > 0
+        if start_step and not reset_moments and stale_moments(opt):
+            acc.print("WARNING: every first moment in this checkpoint's optimizer is exactly "
+                      "zero, the mark of a run whose gradients had stopped: dropping the "
+                      "optimizer state and re-warming the LR")
+            reset_moments = True
+        if train_state.get("config_yaml") and self.root_cfg.get("algorithm") is not None:
+            # the frozen-encoder `weights: checkpoint` marker is how loaders skip fetching
+            # pretrained weights the checkpoint already holds, not a model difference
+            changed = [d for d in config_differences(train_state["config_yaml"], "algorithm",
+                                                     self.root_cfg.algorithm)
+                       if not d[0].endswith(".weights")]
+            if changed:
+                acc.print(f"WARNING: this run's algorithm config differs from the checkpoint's "
+                          f"in {len(changed)} key(s); the weights load into a model built from "
+                          f"this run's config: "
+                          + "; ".join(f"{k}: {a!r} -> {b!r}" for k, a, b in changed[:12]))
+        if reset_moments:
+            acc.print(f"optimizer state dropped; the LR re-warms from step {start_step} over "
+                      f"{exp.get('lr_warmup_steps', 0)} steps")
+            opt.state.clear()
 
         # a model already carrying norm_stats was filled from a checkpoint: reuse them, or
         # the run drifts from what those weights were trained on
@@ -114,28 +142,42 @@ class TrainingMixin:
         accum_steps = self._accumulation_steps(acc, batch_size, effective_batch)
 
         num_workers = exp.get("num_workers", 0)
-        # the shuffle order and the workers' base seed come from this generator alone, not
-        # the global RNG, which weight init consumes by an architecture-dependent amount:
-        # two arms with one `data_seed` (default: the run seed) draw identical batches
         data_seed = exp.get("data_seed", self.root_cfg.get("seed"))
-        generator = None
-        if data_seed is not None:
-            generator = torch.Generator().manual_seed(int(data_seed))
-        if hasattr(self.dataset, "sample_batch"):
-            # an in-memory source (datasets/replay.py) gathers batches on its own device
-            loader = DeviceBatches(self.dataset, batch_size, acc.device)
-        else:
-            loader = DataLoader(
+        replay = hasattr(self.dataset, "sample_batch")
+
+        def epoch_loader(epoch):
+            """The loader for one pass over the data. Its shuffle order and its workers'
+            base seed come from a generator seeded by (`data_seed`, epoch) alone, not the
+            global RNG, which weight init consumes by an architecture-dependent amount: two
+            arms with one `data_seed` (default: the run seed) draw identical batches, and a
+            resume rebuilds the very epoch it stopped in. Workers start fresh each epoch, so
+            a dataset that draws from its worker's seed (the mixture) draws anew each pass
+            instead of repeating one worker's draws for an index forever."""
+            if replay:
+                # an in-memory source (datasets/replay.py) gathers batches on its own device
+                return DeviceBatches(self.dataset, batch_size, acc.device)
+            generator = None
+            if data_seed is not None:
+                generator = torch.Generator().manual_seed(int(data_seed) + 1_000_003 * epoch)
+            return acc.prepare(DataLoader(
                 self.dataset,
                 batch_size=batch_size,
                 shuffle=True,
                 drop_last=True,
                 num_workers=num_workers,
                 pin_memory=exp.get("pin_memory", False),
-                persistent_workers=num_workers > 0,
+                persistent_workers=False,
                 generator=generator,
-            )
-            loader = acc.prepare(loader)
+            ))
+
+        loader = epoch_loader(0)
+        batches_per_epoch = max(1, len(loader))
+        # where the data stood: the micro-batches drawn so far, so a resume carries on in
+        # the same epoch at the same batch instead of replaying the first one
+        micro_total = int(train_state.get("micro", start_step * accum_steps))
+        epoch, skip_batches = divmod(micro_total, batches_per_epoch)
+        if epoch != 0:
+            loader = None
         # samples drawn per optimizer step across every rank; a resume restarts the count
         # from its step, which assumes the batch geometry it trained with
         samples_per_step = batch_size * accum_steps * acc.num_processes
@@ -144,13 +186,25 @@ class TrainingMixin:
                   f"{dataset_size / samples_per_step:.1f} steps per epoch")
         total_steps = exp.max_steps
         sched = build_lr_scheduler(opt, exp.get("lr_warmup_steps", 0), total_steps,
-                                   exp.get("lr_schedule", "cosine"))
+                                   exp.get("lr_schedule", "cosine"),
+                                   rewarm_from=start_step if reset_moments else None)
         # on resume the scheduler is fresh while the optimizer state is not: fast-forward
         # it, or the LR re-enters warmup at the resume point
         for _ in range(start_step):
             sched.step()
         ema_decay = exp.get("ema_decay", None)
         ema = EMA(acc.unwrap_model(model), decay=ema_decay) if ema_decay else None
+
+        guard_cfg = dict(exp.get("step_guard") or {})
+        guard = StepGuard(getattr(acc, "scaler", None),
+                          dump_dir=Path(self.output_dir) / "nonfinite", **guard_cfg)
+        guard.load_state_dict(train_state.get("guard", {}))
+        if guard.scale() is not None:
+            acc.print(f"fp16 loss scale {guard.scale():g} (floor {guard.min_scale:g})")
+        # the largest module output on each logged batch: the early warning of an fp16
+        # overflow, which shows as a creep toward 65504 long before the first inf
+        peaks = ActivationPeaks(acc.unwrap_model(model), dtypes=(
+            (torch.float16,) if acc.mixed_precision == "fp16" else None))
 
         save_every = exp.get("save_every", 0)
         eval_every = exp.get("eval_every", 0)
@@ -164,7 +218,9 @@ class TrainingMixin:
             raise ValueError(f"best_mode must be 'min' or 'max', got '{best_mode}'")
         # a resume must not call its first eval a new best just because the loop's state
         # is gone; the reattached wandb run's summary carries the score across
-        best_value = read_summary("best/value") if best_key == read_summary("best/metric") else None
+        resumed_best = best_key is not None and best_key == read_summary("best/metric")
+        best_value = read_summary("best/value") if resumed_best else None
+        best_step = read_summary("best/step") if resumed_best else None
 
         def checkpoint(current_step, best=False):
             algo = acc.unwrap_model(model)
@@ -179,11 +235,18 @@ class TrainingMixin:
             try:
                 save_checkpoint(algo, opt, ckpt_dir, current_step,
                                 save_intermittent=save_intermittent, best=best,
-                                config=self.root_cfg)
+                                config=self.root_cfg, train_state=train_state_now())
             finally:
                 if backup is not None:
                     algo.load_state_dict(backup)
 
+        def train_state_now():
+            # a window cut short (a signal mid-accumulation) restarts from its first
+            # micro-batch: its gradients were never applied
+            return {"guard": guard.state_dict(), "micro": micro_total - micro,
+                    "epoch": epoch}
+
+        micro = 0
         if acc.is_main_process:
             def _on_signal(signum, frame):
                 # a second signal mid-save (Slurm repeats SIGTERM, dataloader workers
@@ -201,16 +264,24 @@ class TrainingMixin:
         ema_beta = exp.get("loss_ema_beta", 0.98)
         done = step >= total_steps
         # `step` counts optimizer steps, not micro-batches: max_steps and the schedulers
-        # are in units of weight updates
+        # are in units of weight updates. `micro` counts the micro-batches of the window
+        # being accumulated
         micro = 0
         window = {}
         data_time = compute_time = aug_time = 0.0
         t_last = time.perf_counter()
         digest_path = exp.get("batch_digest")
         while not done:
+            if loader is None:
+                loader = epoch_loader(epoch)
+            if skip_batches and not replay:
+                acc.print(f"resuming epoch {epoch} at batch {skip_batches} of {batches_per_epoch}")
+                loader = acc.skip_first_batches(loader, skip_batches)
+            skip_batches = 0
             for batch in loader:
                 t_batch = time.perf_counter()
                 data_time += t_batch - t_last
+                micro_total += 1
                 if digest_path and acc.is_main_process:
                     _append_digest(digest_path, step, micro, batch)
                 if self._batch_augmenter is not None:
@@ -221,7 +292,9 @@ class TrainingMixin:
                     aug_time += t_aug - t_batch
                     t_batch = t_aug
                 micro += 1
-                last_micro = micro % accum_steps == 0
+                last_micro = micro == accum_steps
+                if micro == 1 and step % exp.log_every == 0:
+                    peaks.arm()
                 sync = nullcontext() if last_micro else acc.no_sync(model)
                 with sync:
                     # `model.loss` calls `self.predictor(...)` etc rather than
@@ -235,19 +308,57 @@ class TrainingMixin:
                     # `mixed_precision: no`, so this is a no-op for existing fp32 runs.
                     with acc.autocast():
                         out = model.loss(batch)
-                    acc.backward(out["loss"] / accum_steps)
+                    peaks.disarm()
+                    finite = guard.finite(out["loss"])
+                    if acc.num_processes > 1:
+                        # every rank refuses together, or DDP waits forever on the
+                        # all-reduce of the ranks that went on to backward
+                        flag = torch.tensor(0.0 if finite else 1.0, device=acc.device)
+                        finite = bool(acc.reduce(flag, reduction="sum").item() == 0)
+                    if finite:
+                        acc.backward(out["loss"] / accum_steps)
+                if not finite:
+                    # refused before backward: a NaN loss is not overflow, and handed to
+                    # the fp16 scaler it would halve the loss scale for nothing. The whole
+                    # window goes, the gradients of its earlier micro-batches included
+                    if acc.is_main_process:
+                        algo = acc.unwrap_model(model)
+                        kept = guard.dump(step, micro_total, batch, out,
+                                          rerun_fp32=lambda: algo.loss(batch))
+                        terms = {k: f"{float(v):.4g}" for k, v in out.items()
+                                 if torch.is_tensor(v) and v.dim() == 0}
+                        acc.print(f"step {step}  non-finite loss, batch refused {terms}"
+                                  + (f"; kept in {kept}" if kept else ""))
+                    opt.zero_grad()
+                    window = {}
+                    micro = 0
+                    guard.refuse_loss(step)
+                    t_last = time.perf_counter()
+                    compute_time += t_last - t_batch
+                    continue
                 for k, v in out.items():
                     if k == "loss" or k.startswith(("loss/", "var/")):
                         window[k] = window.get(k, 0.0) + v.item() / accum_steps
                 if last_micro:
-                    if exp.get("grad_clip"):
-                        acc.clip_grad_norm_(model.parameters(), float(exp.grad_clip))
-                    opt.step()
+                    micro = 0
+                    # clip_grad_norm_ unscales first, so the norm is the true one; with no
+                    # clip configured it still measures (an infinite max clips nothing)
+                    max_norm = float(exp.grad_clip) if exp.get("grad_clip") else float("inf")
+                    grad_norm = acc.clip_grad_norm_(model.parameters(), max_norm)
+                    if getattr(acc, "scaler", None) is None and not torch.isfinite(grad_norm):
+                        # no scaler to catch it: a non-finite update would poison the weights
+                        skipped = True
+                    else:
+                        opt.step()
+                        skipped = (bool(opt.step_was_skipped)
+                                   if getattr(acc, "scaler", None) is not None else False)
                     sched.step()
                     opt.zero_grad()
-                    acc.unwrap_model(model).after_step()
-                    if ema is not None:
-                        ema.update(acc.unwrap_model(model))
+                    if not skipped:
+                        acc.unwrap_model(model).after_step()
+                        if ema is not None:
+                            ema.update(acc.unwrap_model(model))
+                    guard.after_step(step, grad_norm, skipped)
                 t_last = time.perf_counter()
                 compute_time += t_last - t_batch
                 if not last_micro:
@@ -260,11 +371,22 @@ class TrainingMixin:
                 elif math.isfinite(loss_val):
                     loss_ema = ema_beta * loss_ema + (1 - ema_beta) * loss_val
                 samples_seen = (step + 1) * samples_per_step
-                epoch = samples_seen / dataset_size
+                epoch_frac = samples_seen / dataset_size
                 if step % exp.log_every == 0:
-                    acc.print(f"step {step}  samples {samples_seen}  epoch {epoch:.3f}"
+                    gm = guard.metrics()
+                    top = peaks.take()
+                    if top:
+                        gm["train/activation_peak"] = top[0][1]
+                        if acc.mixed_precision == "fp16" and top[0][1] > FP16_MAX / 2:
+                            acc.print(f"WARNING step {step}: module outputs within 2x of the fp16 "
+                                      f"limit ({FP16_MAX:g}): "
+                                      + ", ".join(f"{n} {v:.0f}" for n, v in top))
+                    acc.print(f"step {step}  samples {samples_seen}  epoch {epoch_frac:.3f}"
                               f"  loss {loss_val:.4f}  ema {loss_ema:.4f}"
-                              f"  data {data_time:.3f}s  compute {compute_time:.3f}s"
+                              + (f"  gnorm {gm['train/grad_norm']:.3g}" if "train/grad_norm" in gm else "")
+                              + (f"  scale {gm['train/loss_scale']:g}" if "train/loss_scale" in gm else "")
+                              + (f"  act {top[0][1]:.3g} ({top[0][0]})" if top else "")
+                              + f"  data {data_time:.3f}s  compute {compute_time:.3f}s"
                               + (f"  aug {aug_time:.3f}s" if self._batch_augmenter is not None else ""))
                     if acc.is_main_process:
                         stream_metrics = {
@@ -276,7 +398,7 @@ class TrainingMixin:
                              "train/lr": sched.get_last_lr()[0],
                              "train/data_time": data_time, "train/compute_time": compute_time,
                              "train/aug_time": aug_time, "train/samples_seen": samples_seen,
-                             "train/epoch": epoch, **stream_metrics},
+                             "train/epoch": epoch_frac, **gm, **stream_metrics},
                             step=step,
                         )
                 window = {}
@@ -307,16 +429,23 @@ class TrainingMixin:
                              if result is not None and best_key else None)
                     if value is not None and (best_value is None
                                               or _improved(value, best_value, best_mode)):
-                        best_value = value
+                        best_value, best_step = value, step
                         acc.print(f"step {step}  new best {best_key} {value:.5f}")
                         checkpoint(step, best=True)
-                        log_metrics({f"best/{best_key}": value, "best/step": step}, step=step)
                         update_summary({"best/metric": best_key, "best/value": value,
                                         "best/step": step})
+                    # at every eval, not only on a new best, so a plateau shows as a flat
+                    # best/step and a growing best/steps_since
+                    if value is not None:
+                        log_metrics({f"best/{best_key}": best_value, "best/step": best_step,
+                                     "best/steps_since": step - (best_step or step)}, step=step)
                 if step >= total_steps:
                     done = True
                     break
                 t_last = time.perf_counter()
+            if not done:
+                epoch += 1
+                loader = None
 
         if acc.is_main_process:
             self.algo = acc.unwrap_model(model)
@@ -325,7 +454,7 @@ class TrainingMixin:
             self._trained = True
             save_checkpoint(self.algo, opt, ckpt_dir, step,
                             save_intermittent=save_intermittent, config=self.root_cfg,
-                            final=True)
+                            final=True, train_state=train_state_now())
 
     def cache(self):
         """Build the encoding cache and stop, without training anything.
