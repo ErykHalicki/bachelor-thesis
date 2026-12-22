@@ -361,6 +361,42 @@ def test_hindsight_goals_and_waypoints_are_rows_of_the_step_clock(mixture):
     assert kinds == {"same", "other"}
 
 
+def test_frames_along_a_held_out_episode_count_down_to_its_last_step(mixture):
+    cfg = goal_cfg(*mixture, samples={"goal": {"type": "final"}}, conditioning={
+        "state": {"from": "observation.images.front", "index": "0"},
+        "goal": {"from": "observation.images.front", "index": "@goal"}})
+    src = MixtureSource(cfg, split="val")
+    keys, episode_of = src.episode_frames(2, 2)
+    assert len(keys) == len(episode_of) and {m for m, _ in episode_of} == {0, 1}
+    for m, episode in set(episode_of):
+        member = src.members[m]
+        assert episode in member.episodes
+        last = member.last_step(int(member.source.lengths[episode]) - 1)
+        steps = [k[2] for k, e in zip(keys, episode_of) if e == (m, episode)]
+        assert steps == list(range(0, last + 1, 2)) and len(steps) >= 3
+        for step in steps:
+            item = src[(m, episode, step)]
+            assert int(item["sample.goal"]) == last - step
+            b = brightness(item["observation.images.front"])
+            np.testing.assert_allclose(b[0], shown(member, episode, member.reach(step)), atol=3)
+            np.testing.assert_allclose(b[1], shown(member, episode, member.reach(last)), atol=3)
+    assert len(src.episode_frames(1, 2)[0]) < len(keys)
+    batch = next(iter(torch.utils.data.DataLoader(torch.utils.data.Subset(src, keys[:4]),
+                                                  batch_size=4)))
+    assert batch["sample.goal"].tolist() == [int(src[k]["sample.goal"]) for k in keys[:4]]
+
+
+def test_frames_along_an_episode_keep_one_camera_draw(mixture):
+    src = mixture_source(mixture, split="val")
+    keys, episode_of = src.episode_frames(2, 3)
+    for episode in set(episode_of):
+        items = [src[k] for k, e in zip(keys, episode_of) if e == episode]
+        assert len({tuple(i["camera_uid"].tolist()) for i in items}) == 1
+        assert len({tuple(i["view_id"].tolist()) for i in items}) == 1
+    again = src[keys[1]]
+    assert all(torch.equal(v, again[k]) for k, v in src[keys[1]].items())
+
+
 def test_clamped_rows_repeat_the_last_frame(mixture):
     cfg = goal_cfg(*mixture, samples=None)
     cfg.conditioning = {"later": {"from": "observation.images.front", "index": "0..2"}}

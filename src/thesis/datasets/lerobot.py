@@ -483,6 +483,15 @@ class LeRobotSource(BaseSource):
     def __len__(self):
         return len(self._index)
 
+    def episode_frames(self, max_episodes, stride):
+        """(keys, episode_of): the index of every `stride`-th frame along `max_episodes` of
+        this split's episodes, spread evenly over them, and the episode each one is in."""
+        n = len(self._lengths)
+        keep = {int(o) for o in np.linspace(0, n - 1, min(int(max_episodes), n))}
+        picked = [(i, o) for i, (_, _, o, t) in enumerate(self._index)
+                  if o in keep and t % stride == 0]
+        return [i for i, _ in picked], [o for _, o in picked]
+
     def __getitem__(self, idx):
         frame, last_frame, ep_ord, local_t = self._index[idx]
         ds, goal_ds = self._datasets()

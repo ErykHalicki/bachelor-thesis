@@ -151,6 +151,20 @@ def test_a_final_sample_appends_the_episode_final_frame(dataset_root):
     assert int(batch["sample.goal"]) == 6
 
 
+def test_frames_along_an_episode_count_down_to_its_final_frame(dataset_root):
+    dataset = build_dataset(
+        _cfg(dataset_root, conditioning={"observation.state": {"index": "0, @goal"}},
+             samples={"goal": {"type": "final"}})
+    )
+    keys, episode_of = dataset.episode_frames(1, 3)
+    assert episode_of == [0, 0, 0]
+    assert [int(dataset[k]["sample.goal"]) for k in keys] == [7, 4, 1]
+    assert np.allclose(dataset[keys[1]]["observation.state"][0].numpy()[0], 3.0)
+    keys, episode_of = dataset.episode_frames(5, 3)
+    assert episode_of == [0, 0, 0, 1, 1, 1]
+    assert [int(dataset[k]["sample.goal"]) for k in keys] == [7, 4, 1, 7, 4, 1]
+
+
 def test_hindsight_goals_are_later_rows_of_the_same_episode(dataset_root):
     dataset = build_dataset(
         _cfg(dataset_root, conditioning={"observation.state": {"index": "0, @goal"}},

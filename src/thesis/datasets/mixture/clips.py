@@ -576,7 +576,25 @@ class MixtureSource(BaseSource):
         first row (negative when `anchors: every` puts the anchor near the start)."""
         return self._place(rng, *self._pick(rng, member))
 
-    def _pick(self, rng, member=None):
+    def episode_frames(self, max_episodes, stride):
+        """(keys, episode_of): a key for every `stride`-th step along `max_episodes` of this
+        split's episodes, spread evenly over the members and over each member's episodes,
+        and the episode each one is in. A key indexes this dataset as an int does and gives
+        the item anchored on that step."""
+        keys, episode_of = [], []
+        count = len(self.members)
+        for m, member in enumerate(self.members):
+            share = int(max_episodes) // count + (m < int(max_episodes) % count)
+            n = len(member.episodes)
+            for o in sorted({int(o) for o in np.linspace(0, n - 1, min(share, n))}):
+                episode = int(member.episodes[o])
+                last = member.last_step(int(member.source.lengths[episode]) - 1)
+                for step in range(0, last + 1, int(stride)):
+                    keys.append((m, episode, step))
+                    episode_of.append((m, episode))
+        return keys, episode_of
+
+    def _pick(self, rng, member=None, episode=None):
         """(member, episode, views): which dataset, episode and view group a sample reads."""
         views = 0
         if member is None:
@@ -589,13 +607,17 @@ class MixtureSource(BaseSource):
             fits = [v for v, _, _ in self.groups
                     if len(member.pool(self.camera_roles[v])) >= v]
             views = fits[int(rng.integers(len(fits)))]
-        episode = int(member.episodes[int(rng.integers(len(member.episodes)))])
+        if episode is None:
+            episode = int(member.episodes[int(rng.integers(len(member.episodes)))])
         return member, episode, views
 
-    def _place(self, rng, member, episode, views):
-        """(member, episode, start, cams): an anchor in the episode and the cameras."""
+    def _place(self, rng, member, episode, views, step=None):
+        """(member, episode, start, cams): an anchor in the episode (the given `step`, or a
+        drawn one) and the cameras."""
         length = int(member.source.lengths[episode])
-        if self.anchors == "window":
+        if step is not None:
+            start = int(member.reach(step)) - int(member.reach(-self.lo))
+        elif self.anchors == "window":
             start = int(rng.integers(0, max(length - int(member.reach(self.span + 1)),
                                             member.stride)))
         else:
@@ -609,6 +631,13 @@ class MixtureSource(BaseSource):
         return member, episode, start, cams
 
     def __getitem__(self, idx):
+        if isinstance(idx, tuple):
+            # a key of `episode_frames`. The draw is seeded by the episode alone, so every
+            # frame along it shows the same cameras under the same masks
+            m, episode, step = idx
+            rng = np.random.default_rng([self.seed, int(m), int(episode)])
+            picked = self._pick(rng, self.members[m], episode)
+            return self._item(*self._place(rng, *picked, step=step), rng)
         if self.train:
             rng = np.random.default_rng([torch.initial_seed() % (1 << 63), int(idx)])
             # each DataLoader worker holds its own copy of this state, so it reads

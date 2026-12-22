@@ -10,10 +10,13 @@ so it should rise as the episode runs and its decisions, read back as seconds
   progress/pearson     Pearson's r between predicted and true seconds to the goal
   progress/mae_s       their mean absolute difference, in seconds
 
-each the mean over episodes, and again over the episodes that succeeded (`.../success`) and
-failed (`.../failed`) by the dataset's own `next.success`. A failed episode's last frame is
-still where it went, so its value should track progress there as well. The held-out loss of
-`backend: offline` comes with it, so one eval serves both.
+each the mean over the scored episodes (`progress/episodes` of them), whatever their
+outcome: an episode's last frame is where it went, so the value should track progress toward
+it whether or not the task succeeded. An episode with fewer than MIN_FRAMES scored frames is
+left out, since a rank correlation over two points is +-1 by chance.
+
+The dataset lists the frames (`episode_frames` on its source), so this runs on any backend
+that has one. The held-out loss of `backend: offline` comes with it, so one eval serves both.
 
     eval=value_progress eval.progress_episodes=40 eval.progress_stride=5
 """
@@ -22,6 +25,8 @@ import numpy as np
 
 from .base import EvalResult
 from .offline import OfflineEval
+
+MIN_FRAMES = 3
 
 
 def _spearman(a, b):
@@ -38,35 +43,20 @@ def _pearson(a, b):
     return float(np.corrcoef(a, b)[0, 1])
 
 
-def episode_success(source, ordinals):
-    """{episode ordinal: bool}: the `next.success` of each selected episode's last frame."""
-    import pandas as pd
-
-    root = source._meta.root
-    files = sorted(root.glob("data/*/*.parquet"))
-    df = pd.concat([pd.read_parquet(f, columns=["episode_index", "frame_index", "next.success"]) for f in files])
-    last = df.sort_values("frame_index").groupby("episode_index")["next.success"].last()
-    episodes = source._episodes if source._episodes is not None else range(len(source._lengths))
-    return {o: bool(np.asarray(last[int(list(episodes)[o])]).reshape(-1)[0]) for o in ordinals}
-
-
-def progress_metrics(per_episode, success, gamma, unit, fps):
-    """per_episode {ordinal: (t frames, frames to goal, V)} -> the metrics above."""
+def progress_metrics(per_episode, gamma, unit, fps):
+    """per_episode {episode: (rows to the goal, V)} -> the metrics above."""
     rows = []
-    for o, (t, left, v) in per_episode.items():
+    for left, v in per_episode.values():
+        if len(v) < MIN_FRAMES:
+            continue
         v = np.clip(v, 1e-6, 1.0)
         pred_s = np.log(v) / np.log(gamma) * unit / fps
         true_s = left / fps
-        rows.append({"success": success[o], "voc": _spearman(v, t), "pearson": _pearson(pred_s, true_s),
+        rows.append({"voc": _spearman(v, -left), "pearson": _pearson(pred_s, true_s),
                      "mae_s": float(np.abs(pred_s - true_s).mean())})
-    out = {}
-    for tag, keep in (("", lambda r: True), ("/success", lambda r: r["success"]), ("/failed", lambda r: not r["success"])):
-        sel = [r for r in rows if keep(r)]
-        if not sel:
-            continue
-        for k in ("voc", "pearson", "mae_s"):
-            out[f"progress/{k}{tag}"] = float(np.mean([r[k] for r in sel]))
-        out[f"progress/episodes{tag}"] = len(sel)
+    out = {f"progress/{k}": float(np.mean([r[k] for r in rows]))
+           for k in ("voc", "pearson", "mae_s") if rows}
+    out["progress/episodes"] = len(rows)
     return out
 
 
@@ -95,19 +85,16 @@ class ValueProgressEval:
             inner = source
             while hasattr(inner, "dataset"):
                 inner = inner.dataset
-            n = len(inner._lengths)
-            ordinals = sorted({int(o) for o in np.linspace(0, n - 1, min(self.episodes, n))})
-            keep = set(ordinals)
-            self._indices = [i for i, (_, _, o, t) in enumerate(inner._index) if o in keep and t % self.stride == 0]
-            self._ordinals_of = [inner._index[i][2] for i in self._indices]
-            self._times = [inner._index[i][3] for i in self._indices]
-            self._success = episode_success(inner, ordinals)
+            if not hasattr(inner, "episode_frames"):
+                raise ValueError(
+                    f"the '{self.cfg.dataset.get('backend')}' dataset backend cannot list the "
+                    f"frames along an episode (its source has no episode_frames)")
+            self._keys, self._episode_of = inner.episode_frames(self.episodes, self.stride)
             self._source = source
         return self._source
 
     def values(self, model, batch):
-        latent = model.encode(batch, model.required_inputs([self.stream]))
-        return model.linked(self.stream, model.evaluate(self.stream, latent)[self.stream])
+        return model.linked(self.stream, model.evaluate_batch(self.stream, batch)[self.stream])
 
     def run(self, model):
         import torch
@@ -115,7 +102,7 @@ class ValueProgressEval:
 
         metrics = dict(self.holdout.run(model).metrics)
         source = self._build(model)
-        loader = DataLoader(Subset(source, self._indices), batch_size=int(self.cfg.get("batch_size", 32)),
+        loader = DataLoader(Subset(source, self._keys), batch_size=int(self.cfg.get("batch_size", 32)),
                             shuffle=False, num_workers=int(self.cfg.get("num_workers", 0)))
         device = next(model.parameters()).device
         was_training = model.training
@@ -131,10 +118,10 @@ class ValueProgressEval:
             model.train(was_training)
         values, left = np.concatenate(values), np.concatenate(left)
         per_episode = {}
-        for o, t, l, v in zip(self._ordinals_of, self._times, left, values):
-            per_episode.setdefault(o, ([], [], []))
-            for col, x in zip(per_episode[o], (t, l, v)):
-                col.append(x)
-        per_episode = {o: tuple(np.asarray(c) for c in cols) for o, cols in per_episode.items()}
-        metrics |= progress_metrics(per_episode, self._success, self.gamma, self.unit, self.fps)
+        for episode, l, v in zip(self._episode_of, left, values):
+            cols = per_episode.setdefault(episode, ([], []))
+            cols[0].append(l)
+            cols[1].append(v)
+        per_episode = {e: (np.asarray(l), np.asarray(v)) for e, (l, v) in per_episode.items()}
+        metrics |= progress_metrics(per_episode, self.gamma, self.unit, self.fps)
         return EvalResult(metrics=metrics)
