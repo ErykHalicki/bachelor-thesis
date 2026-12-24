@@ -31,14 +31,14 @@ THINK_OPEN, THINK_CLOSE = "<think>\n", "\n</think>"
 BUDGET_MESSAGE = "Thinking budget reached. Now write the JSON."
 
 JUDGE_PROMPT = """\
-You review finished episodes of an agent that controls a robot arm by writing Python. You are given one
+You review finished episodes of an agent that controls a robot by writing Python. You are given one
 whole episode: the instructions the agent worked under, its first message with the directive and any goal
 images, then each of its calls, numbered, with its reasoning, its code, the result and the images it got
 back, and last the view of each camera as the episode ended.
 
 First decide whether the directive was carried out by the end of the episode. Judge from the images and
 the measurements, above all the final views: what the agent says or claims is not evidence. With goal
-images, compare the objects with them (which objects, where, how they are arranged); the arm's own pose
+images, compare the objects with them (which objects, where, how they are arranged); the robot's own pose
 and small differences in position or lighting don't matter unless the directive says so.
 - "success": the final state shows the directive carried out.
 - "failure": it was not, or was only partly.
@@ -51,7 +51,31 @@ afterwards included. For each call worth learning from, say:
   instructions, and name what it misread, misunderstood or assumed;
 - what it should have done instead, specifically, with the numbers or code where the episode gives them.
 A call that worked can still be worth it, if it could have been faster or safer. Leave out calls that were
-fine as they were."""
+fine as they were.
+
+Mistakes to look for, and to report only where the episode shows them:
+- it took an action as done without checking, or went on although the result, a measurement or an image
+  showed otherwise;
+- it repeated something that had just failed without changing what made it fail;
+- it made contact on a rough position without looking again from close up, or with the robot not lined up
+  with the object;
+- it hit, dragged or knocked over something on the way;
+- it kept analysing, or debugging its own code, when moving and looking would have told it more;
+- it said it was done when it was not, or carried on after it was.
+
+The agent will be trained on your feedback, so bad advice is worse than none. Check each piece against the
+episode before you write it:
+- Only state a number the episode shows or that you work out from it. Otherwise say how the agent could
+  measure it.
+- Recommend only what the robot in the agent's instructions can do, through the functions listed there, used
+  as they are described. Don't advise against the instructions.
+- Don't contradict what happened: look at whether the agent already did what you suggest, and don't call
+  something unsafe or impossible that worked in the episode.
+- If the episode shows your alternative working, say where. If it doesn't, call it something to try, and
+  say how to check it first.
+- Don't blame the agent for what it could not know or control, such as a service that went down, a feature
+  it was not told is missing, or the episode being stopped. Say how it should have reacted, if it reacted badly.
+- If you can't tell why something failed, say what is unclear and what to look at. Don't guess a cause."""
 
 QUESTION = """\
 That is the whole episode. Its calls are numbered 1 to {n_calls}. Reply with JSON only:
