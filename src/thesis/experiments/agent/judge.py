@@ -166,7 +166,7 @@ def parse_judgement(text, n_calls):
     return {"verdict": out["verdict"], "why": str(out.get("why") or "").strip(), "feedback": feedback}
 
 
-def judge_episode(chat, messages, final_views=(), claimed=None, max_tokens=32768, think_tokens=24576):
+def judge_episode(chat, messages, final_views=(), claimed=None, max_tokens=32768, think_tokens=16384):
     """One judgement of one episode (JUDGEMENT above). Raises when the model can't be reached,
     the episode doesn't fit its context, or its reply isn't a judgement."""
     identity = chat.identity()
