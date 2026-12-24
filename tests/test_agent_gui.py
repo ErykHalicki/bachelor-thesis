@@ -28,6 +28,7 @@ class FakeHarness:
         self.calls, self.active, self.pending, self.compliant = [], False, None, False
         self.repo_id, self.episodes, self.hold, self.interrupted = None, [], False, threading.Event()
         self.live_log, self.generation = [], 0
+        self.judgements = []
         self.saving, self.save_gate = None, None
         self.robot = type("R", (), {"name": "fake_arm"})()
         self.cameras, self.fps = ["front", "wrist"], 30
@@ -105,8 +106,9 @@ class FakeHarness:
         self.active, self.pending = False, {"robot_verdict": None}
         return {"pending": True, "frames": 5, "robot_verdict": None}
 
-    def finish_episode(self, verdict=None):
+    def finish_episode(self, verdict=None, judgement=None):
         self.calls.append(("finish_episode", verdict))
+        self.judgements.append(json.loads("".join(judgement)) if judgement else None)
         if self.save_gate is not None:
             self.saving = {"desc": "Map", "n": 300, "total": 1200, "elapsed_s": 1.5}
             self.save_gate.wait(10)
@@ -224,6 +226,61 @@ def test_an_episode_runs_to_its_verdict_and_into_the_history(served, monkeypatch
     with pytest.raises(RuntimeError, match="after an abort"):
         app.phase = "verdict"
         app.verdict("discard")
+
+
+JUDGEMENT = {"verdict": "failure", "why": "the cup never moved", "feedback": [{"call": 1, "feedback": "look first"}]}
+
+
+def test_the_judges_output_is_saved_beside_the_persons_verdict(served, monkeypatch):
+    harness, app, address = served
+    gate = threading.Event()
+    monkeypatch.setattr(gui, "ChatClient", lambda *a, **k: FakeChat("done(True)"))
+    monkeypatch.setattr(gui, "judge_ended", lambda chat, rec, log: gate.wait(10) and JUDGEMENT)
+    app.connect(address)
+    app.open_dataset("local/new")
+    app.start({"directive": "stack", "backend": "llama"})
+    assert wait_for(lambda: app.phase == "verdict") and app.state()["current"]["judging"]
+    json.dumps(app.state()["current"])
+    clicked = threading.Thread(target=app.verdict, args=("success",), daemon=True)
+    clicked.start()
+    assert wait_for(lambda: app.phase == "saving") and not harness.judgements, "the save waits for the judge"
+    gate.set()
+    clicked.join(10)
+    assert harness.judgements == [JUDGEMENT] and ("finish_episode", True) in harness.calls
+    assert app.history[0]["verdict"] == "success" and app.history[0]["judge"] == "failure"
+
+
+def test_with_asking_off_episodes_follow_each_other_without_a_person_until_it_is_back_on(served, monkeypatch):
+    harness, app, address = served
+    monkeypatch.setattr(gui, "ChatClient", lambda *a, **k: FakeChat("done(True)"))
+
+    def judge(chat, rec, log):
+        if len(harness.episodes) == 2:
+            app.set_advanced({**app.settings.data["advanced"], "ask": True})
+        return JUDGEMENT
+
+    monkeypatch.setattr(gui, "judge_ended", judge)
+    app.connect(address)
+    app.open_dataset("local/new")
+    app.start({"directive": "stack", "backend": "llama", "advanced": {"ask": False}})
+    assert wait_for(lambda: app.phase == "verdict"), "asking is back on: the page waits for a person again"
+    assert [c for c in harness.calls if c[0] == "finish_episode"] == [("finish_episode", None)] * 3
+    assert harness.judgements == [JUDGEMENT] * 3
+
+
+def test_with_asking_off_an_error_stops_the_loop(served, monkeypatch):
+    harness, app, address = served
+
+    class Broken:
+        def __call__(self, *a, **k):
+            raise RuntimeError("server gone")
+
+    monkeypatch.setattr(gui, "ChatClient", lambda *a, **k: Broken())
+    app.connect(address)
+    app.open_dataset("local/new")
+    app.start({"directive": "stack", "backend": "llama", "advanced": {"ask": False}})
+    assert wait_for(lambda: app.phase == "verdict")
+    assert sum(c[0] == "start_episode" for c in harness.calls) == 1 and "server gone" in app.message
 
 
 def test_the_page_keeps_answering_and_shows_progress_while_the_episode_saves(served, monkeypatch):

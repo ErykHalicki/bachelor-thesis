@@ -24,6 +24,8 @@ weight_tags.py                 content hashes of the GGUF, mmproj and LoRA a lla
                                agent jobs pass them and every recorded episode names its weights by them
 agent_video.py                 recorded agent episodes as videos: the cameras beside the model's streamed reasoning, code,
                                results and the images it was shown (the same episode live: the evaluation GUI)
+agent_judge.py                 run the agent's judge (experiments/agent/judge.py) on recorded episodes: a verdict and
+                               feedback per call for each, one JSON line per episode, outside the datasets
 agent_outcomes.py              success rates of recorded agent episodes, read and checked from next.success
 fetch_stereo_weights.py        Fast-FoundationStereo checkpoints into weights/ (the agent harness's arm.depth())
 data/              LeRobot dataset maintenance and one-time conversions of external data into LeRobot v3

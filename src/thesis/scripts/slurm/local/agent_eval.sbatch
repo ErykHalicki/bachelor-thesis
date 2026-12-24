@@ -12,6 +12,7 @@
 # episode), MAX_TURNS, THINK (reasoning tokens per reply), PY (a python with Genesis and
 # lerobot), LLAMA (llama-server), GGUF, MMPROJ, LORA (a GGUF adapter from the fine-tune's export, applied at scale 1;
 # unset serves the base model), STREAM (1 by default: the runners stream replies to the harnesses' live view; 0 off),
+# JUDGE (1: the model also judges each episode, experiments/agent/judge.py; off by default),
 # DIRECTIVE (the task in words the model gets with the sim's goal render).
 # Watch it live from the Mac: python -m thesis.experiments.agent.gui --ssh pc --out $OUT (reads $OUT/logs/harness_ports).
 # Each task records a LeRobot dataset $OUT/<task> (the harness's HF_LEROBOT_HOME is $OUT, the repo id the task): the transcript, every image the
@@ -48,6 +49,7 @@ for f in "$LLAMA" "$GGUF" "$MMPROJ"; do [ -f "$f" ] || { echo "missing $f"; exit
 PORT=8093
 PAR=${PAR:-2}
 STREAM=${STREAM:-1}
+JUDGE=${JUDGE:-0}
 NP=$(( $(echo $TASKS | wc -w) < PAR ? $(echo $TASKS | wc -w) : PAR ))
 mkdir -p "$OUT/logs"
 export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
@@ -132,6 +134,7 @@ run_group() {
             --endpoint http://127.0.0.1:$PORT/v1 --model qwen4 --seeds $SEEDS --directive "$DIRECTIVE" \
             --goal "render:zed_left=the solved scene, rendered from zed_left" \
             --token-budget "$BUDGET" --max-turns "$MAX_TURNS" $([ "$STREAM" = 1 ] && echo --stream) \
+            $([ "$JUDGE" = 1 ] || echo --no-judge) \
             > "$OUT/logs/runner_$t.log" 2>&1 &
         runners+=($!)
         i=$((i + 1))

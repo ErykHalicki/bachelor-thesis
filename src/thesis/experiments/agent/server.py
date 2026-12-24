@@ -46,7 +46,8 @@ saves it, `discard_episode()` drops it. A robot that judges itself
 (`privileged.task_success`) reports its own verdict when the episode ends, for the client to
 pass on. With `agent.judge` (auto: on), the dataset has LeRobot's own `next.done` and
 `next.success` columns, False on every frame but a judged episode's last, which is done and
-carries the verdict; an episode saved without a verdict has no done frame. `judge: none`
+carries the verdict; an episode saved without a verdict has no done frame. What the model
+acting as judge says (judge.py) is kept apart from it, in a `judge` row on the last frame. `judge: none`
 (autonomous practice) records no outcome columns. The model never sees a verdict.
 
 Watching: a second session kind, `watch`, serves `watch(generation, cursor)` without taking
@@ -725,6 +726,11 @@ class Harness:
         the episode waits for finish_episode / discard_episode."""
         self.controller.stop()
         frames = self.controller.end_recording()
+        try:
+            views = [{"label": v["label"], "jpeg": self._jpeg(v["image"])} for v in self._views()]
+        except Exception as err:  # noqa: BLE001 - the episode still has to end
+            print(f"the final camera views failed: {err!r}", flush=True)
+            views = []
         robot_verdict = self._robot_verdict()
         self.active = False
         self.pending = {"claimed": claimed, "summary": summary, "frames": frames, "robot_verdict": robot_verdict,
@@ -737,7 +743,7 @@ class Harness:
                 self.controller.reset_scene(False)
             except Exception as err:  # noqa: BLE001 - the episode is over either way
                 print(f"homing after the episode failed: {err!r}", flush=True)
-        return {"pending": True, "frames": frames, "robot_verdict": robot_verdict}
+        return {"pending": True, "frames": frames, "robot_verdict": robot_verdict, "views": views}
 
     def _live(self, entry, new=False):
         with self.live_lock:
@@ -1126,8 +1132,9 @@ class Harness:
                 return {"pending": self.pending is not None, "frames": 0, "robot_verdict": None}
             return self._end(None if success is None else bool(success), summary)
 
-    def finish_episode(self, verdict=None):
-        """Save the ended episode with its verdict (True, False, or None: no verdict). Returns
+    def finish_episode(self, verdict=None, judgement=None):
+        """Save the ended episode with its verdict (True, False, or None: no verdict), and the
+        judge's `judgement` (judge.py, as JSON text) in a `judge` row on its last frame. Returns
         {"episode_index", "frames", "verdict"}."""
         with self.lock:
             if self.active:
@@ -1135,6 +1142,7 @@ class Harness:
             if self.pending is None:
                 raise RuntimeError("no ended episode is waiting for a verdict")
             verdict = None if verdict is None else bool(verdict)
+            judgement = _joined(judgement)
             t0 = time.monotonic()
             self.saving = {"desc": "saving", "n": 0, "total": self.pending["frames"], "elapsed_s": 0.0}
 
@@ -1143,7 +1151,7 @@ class Harness:
 
             try:
                 with datasets_progress(report):
-                    index = self.controller.save_recording(verdict)
+                    index = self.controller.save_recording(verdict, [_row("judge", judgement)] if judgement else [])
                     ended, self.pending = self.pending, None
                     if index is not None:
                         self.dataset_episodes.append({"index": int(index), "frames": ended["frames"],
@@ -1157,6 +1165,8 @@ class Harness:
                         self._reopen_dataset()
             finally:
                 self.saving = None
+            if judgement:
+                self._live({"kind": "judgement", **json.loads(judgement)})
             self._live({"kind": "saved", "episode_index": index, "verdict": verdict})
             return {"episode_index": index, "frames": ended["frames"], "verdict": verdict}
 

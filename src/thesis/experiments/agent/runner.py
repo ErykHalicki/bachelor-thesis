@@ -14,7 +14,10 @@ runs episodes through the same run_episode; this command line is for batches.
 the scene from it, on a robot that can (privileged.reseed, e.g. Genesis). Between episodes
 on a robot that does not reset itself, the runner waits for ENTER once the scene is reset.
 Each episode's verdict is the robot's own where it has one (privileged.task_success),
-otherwise asked here: success, failure, skip (saved without a verdict) or discard.
+otherwise asked here: success, failure, skip (saved without a verdict) or discard. The model
+also judges each episode (judge.py; --no-judge turns it off): its verdict and feedback are
+printed once the person has answered and saved in the transcript, apart from next.success.
+With --no-ask nobody is asked anything, for autonomous practice.
 
 Per episode: start_episode(directive, goals, seed, player), whose reply carries the system
 prompt and tool schema to send (the harness's, exactly as it records them), then per model
@@ -58,6 +61,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 NUDGE = "The task isn't marked complete. Call `done()` when finished, otherwise continue."
 RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -242,7 +246,7 @@ class Aborted(Exception):
 
 
 class ChatClient:
-    """POST /chat/completions with the one tool, retrying transient HTTP errors. With
+    """POST /chat/completions, with the one tool when given it, retrying transient HTTP errors. With
     `on_delta` the reply is streamed and its pieces passed on as they come.
 
     `backend` "llama" is a llama-server (the Qwen4 GGUF): the reasoning effort goes in as its
@@ -272,9 +276,12 @@ class ChatClient:
         return {"reasoning_effort": REASONING_EFFORT, "sampling": dict(self.sampling), "model_name": self.model,
                 "endpoint": self.endpoint}
 
-    def __call__(self, messages, max_tokens, tools, on_delta=None, on_retry=None):
-        body = {"model": self.model, "messages": messages, "tools": tools, "tool_choice": "auto",
-                "parallel_tool_calls": False, "max_tokens": int(max_tokens), **self.sampling}
+    def __call__(self, messages, max_tokens, tools=None, on_delta=None, on_retry=None, extra=None):
+        """`extra` is more of the request's body (a response format, a thinking budget)."""
+        body = {"model": self.model, "messages": messages, "max_tokens": int(max_tokens), **self.sampling,
+                **(extra or {})}
+        if tools:
+            body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
         if self.backend == "llama":
             body["chat_template_kwargs"] = {"reasoning_effort": REASONING_EFFORT}
         else:
@@ -327,7 +334,7 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=65
     pieces go to the harness's live() every `flush_s`. `should_stop()`, when given, is checked
     between turns and while a reply streams; true ends the episode as "aborted" (whoever sets
     it also interrupts a running call). Returns the episode's record, its `ended` the harness's
-    ENDED (api.py)."""
+    ENDED (api.py) and its `messages` the whole chat, for the judge."""
     pending, flushed = [], [time.monotonic()]
 
     def stopping():
@@ -373,7 +380,7 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=65
     messages = [{"role": "system", "content": obs["system"]},
                 {"role": "user", "content": [{"type": "text", "text": obs["text"]},
                                              *image_parts(obs.get("images"))]}]
-    rec = {"seed": seed, "episode_index": obs.get("episode_index"), "weights": player.get("weights"),
+    rec = {"messages": messages, "seed": seed, "episode_index": obs.get("episode_index"), "weights": player.get("weights"),
            "end": None, "success_claimed": None, "verdict": None, "calls": 0, "turns": [],
            "text_only": 0, "context_tokens": 0, "completion_tokens": 0}
     t_start = time.monotonic()
@@ -487,6 +494,26 @@ def run_episode(harness, chat, directive, goals=None, seed=None, token_budget=65
     return rec
 
 
+def judge_ended(chat, rec, log=print):
+    """The judge's output on an episode run_episode has just ended, or None when it could not
+    judge it (the episode is still worth saving; the reason goes to `log` and rec["judge_error"])."""
+    from .judge import judge_episode
+
+    try:
+        judgement = judge_episode(chat, rec["messages"], (rec.get("ended") or {}).get("views") or [], rec["success_claimed"])
+    except Exception as err:  # noqa: BLE001 - a missing judgement must not lose the episode
+        rec["judge_error"] = repr(err)[:500]
+        log(f"the judge failed: {rec['judge_error']}")
+        return None
+    return judgement
+
+
+def judgement_text(judgement):
+    """A judgement as a person reads it."""
+    lines = [f"judge: {judgement['verdict']}. {judgement['why']}"]
+    return "\n".join(lines + [f"  call {f['call']}: {f['feedback']}" for f in judgement["feedback"]])
+
+
 class _Harness:
     """The `agent` session, reopened if the link drops (the server keeps the episode)."""
 
@@ -566,6 +593,10 @@ def main(argv=None):
     p.add_argument("--max-text-only", type=int, default=3)
     p.add_argument("--max-reply-tokens", type=int, default=8192)
     p.add_argument("--sampling", default='{"temperature": 0.6, "top_p": 0.95, "top_k": 20}')
+    p.add_argument("--no-judge", action="store_true", help="don't have the model judge each episode (judge.py)")
+    p.add_argument("--no-ask", action="store_true",
+                   help="autonomous practice: never wait for a person. Episodes are saved with the judge's output and "
+                        "no human verdict, and the next starts by itself, on the scene as the last one left it")
     p.add_argument("--stream", action="store_true", help="stream replies and pass them to the harness's live()")
     a = p.parse_args(argv)
     if a.episodes < 1:
@@ -583,7 +614,7 @@ def main(argv=None):
     seeds = a.seeds or [None] * a.episodes
     for i, seed in enumerate(seeds):
         name = f"episode {i + 1}/{len(seeds)}" + ("" if seed is None else f" (seed {seed})")
-        if i and not self_resetting:
+        if i and not self_resetting and not a.no_ask:
             input(f"reset the scene, then press ENTER for {name} ")
         print(name, flush=True)
         rec = run_episode(harness, chat, a.directive, resolve_goals(harness, goals), seed=seed,
@@ -592,15 +623,23 @@ def main(argv=None):
                           log=lambda s: print(s, flush=True), stream=a.stream,
                           player={"backend": a.backend, "model": a.model})
         verdict = rec["robot_verdict"]
-        if verdict is None and about.get("judge") and rec["ended"].get("pending"):
+        judging = None
+        if rec["ended"].get("pending") and not a.no_judge and rec["end"] != "error":
+            judging = ThreadPoolExecutor(1).submit(judge_ended, chat, rec, lambda s: print(s, flush=True))
+        if verdict is None and about.get("judge") and rec["ended"].get("pending") and not a.no_ask:
             verdict = ask_verdict(rec.get("episode_index"))
         if verdict == "discard":
             harness.call("discard_episode")
             saved = {"episode_index": None}
         else:
-            saved = harness.call("finish_episode", verdict)
+            judgement = judging.result() if judging else None
+            if judgement:
+                print(judgement_text(judgement), flush=True)
+            saved = harness.call("finish_episode", verdict, pieces(json.dumps(judgement)) if judgement else None)
         print(f"{name}: {rec['end']} verdict={verdict} saved_as={saved.get('episode_index')} calls={rec['calls']} "
               f"context={rec['context_tokens']} wall={rec['wall_s']} s", flush=True)
+        if a.no_ask and rec["end"] == "error":
+            raise SystemExit(f"stopping: the episode ended on an error: {rec.get('error')}")
 
 
 if __name__ == "__main__":

@@ -51,9 +51,11 @@ log while the `agent` session is held (the GUI does); `watch` serves only watch(
         Either text may be a list of strings, joined: the wire caps one string at 16 KB.
     end_episode(success: bool | None, summary: str | None) -> ENDED
         Ends the active episode without done() (a limit, an abort). `success` is a claim.
-    finish_episode(verdict: bool | None) -> {"episode_index", "frames", "verdict"}
+    finish_episode(verdict: bool | None, judgement: str | None) -> {"episode_index", "frames", "verdict"}
         Saves the ended episode: next.success = verdict on its last frame, or no done frame
-        with None. Never show the verdict to the model.
+        with None. `judgement` is the judge's whole output (judge.py, as JSON; a list of strings
+        is joined), kept in a `judge` transcript row on the last frame and never in
+        next.success. Never show either to the model.
     discard_episode() -> {"discarded": bool}
         Drops the running or ended episode unsaved.
     live(entries: list[dict]) -> None
@@ -92,7 +94,8 @@ RESULT = {"output": str, "error": str | None, "status": str,
     result (the client's thinking). Robot time is not reported: the recorded frames are it.
     These are for logging and cost terms; clients should not show them to the model.
     `ended` only when done() ended the episode.
-ENDED = {"pending": bool, "frames": int, "robot_verdict": bool | None}
+ENDED = {"pending": bool, "frames": int, "robot_verdict": bool | None, "views": [{"label", "jpeg"}]}
+    `views` is each camera as the episode ended, before the arm homes: for the judge.
     `robot_verdict` is a robot's own check (privileged.task_success), for the client to pass
     to finish_episode; None without one.
 DATASET = {"repo_id", "root", "fps", "episodes", "frames", "features": {key: {dtype, shape}},

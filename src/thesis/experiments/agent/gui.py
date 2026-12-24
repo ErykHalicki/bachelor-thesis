@@ -13,6 +13,13 @@ backend), its end asks for the verdict (Success / Fail / Skip; an abort also off
 then the scene is reset and Next runs the next with the same directive and goals. A robot
 that judges itself gives its own verdict.
 
+The model also judges each episode (judge.py, "the model judges" under the episode's buttons)
+while the page asks for the person's verdict; what it says shows once they have given theirs,
+and is saved with the episode, apart from the verdict. With "ask me for the verdict" off,
+nobody is asked: the episode is saved with only the judge's output and the next one starts by
+itself, until Abort, an error, or the switch is turned back on. Both switches are read when an
+episode ends.
+
 The page polls this process; this process holds the harness's `agent` session for the
 episode (opened when the first one starts), its `control` session for everything that must
 answer while a call runs (interrupt, capture, posing, the dataset, verdicts) and its `watch`
@@ -38,6 +45,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -47,14 +55,16 @@ from thesis.utils import wire
 from thesis.utils.stream.server import EXTERNAL
 
 from .gui_page import board_page, page
-from .runner import OPENROUTER_URL, ChatClient, openrouter_key, run_episode
+from .runner import OPENROUTER_URL, ChatClient, judge_ended, openrouter_key, pieces, run_episode
 
 SETTINGS_PATH = Path.home() / ".config" / "thesis" / "agent_gui.json"
 RECENT = 25
 RECENT_GOAL_SETS = 12
 OLD_TOKEN_BUDGET = 32768
 ADVANCED = {"token_budget": 65536, "max_turns": 60, "max_text_only": 3, "max_reply_tokens": 8192,
-            "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}
+            "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+            "judge": True,   # the model judges each ended episode (judge.py)
+            "ask": True}     # a person gives each episode's verdict; False: autonomous practice
 DEFAULT_ENDPOINT = {"llama": "http://100.102.68.50:8093/v1", "openrouter": OPENROUTER_URL, "claude": ""}
 DEFAULT_MODEL = {"llama": "qwen4", "openrouter": "qwen/qwen3-vl-235b-a22b-instruct", "claude": "sonnet"}
 CHART_SECONDS = 30.0
@@ -569,6 +579,7 @@ class App:
             self.settings.set_advanced(advanced)
             self.settings.remember_goals(directive, self.goals)
             goals = [{"tag": g["tag"], **{k: g[k] for k in ("capture", "jpeg", "render") if k in g}} for g in self.goals]
+            self.form = dict(form)
             self.current = {"directive": directive, "goals": len(goals), "backend": backend, "model": model,
                             "started": time.time(), "turn": 0, "context": 0, "advanced": advanced}
             self.stop_flag.clear()
@@ -577,7 +588,7 @@ class App:
                              args=(directive, goals, backend, model, endpoint, advanced)).start()
 
     def _episode(self, directive, goals, backend, model, endpoint, advanced):
-        player = {"backend": backend, "model": model}
+        player, chat = {"backend": backend, "model": model}, None
         if backend == "claude":
             player.update(weights=f"claude:{model}", run={"max_turns": int(advanced["max_turns"])})
 
@@ -608,6 +619,11 @@ class App:
                 self.message = f"the episode hit an error: {rec['error'][:400]}"
             ended = rec.get("ended") or {}
             auto = None
+            now = self.settings.data["advanced"]
+            alone = not now["ask"] and rec["end"] not in ("aborted", "error")
+            if now["judge"] and chat is not None and rec.get("messages") and ended.get("pending") and rec["end"] not in (
+                    "aborted", "error"):
+                self.current["judging"] = ThreadPoolExecutor(1).submit(judge_ended, chat, rec, log)
             if rec["end"] == "aborted":
                 self.phase = "abort_choice"
             elif rec.get("robot_verdict") is not None:
@@ -615,6 +631,7 @@ class App:
                 auto = ("success" if rec["robot_verdict"] else "fail"), "robot"
             elif ended.get("pending") and (self.about or {}).get("judge"):
                 self.phase = "verdict"
+                auto = ("skip", "nobody") if alone else None
             elif ended.get("pending"):
                 self.phase = "verdict"
                 auto = "skip", "operator"
@@ -623,6 +640,8 @@ class App:
         # outside the lock: the save takes a while and the page keeps polling state() meanwhile
         if auto is not None:
             self.verdict(*auto)
+            if alone:
+                self.start({**self.form, "advanced": self.settings.data["advanced"]})
 
     def abort(self):
         with self.lock:
@@ -643,13 +662,16 @@ class App:
             if choice == "discard" and self.phase != "abort_choice":
                 raise RuntimeError("discard is offered after an abort only")
             back, self.phase = self.phase, "saving"
+            judging = (self.current or {}).get("judging")
+        judgement = None
         try:
             if choice == "discard":
                 self.control.call("discard_episode")
                 saved, label = {"episode_index": None}, "discarded"
             else:
                 value = {"success": True, "fail": False, "skip": None}[choice]
-                saved = self.control.call("finish_episode", value)
+                judgement = judging.result() if judging is not None else None
+                saved = self.control.call("finish_episode", value, *([pieces(json.dumps(judgement))] if judgement else []))
                 label = {"success": "success", "fail": "failure", "skip": "no verdict"}[choice]
                 if by == "robot":
                     label += " (robot)"
@@ -662,7 +684,7 @@ class App:
             current = self.current or {}
             self.history.append({"repo_id": (self.dataset or {}).get("repo_id"), "episode_index": saved.get("episode_index"),
                                  "directive": current.get("directive"), "goals": current.get("goals"),
-                                 "end": rec.get("end"), "verdict": label, "turns": rec.get("calls"),
+                                 "end": rec.get("end"), "verdict": label, "judge": (judgement or {}).get("verdict"), "turns": rec.get("calls"),
                                  "context": rec.get("context_tokens"),
                                  "wall_s": round(time.time() - current["started"], 1) if current.get("started") else None,
                                  "model": f"{current.get('backend')}/{current.get('model')}" if current else None})
@@ -672,6 +694,8 @@ class App:
                 pass
             self.current, self.phase = None, "idle"
             self.message = "reset the scene, then press Next episode" if not self._self_resetting() else ""
+            if rec.get("judge_error"):
+                self.message = f"the judge failed: {rec['judge_error'][:300]}. {self.message}"
 
     def _self_resetting(self):
         return "privileged.reset_scene" in ((self.about or {}).get("provides") or [])
@@ -694,8 +718,10 @@ class App:
         with self.lock:
             current = None
             if self.current is not None:
-                current = {k: v for k, v in self.current.items() if k not in ("rec",)}
+                current = {k: v for k, v in self.current.items() if k not in ("rec", "judging")}
                 current["elapsed_s"] = round(time.time() - self.current["started"], 1)
+                judging = self.current.get("judging")
+                current["judging"] = judging is not None and not judging.done()
                 rec = self.current.get("rec")
                 if rec:
                     current["end"] = rec.get("end")

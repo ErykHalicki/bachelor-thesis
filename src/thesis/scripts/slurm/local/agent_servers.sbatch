@@ -8,7 +8,7 @@
 #   sbatch src/thesis/scripts/slurm/local/agent_servers.sbatch
 #   # model:   http://100.102.68.50:8093/v1 (alias qwen4)    matcher and segmenter: 100.102.68.50:8080
 #
-# Env knobs: HOST, PORT (8093), SERVE_PORT (8080), BUDGET (context tokens, 65536), THINK (reasoning
+# Env knobs: HOST, PORT (8093), SERVE_PORT (8080), BUDGET (context tokens, 131072: the judge reads a whole episode with its own reply on top), THINK (reasoning
 # tokens per reply, 1024; the reasoning effort is always low), LORA (a GGUF adapter; unset serves the base model), PY, LLAMA, GGUF, MMPROJ.
 #SBATCH --partition=main
 #SBATCH --gres=gpu:v100:1,gpu:rtx2060:1
@@ -26,7 +26,7 @@ PY=${PY:-$REPO/.venv/bin/python}
 HOST=${HOST:-100.102.68.50}
 PORT=${PORT:-8093}
 SERVE_PORT=${SERVE_PORT:-8080}
-BUDGET=${BUDGET:-65536}
+BUDGET=${BUDGET:-131072}
 THINK=${THINK:-1024}
 # llama.cpp built from source against the CUDA 12.8 in ~/opt/cuda-12.8 (CUDA 13 dropped the V100)
 LLAMA=${LLAMA:-$HOME/opt/llama.cpp/src/build/bin/llama-server}

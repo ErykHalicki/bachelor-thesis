@@ -162,7 +162,7 @@ async def end_episode(success: bool | None = None, summary: str | None = None):
     """End the current episode without done() (an abort). It then waits for its verdict:
     finish_episode or discard_episode. A no-op with no episode active."""
     ended = await _run("end_episode", success, summary)
-    return f"episode ended, waiting for its verdict: {ended}" if ended.get("pending") else "no episode active"
+    return f"episode ended, waiting for its verdict: {ended.get('frames')} frames" if ended.get("pending") else "no episode active"
 
 
 async def finish_episode(verdict: bool | None = None):

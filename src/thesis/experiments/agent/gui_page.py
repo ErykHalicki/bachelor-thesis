@@ -173,6 +173,9 @@ tr.mine td { background: var(--lavender-tint); }
     <div class="hidden" id="b-abort"><div>Aborted. Keep it?</div>
       <div class="buttons"><button data-v="fail" class="danger">Save as failure</button>
         <button data-v="discard" class="quiet">Discard</button><button data-v="skip" class="quiet">Save, no verdict</button></div></div>
+    <div style="margin-top:10px"><label><input id="a-judge" type="checkbox"> the model judges each episode</label></div>
+    <div><label><input id="a-ask" type="checkbox"> ask me for the verdict</label>
+      <span class="note">off: episodes run one after another by themselves until you abort</span></div>
     <details style="margin-top:12px"><summary>Advanced</summary>
       <div class="grid2">
         <label>context budget (tokens)<input id="a-token_budget" type="number"></label>
@@ -273,12 +276,14 @@ function fillOnce() {
   $("directive").value = last.directive || "";
   combo("repo", repoIds(), (S.dataset && S.dataset.repo_id) || last.repo_id || "");
   for (const k of ["token_budget", "max_turns", "max_text_only", "max_reply_tokens"]) $("a-" + k).value = adv[k];
+  for (const k of ["judge", "ask"]) $("a-" + k).checked = adv[k];
   $("a-sampling").value = JSON.stringify(adv.sampling);
 }
 
 function advanced() {
   const out = {};
   for (const k of ["token_budget", "max_turns", "max_text_only", "max_reply_tokens"]) out[k] = Number($("a-" + k).value);
+  for (const k of ["judge", "ask"]) out[k] = $("a-" + k).checked;
   try { out.sampling = JSON.parse($("a-sampling").value || "{}"); } catch (e) { say("sampling is not JSON", true); throw e; }
   return out;
 }
@@ -362,6 +367,11 @@ function renderSaving(phase, sv) {
   $("b-saving").classList.toggle("hidden", phase !== "saving" && !sv);
   if (phase !== "saving" && !sv) return;
   const known = sv && sv.total && sv.n != null;
+  if (!sv && S.current && S.current.judging) {
+    $("saving-progress").classList.add("busy");
+    $("saving-text").textContent = "The judge is reading the episode…";
+    return;
+  }
   $("saving-progress").classList.toggle("busy", !known);
   if (!known) {
     $("saving-text").textContent = sv ? `Saving the episode: ${sv.desc}…` : "Saving the episode…";
@@ -406,12 +416,12 @@ function renderHistory() {
   if (t.dataset.sig === sig) return;
   t.dataset.sig = sig;
   t.replaceChildren();
-  const head = el("tr"); for (const h of ["#", "episode", "verdict", "ended", "turns", "context", "time", "model", "directive"]) head.appendChild(el("th", null, h));
+  const head = el("tr"); for (const h of ["#", "episode", "verdict", "judge", "ended", "turns", "context", "time", "model", "directive"]) head.appendChild(el("th", null, h));
   t.appendChild(head);
   S.history.forEach((h, i) => {
     const r = el("tr");
-    const cells = [i + 1, h.episode_index ?? "–", h.verdict, h.end, h.turns ?? "–", h.context ?? "–", h.wall_s != null ? h.wall_s + " s" : "–", h.model, h.directive];
-    cells.forEach((c, k) => { const td = el("td", k === 2 ? verdictClass(h.verdict) : null, String(c ?? "")); r.appendChild(td); });
+    const cells = [i + 1, h.episode_index ?? "–", h.verdict, h.judge ?? "–", h.end, h.turns ?? "–", h.context ?? "–", h.wall_s != null ? h.wall_s + " s" : "–", h.model, h.directive];
+    cells.forEach((c, k) => { const td = el("td", k === 2 ? verdictClass(h.verdict) : k === 3 ? verdictClass(h.judge) : null, String(c ?? "")); r.appendChild(td); });
     t.appendChild(r);
   });
   if (!S.history.length) { const r = el("tr"); r.appendChild(el("td", "note", "no episodes yet")); t.appendChild(r); }
@@ -503,6 +513,8 @@ function addEntry(e) {
   } else if (e.kind === "end") {
     node = el("div", "entry ep", `episode ended: claimed ${e.success == null ? "–" : e.success ? "success" : "failure"}` +
       (e.summary ? `\n${e.summary}` : "") + (e.robot_verdict != null ? `\nrobot's verdict: ${e.robot_verdict ? "success" : "failure"}` : ""));
+  } else if (e.kind === "judgement") {
+    node = el("div", "entry ep", `the judge: ${e.verdict}\n${e.why}` + (e.feedback || []).map(f => `\n\ncall ${f.call}: ${f.feedback}`).join(""));
   } else if (e.kind === "saved") {
     node = el("div", "entry ep", `saved as episode ${e.episode_index}: ${e.verdict == null ? "no verdict" : e.verdict ? "success" : "failure"}`);
   } else if (e.kind === "discarded") {
@@ -681,7 +693,7 @@ $("start").onclick = async () => {
 };
 $("abort").onclick = () => post("abort");
 for (const b of document.querySelectorAll("#b-verdict button, #b-abort button")) b.onclick = () => post("verdict", {choice: b.dataset.v});
-for (const k of ["token_budget", "max_turns", "max_text_only", "max_reply_tokens", "sampling"])
+for (const k of ["token_budget", "max_turns", "max_text_only", "max_reply_tokens", "sampling", "judge", "ask"])
   $("a-" + k).onchange = () => { try { post("advanced", {advanced: advanced()}); } catch (e) {} };
 $("slot").onchange = e => { slot = Number(e.target.value); wGen = null; wCursor = 0; since = 0; samples.length = 0; camerasShown = ""; };
 

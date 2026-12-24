@@ -372,16 +372,19 @@ class Controller:
             self.events = []
         return frames
 
-    def save_recording(self, verdict=None):
+    def save_recording(self, verdict=None, events=()):
         """Save the ended episode; with outcome columns its last frame is marked done with
-        next.success = `verdict`, or left undone when `verdict` is None. Returns its
-        episode index, None when nothing was recorded."""
+        next.success = `verdict`, or left undone when `verdict` is None. `events` are transcript
+        rows added to its last frame. Returns its episode index, None when nothing was recorded."""
         if self.recorder is None or not self.recorder.has_pending_frames():
             return None
         if self.outcome and verdict is not None:
             buffer = self.recorder.writer.episode_buffer
             buffer["next.done"][-1] = np.array([True])
             buffer["next.success"][-1] = np.array([bool(verdict)])
+        if events:
+            rows = self.recorder.writer.episode_buffer["language_events"]
+            rows[-1] = [*(rows[-1] or []), *events]
         index = self.recorder.num_episodes
         self.recorder.save_episode()
         return index
